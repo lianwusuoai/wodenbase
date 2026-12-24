@@ -8,11 +8,10 @@ These notes cover changes since [1.1.4](release-notes-1.1.4.md), including
 `main` at revision `9f98e43d`. The MySQL compatibility baseline remains
 **8.0.46**. See the [source comparison](https://github.com/yzsind/wodenbase/compare/v1.1.4...v1.1.5).
 
-This update adds a window aggregation precision setting, reduces repeated
-query preparation and derived-table work, and extends indexed `MIN`/`MAX`
-execution to more prepared and transactional reads. It also corrects MySQL
-result metadata, snapshot index reads, strict conversion handling and recovery
-edge cases.
+This update reduces repeated query preparation and derived-table work and
+extends indexed `MIN`/`MAX` execution to more prepared and transactional reads.
+It also corrects MySQL result metadata, snapshot index reads, strict conversion
+handling and recovery edge cases.
 
 **Before upgrading**, review [configuration and SQL behavior changes](#moving-from-114-to-115).
 Recorded physical format versions match 1.1.4. SQL corrections can still affect
@@ -30,32 +29,6 @@ application results and persisted expressions.
 | SHA-256 checksums | [Download](https://github.com/yzsind/wodenbase/releases/download/v1.1.5/SHA256SUMS) | [Download](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.1.5/SHA256SUMS) |
 
 Verify the selected archive against `SHA256SUMS` before extracting it.
-
-## New features
-
-### Window aggregation precision control
-
-The dynamic GLOBAL/SESSION boolean `windowing_use_high_precision` defaults to
-`ON`. With `OFF`, eligible moving frames can update floating-point `SUM`, `AVG`,
-variance and standard deviation by removing outgoing values and adding incoming
-ones. This reduces repeated work for wide frames. Floating-point cancellation
-can change results, so leave the default enabled when that tradeoff is unwanted.
-Exact numeric sums and averages retain their existing arithmetic.
-
-Use a session setting or override one SELECT with a hint:
-
-```sql
-SELECT /*+ SET_VAR(windowing_use_high_precision=OFF) */
-       SUM(reading) OVER (
-         ORDER BY id ROWS BETWEEN 100 PRECEDING AND CURRENT ROW
-       ) AS moving_sum
-FROM measurements;
-```
-
-The hint restores the session value after execution, including on error.
-Invalid window precision hint values produce a warning and are ignored.
-See [SET_VAR](hints.md#72-set_varnamevalue) and
-[system variable compatibility](mysql80-compatibility.md#5-set-and-system-variables).
 
 ## Performance improvements
 
@@ -180,6 +153,8 @@ original revisions, workloads, environments and measurement scope.
   on ordinary YEAR() expressions.
 - **Complexity limits.** A query block with more than 128 FROM/JOIN sources
   returns ER_TOO_MANY_TABLES before planning. See [limits](limits.md).
+- The `windowing_use_high_precision` compatibility setting defaults to ON;
+  see [system variables](mysql80-compatibility.md#5-set-and-system-variables).
 
 ## Snapshot reads, recovery and operations
 
@@ -268,9 +243,7 @@ migration is introduced by this version update.
    or a separately protected destination. Windows deployments still need ACLs.
 4. **Check application SQL and metadata.** Revalidate temporal and DECIMAL
    imports, FLOAT DIV results, SELECT ALL, tuple membership, affected-row and
-   warning handling, and client column descriptors. Existing window queries
-   keep high precision enabled by default; assess numerical tolerance before
-   opting out.
+   warning handling, and client column descriptors.
 5. **Check persisted expressions.** Where generated values, functional/partial
    indexes or partition expressions depend on corrected FLOAT DIV or conversion
    behavior, compare stored results with freshly evaluated expressions on the

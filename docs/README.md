@@ -22,7 +22,7 @@ matching Git tag. Before upgrading an existing instance, review
 | Document | Contents |
 | --- | --- |
 | [Project README](../README.md) | Downloads, quick start, building, and client examples |
-| [wodenbase 1.1.5 Release Notes](release-notes-1.1.5.md) | Window precision control, plan reuse, derived joins, snapshot reads and upgrade checks |
+| [wodenbase 1.1.5 Release Notes](release-notes-1.1.5.md) | Plan reuse, derived joins, filtered pagination, snapshot reads and upgrade checks |
 | [wodenbase 1.1.4 Release Notes](release-notes-1.1.4.md) | SQL diagnostics, JSON_TABLE, join and vector search optimizations, time travel and upgrade checks |
 | [Why wodenbase](why-wodenbase.md) | HTAP mixed workloads, AI capabilities, application benefits, and performance evidence |
 | [Feature Overview](feature-overview.md) | Product capabilities, architecture, and deployment planning |
