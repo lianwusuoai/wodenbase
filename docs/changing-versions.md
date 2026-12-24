@@ -5,6 +5,11 @@ changing binaries. Incompatible formats require logical transfer into a fresh
 data directory and backup repository, with native replicas recreated using
 the destination build.
 
+The [1.1.5 upgrade checklist](release-notes-1.1.5.md#moving-from-114-to-115)
+covers strict WAL synchronization settings, Unix directory permissions,
+corrected SQL conversions and persisted expressions, metadata and multi-channel
+replication controls. Recorded physical format versions match 1.1.4.
+
 The [1.1.4 upgrade checklist](release-notes-1.1.4.md#moving-from-113-to-114)
 covers persisted expression validation and escaped MySQL replication filters.
 The recorded formats match 1.1.3.
