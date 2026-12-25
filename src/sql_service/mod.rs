@@ -1193,18 +1193,45 @@ impl<E: QueryEngine> Output<E> {
     }
 }
 fn diagnostics(ctx: &SessionContext) -> J {
-    let warnings:Vec<_>=ctx.warnings.iter().take(64).map(|w|json!({"level":format!("{:?}",w.level()),"mysql_errno":w.code(),"sqlstate":w.sql_state().as_str(),"message":w.message()})).collect();
+    let warnings: Vec<_> = ctx
+        .warnings
+        .iter()
+        .take(64)
+        .map(|condition| {
+            let mut value = json!({
+                "level": format!("{:?}", condition.level()), "mysql_errno": condition.code(),
+                "sqlstate": condition.sql_state().as_str(), "message": failure::diagnostic_message(condition.symbol(), condition.details())
+            });
+            if let Some(details) = condition.details().and_then(failure::public_details) {
+                value["details"] = details;
+            }
+            value
+        })
+        .collect();
     json!({"warning_count":ctx.warnings.total_len(),"warnings_truncated":ctx.warnings.total_len()>warnings.len(),"warnings":warnings,"autocommit":ctx.autocommit,"in_transaction":ctx.in_transaction(),"time_zone":ctx.sysvars.time_zone})
 }
+pub(crate) const EXPLAIN_PREFIX: &str = "EXPLAIN ";
+
 fn parse_item(
     item: &SqlItem,
-    ctx: &SessionContext,
+    explain_only: bool,
+    ctx: &mut SessionContext,
 ) -> Result<(crate::parser::Statement, Vec<crate::types::Value>)> {
     let _mode = crate::parser::ParserSqlModeGuard::activate(api::parse_temporal_sql_mode_bits(
         &ctx.sql_mode,
     ));
+    // Keep EXPLAIN in the execution text for logging and admission, but
+    // parse the user's original input. The wrapper can change which token
+    // a syntax error points to, even after subtracting the prefix length.
+    let sql = if explain_only {
+        item.sql
+            .strip_prefix(EXPLAIN_PREFIX)
+            .ok_or_else(|| Failure::internal("Missing EXPLAIN header"))?
+    } else {
+        item.sql.as_str()
+    };
     let (_, ranges) = crate::parser::split_query_statements(
-        &item.sql,
+        sql,
         api::parse_temporal_sql_mode_bits(&ctx.sql_mode),
     );
     if ranges.is_empty() {
@@ -1219,8 +1246,15 @@ fn parse_item(
             "Each SQL item must contain exactly one statement",
         ));
     }
-    let mut statement = crate::parser::parse_statement(&item.sql)
-        .map_err(|e| Failure::from(e.spec.error(e.to_string())))?;
+    let mut statement = crate::parser::parse_statement(sql).map_err(|parse_error| {
+        let error = parse_error.into_query_error();
+        ctx.set_warnings(vec![crate::error::SqlCondition::from_error(
+            crate::error::ConditionLevel::Error,
+            &error,
+        )]);
+        ctx.diagnostics_row_count = -1;
+        error
+    })?;
     if matches!(statement, crate::parser::Statement::MultiStatement { .. }) {
         return Err(Failure::new(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -1234,6 +1268,13 @@ fn parse_item(
             "UNSUPPORTED_CLIENT_UPLOAD",
             "LOAD DATA LOCAL requires the MySQL client upload protocol",
         ));
+    }
+    if explain_only {
+        statement = crate::parser::Statement::Explain {
+            target: Box::new(statement),
+            format: None,
+            analyze: false,
+        };
     }
     let mut count = 0;
     crate::parser::number_statement_placeholders(&mut statement, &mut count);
@@ -1634,6 +1675,7 @@ pub async fn start<E: QueryEngine>(
                 if let Some(error) = cached_error.as_object_mut() {
                     error.remove("message");
                     error.remove("message_truncated");
+                    error.remove("details");
                 }
                 *record = json!({"request_id":request.id,"state":if final_error.is_none(){"completed"}else{"failed"},"http_status":status.as_u16(),"execution_outcome":execution,"transaction_state":transaction,"rollback_confirmed":rolled_back,"error":cached_error});
                 request.finish();

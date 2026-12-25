@@ -9,7 +9,10 @@ At RC and RR a plain SELECT uses a consistent snapshot and does not wait for ano
 transaction's row write lock. Older visible values are reconstructed from undo
 when necessary. UPDATE, DELETE, and locking reads check the current row after
 locking. Covering, full-text, spatial, vector, and ordinary index access all
-respect the same transaction visibility rules.
+respect the same transaction visibility rules. If a concurrent update moves an
+index key, a covering `IN` lookup or index join still matches the key owned
+by the visible row version. Reusing the old key on a different row does not
+change the match in an existing snapshot.
 
 ## Commit Visibility
 
@@ -19,6 +22,11 @@ With strict durability, a successful COMMIT also completes the required WAL
 synchronization. A durability or compensation failure can quarantine the
 database until restart recovery; applications must handle an unsuccessful
 commit explicitly. See [persistence and recovery](storage-format.md).
+
+Set `WB_DURABILITY` at startup and check the `durability` metric in
+`information_schema.WB_ENGINE_STATUS`. The read-only global variable
+`innodb_flush_log_at_trx_commit` reports the active mode as 1 for `strict`,
+2 for `relaxed` and 0 for `memory`. Attempting to set it returns error 1238.
 
 ## Snapshot Lifecycle and Isolation Levels
 
@@ -38,6 +46,7 @@ transaction end.
 
 - An ordinary RC or RR `SELECT` takes no row locks. It can follow undo past an uncommitted version. A `SERIALIZABLE` read can wait for a conflicting table lock.
 - `SELECT ... FOR UPDATE`, `FOR SHARE`, `UPDATE`, and `DELETE` are current reads. Candidate rows may first be found via snapshot/index, but after acquiring locks the current heap version must be re-read and WHERE re-evaluated, avoiding lost updates or modification of rows that no longer match after changes during the wait.
+- For a single-table `DELETE` on an unpartitioned table, another transaction can replace a candidate with a new physical row under the same non-NULL unique key. The delete rechecks the replacement against the full predicate. This also applies when the search uses only a prefix of a composite unique key. Only successful deletions count toward `LIMIT`. A search that finds no candidate does not reserve a missing key for a later `INSERT`.
 
 `START TRANSACTION` by itself does not fix the RR snapshot; the first consistent read does. `START TRANSACTION WITH CONSISTENT SNAPSHOT` is effective only under RR; other isolation levels produce a warning. Both READ ONLY and READ WRITE RR transactions establish the snapshot on the first consistent read; WITH CONSISTENT SNAPSHOT pins it at transaction start. `READ ONLY` is only an access mode: RC read-only transactions still refresh the snapshot per statement, and all DML returns 1792.
 
@@ -199,6 +208,13 @@ binary logging disabled does not silently discard it.
 disable undo. Active writes, prepared transactions, and consistent snapshots
 still retain the versions required for rollback and visibility. Long-running
 readers can delay cleanup and increase storage use.
+
+Time travel uses the contiguous prefix of visible commits in commit sequence
+number (SCN) order. If an earlier SCN has a later commit timestamp, later SCNs
+also remain outside the snapshot until that time. Recovery and purge preserve
+undo across this boundary. A registered historical reader pins its required
+versions even when its target ages out or an administrator disables retention.
+Releasing the reader lets a subsequent purge reclaim those versions.
 
 Purge reclaims eligible old versions and large values only after they are no
 longer needed. Segment compaction can reclaim partially used space. Eviction

@@ -282,3 +282,267 @@ fn metadata_naming_internal_dictionary_names_and_identities() {
         vec!["table_id", "foreign_key_name", "ordinal_position"]
     );
 }
+
+#[test]
+fn derived_metadata_matches_mysql_projection_boundaries() {
+    let dir = tempdir();
+    let engine = open_test_engine(dir.path());
+    let mut session = SessionContext::default();
+    engine
+        .execute("CREATE TABLE dict(id INT PRIMARY KEY, code VARCHAR(16))")
+        .unwrap();
+    engine.execute("INSERT INTO dict VALUES (1,'a')").unwrap();
+    for (sql, label, original, origin) in [
+        (
+            "SELECT d.CODE FROM (SELECT * FROM dict) d ORDER BY d.id",
+            "code",
+            "code",
+            "dict",
+        ),
+        (
+            "SELECT d.code FROM (SELECT CODE FROM dict) d LIMIT 1",
+            "CODE",
+            "CODE",
+            "dict",
+        ),
+        (
+            "SELECT d.CODE FROM (SELECT b.code FROM dict b) d",
+            "code",
+            "code",
+            "b",
+        ),
+        (
+            "SELECT d.CODE FROM (SELECT b.code FROM dict b LIMIT 1) d",
+            "CODE",
+            "code",
+            "dict",
+        ),
+        (
+            "SELECT d.alt FROM (SELECT code AS Alt FROM dict) d",
+            "Alt",
+            "Alt",
+            "dict",
+        ),
+        (
+            "SELECT d.alt FROM (SELECT UPPER(code) AS Alt FROM dict) d",
+            "Alt",
+            "Alt",
+            "",
+        ),
+        (
+            "SELECT d.code AS C FROM (SELECT CODE FROM dict) d",
+            "C",
+            "CODE",
+            "dict",
+        ),
+        (
+            "SELECT d.CODE FROM dict a JOIN (SELECT * FROM dict) d ON a.id=d.id",
+            "code",
+            "code",
+            "dict",
+        ),
+        (
+            "SELECT d.CODE FROM (SELECT * FROM dict LIMIT 1) d",
+            "CODE",
+            "code",
+            "dict",
+        ),
+        (
+            "SELECT d.CODE FROM (SELECT DISTINCT code FROM dict) d",
+            "CODE",
+            "code",
+            "dict",
+        ),
+        (
+            "SELECT d.alt FROM (SELECT MAX(code) AS Alt FROM dict) d",
+            "alt",
+            "Alt",
+            "",
+        ),
+        (
+            "SELECT d.CODE FROM (SELECT code FROM dict GROUP BY code) d",
+            "CODE",
+            "code",
+            "dict",
+        ),
+        (
+            "SELECT d.code FROM (SELECT * FROM (SELECT CODE FROM dict LIMIT 1) k) d",
+            "CODE",
+            "CODE",
+            "k",
+        ),
+        (
+            "SELECT d.CoDe FROM (SELECT code FROM dict UNION ALL SELECT code FROM dict) d",
+            "CoDe",
+            "code",
+            "",
+        ),
+        (
+            "SELECT d.alt FROM (SELECT code FROM dict) d(Alt)",
+            "Alt",
+            "Alt",
+            "dict",
+        ),
+        (
+            "SELECT /*+ NO_MERGE(d) */ d.CODE FROM (SELECT * FROM dict) d",
+            "CODE",
+            "code",
+            "dict",
+        ),
+        ("SELECT d.alt FROM (SELECT 1 AS Alt) d", "alt", "Alt", ""),
+        (
+            "SELECT d.CODE FROM (SELECT * FROM dict) d WHERE FALSE",
+            "code",
+            "code",
+            "dict",
+        ),
+    ] {
+        let check = |columns: &[Column]| {
+            let col = &columns[0];
+            let source = &col.source;
+            assert_eq!(
+                (
+                    col.name.as_str(),
+                    source.table.as_str(),
+                    source.wire_origin().0,
+                    source.wire_origin().1
+                ),
+                (label, "d", origin, original),
+                "{sql}"
+            );
+        };
+        check(&query(&engine, &mut session, sql).columns);
+        check(
+            &engine
+                .describe_prepared_statement(&mut session, sql)
+                .unwrap(),
+        );
+        let statement = crate::parser::parse_statement(sql).unwrap();
+        let response =
+            QueryEngine::execute_prepared_statement(&engine, &mut session, sql, statement)
+                .unwrap()
+                .unwrap()
+                .materialize()
+                .unwrap();
+        let QueryResponse::ResultSet(result) = response else {
+            panic!("{sql}")
+        };
+        check(&result.columns);
+    }
+}
+
+// Decode the fixed part of the actual ColumnDefinition41 packet. Length,
+// flags and charset are not recoverable from the execution type alone.
+fn column_attributes(field: &Column, charset: u16) -> (u8, u16, u32, u16, u8) {
+    let packet = crate::mysql::protocol::column_definition_packet_full_with_fallback(
+        &field.name,
+        field.column_type,
+        &field.source,
+        charset,
+    );
+    let mut pos = 0;
+    for _ in 0..6 {
+        let n = packet[pos] as usize;
+        assert!(n < 251);
+        pos += n + 1;
+    }
+    let fixed = &packet[pos..];
+    assert_eq!(fixed[0], 12);
+    (
+        fixed[7],
+        u16::from_le_bytes(fixed[1..3].try_into().unwrap()),
+        u32::from_le_bytes(fixed[3..7].try_into().unwrap()),
+        u16::from_le_bytes(fixed[8..10].try_into().unwrap()),
+        fixed[10],
+    )
+}
+
+#[test]
+fn protocol_derived_count_and_temporal_fields() {
+    let dir = tempdir();
+    let engine = open_test_engine(dir.path());
+    let mut session = SessionContext::default();
+    engine
+        .execute("CREATE TABLE samples(k INT,ts DATETIME(3),v VARCHAR(12))")
+        .unwrap();
+    for populated in [false, true] {
+        if populated {
+            engine
+                .execute("INSERT INTO samples VALUES(1,'1969-12-31 23:59:59.123','z'),(2,NULL,'x')")
+                .unwrap();
+        }
+        for (sql,expected) in [
+            ("SELECT ts FROM samples",vec![(12,63,23,128,3)]),
+            ("SELECT a.ts FROM (SELECT ts FROM samples) a",vec![(12,255,92,128,3)]),
+            ("SELECT a.ts FROM (SELECT ts FROM samples LIMIT 1) a",vec![(12,63,23,128,3)]),
+            ("SELECT a.ts FROM (SELECT MAX(ts) AS ts FROM samples) a",vec![(12,63,23,128,3)]),
+            ("SELECT MAX(ts),COUNT(*),COUNT(DISTINCT v) FROM samples",vec![(12,255,92,0,3),(8,63,21,129,0),(8,63,21,129,0)]),
+            ("SELECT a.n FROM (SELECT k,COUNT(*) n,GROUP_CONCAT(DISTINCT v) vs FROM samples GROUP BY k) a",vec![(8,63,21,1,0)]),
+            ("SELECT a.n FROM samples b LEFT JOIN (SELECT k,COUNT(ts) n FROM samples GROUP BY k) a ON a.k=b.k",vec![(8,63,21,0,0)]),
+            ("SELECT a.ts FROM samples b LEFT JOIN (SELECT t.* FROM samples t INNER JOIN (SELECT k,MAX(ts) high FROM samples GROUP BY k) g ON g.k=t.k AND t.ts=g.high) a ON b.k=a.k",vec![(12,255,92,128,3)]),
+            ("SELECT DATE_FORMAT(ts,'%Y-%m-%d') d,DATE_FORMAT(ts,'%Y') y,DATE_FORMAT(ts,'%H:%i:%s') t, DATE_FORMAT(ts,'%a%b%w%X%x%%') n FROM samples",vec![(253,255,40,0,31),(253,255,16,0,31),(253,255,52,0,31),(253,255,296,0,31)]),
+        ] {
+            let result=query(&engine,&mut session,sql);
+            let describe=engine.describe_prepared_statement(&mut session,sql).unwrap();
+            let response=QueryEngine::execute_prepared_statement(&engine,&mut session,sql,crate::parser::parse_statement(sql).unwrap()).unwrap().unwrap().materialize().unwrap();
+            let QueryResponse::ResultSet(prepared)=response else{panic!()};
+            for (stage,cols) in [("query",result.columns),("describe",describe),("execute",prepared.columns)] {
+                let actual:Vec<_>=cols.iter().map(|c|column_attributes(c,255)).collect();
+                assert_eq!(actual,expected,"{sql} {stage} populated={populated} {cols:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn protocol_boundaries_for_native_and_materialized_projections() {
+    let dir = tempdir();
+    let engine = open_test_engine(dir.path());
+    let mut session = SessionContext::default();
+    engine
+        .execute("CREATE TABLE ticks(k INT, t DATETIME(6))")
+        .unwrap();
+    engine
+        .execute("INSERT INTO ticks VALUES(1,'2024-01-01 01:02:03.456789'),(2,NULL)")
+        .unwrap();
+    for limit in ["", " LIMIT 0", " LIMIT 1"] {
+        let sql = format!(
+            "SELECT DATE_FORMAT(t,'%Y-%m-%d') AS d, CAST(t AS DATETIME(3)) AS dt FROM ticks{limit}"
+        );
+        let result = query(&engine, &mut session, &sql);
+        let described = engine
+            .describe_prepared_statement(&mut session, &sql)
+            .unwrap();
+        for columns in [&result.columns, &described] {
+            assert_eq!(
+                column_attributes(&columns[0], 255),
+                (253, 255, 40, 0, 31),
+                "{sql}"
+            );
+            assert_eq!(
+                column_attributes(&columns[1], 255),
+                (12, 63, 23, 128, 3),
+                "{sql}"
+            );
+        }
+    }
+    for sql in [
+        "SELECT COUNT(*) n FROM ticks GROUP BY k",
+        "SELECT COUNT(*) OVER () n FROM ticks",
+    ] {
+        let described = engine
+            .describe_prepared_statement(&mut session, sql)
+            .unwrap();
+        let result = query(&engine, &mut session, sql);
+        assert_eq!(
+            column_attributes(&described[0], 255),
+            (8, 63, 21, 129, 0),
+            "{sql}"
+        );
+        assert_eq!(
+            column_attributes(&result.columns[0], 255),
+            (8, 63, 21, 1, 0),
+            "{sql}"
+        );
+    }
+}

@@ -7,6 +7,7 @@ use crate::{Error, ErrorKind};
 
 use super::geo_err;
 use super::types::*;
+use super::wkb::MAX_DEPTH;
 
 fn invalid_wkt(detail: &str) -> Error {
     geo_err(
@@ -29,8 +30,6 @@ pub fn parse_wkt(text: &str) -> Result<Geom, Error> {
     super::validate_shape(&g)?;
     Ok(g)
 }
-
-const MAX_DEPTH: u32 = 32;
 
 struct WktParser<'a> {
     s: &'a [u8],
@@ -242,8 +241,19 @@ impl<'a> WktParser<'a> {
                 self.expect(b'(')?;
                 let mut out = Vec::new();
                 loop {
-                    self.expect(b'(')?;
-                    out.push(self.parse_ring_list()?);
+                    if self.try_empty() {
+                        out.push(Vec::new());
+                    } else {
+                        self.expect(b'(')?;
+                        self.skip_ws();
+                        // Accept the legacy serializer's empty polygon ().
+                        if self.peek() == Some(b')') {
+                            self.pos += 1;
+                            out.push(Vec::new());
+                        } else {
+                            out.push(self.parse_ring_list()?);
+                        }
+                    }
                     self.skip_ws();
                     match self.peek() {
                         Some(b',') => self.pos += 1,
@@ -430,7 +440,11 @@ fn write_into(out: &mut String, geom: &Geom) {
                     if i > 0 {
                         out.push(',');
                     }
-                    push_rings(out, p);
+                    if p.is_empty() {
+                        out.push_str("EMPTY");
+                    } else {
+                        push_rings(out, p);
+                    }
                 }
                 out.push(')');
             }

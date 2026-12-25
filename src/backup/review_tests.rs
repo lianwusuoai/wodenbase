@@ -263,7 +263,7 @@ fn idle_time_fence_does_not_require_later_wal() {
 }
 
 #[test]
-fn reconfiguration_must_publish_an_offline_discard_first() {
+fn offline_discard_is_published_when_repository_returns_before_reconfiguration() {
     let f = Fixture::new();
     let c = &f.coordinator;
     let receipt = archive(&f, &f.repository, 21);
@@ -272,9 +272,6 @@ fn reconfiguration_must_publish_an_offline_discard_first() {
     fs::rename(&f.repository, &parked).unwrap();
     c.configure(&f.repository, Policy::Disabled, true, None)
         .unwrap();
-    let other = f.repository.with_file_name("another");
-    assert!(c.configure(&other, Policy::Manual, false, None).is_err());
-    assert!(!other.exists());
     assert!(
         c.control
             .lock()
@@ -315,6 +312,62 @@ fn reconfiguration_must_publish_an_offline_discard_first() {
     })
     .unwrap();
     assert_eq!(closes, vec![(receipt.durable_through_lsn, true)]);
+}
+
+#[test]
+fn offline_discard_can_switch_without_claiming_the_abandoned_tail() {
+    let f = Fixture::new();
+    let c = &f.coordinator;
+    archive(&f, &f.repository, 21);
+    f.source.execute("UPDATE t SET v=30 WHERE id=1").unwrap();
+    let parked = f.repository.with_file_name("offline");
+    fs::rename(&f.repository, &parked).unwrap();
+    c.configure(&f.repository, Policy::Disabled, true, None)
+        .unwrap();
+    assert!(
+        c.control
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .close_publication_pending
+    );
+    let other = f.repository.with_file_name("another");
+    c.configure(&other, Policy::Manual, false, None).unwrap();
+    {
+        let guard = c.control.lock().unwrap();
+        let state = guard.as_ref().unwrap();
+        assert_eq!(state.lifecycle, "WAITING_BASE");
+        assert_eq!(state.cursor, 0);
+        assert_eq!(state.covered_time, 0);
+        assert!(state.stream_id.is_none());
+        assert!(!state.close_publication_pending);
+    }
+    let base = Fixture::wait(c, c.backup(&other).unwrap()).base_id.unwrap();
+    let old_dest = f.root.path().join("old-recovery-window");
+    restore(
+        &parked,
+        Some(&f.base),
+        None,
+        Target::Latest,
+        &old_dest,
+        None,
+        false,
+    )
+    .unwrap();
+    assert_value(&old_dest, 21);
+    let new_dest = f.root.path().join("replacement-window");
+    restore(
+        &other,
+        Some(&base),
+        None,
+        Target::Latest,
+        &new_dest,
+        None,
+        false,
+    )
+    .unwrap();
+    assert_value(&new_dest, 30);
 }
 
 #[test]

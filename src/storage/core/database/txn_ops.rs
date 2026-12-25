@@ -1074,13 +1074,13 @@ impl Database {
         resolved_scn: u64,
         visible_scn: u64,
     ) -> Result<(), QueryError> {
-        let lsn = self.append_wal(
+        let lsn = crate::engine::executor::mem_budget::with_critical_memory_reservations(|| self.append_wal(
             0,
             WalPayload::CommitVisibility {
                 resolved_scn,
                 visible_scn,
             },
-        )?;
+        ))?;
         if self.config.durability == DurabilityMode::Strict {
             LogManager::sync_durable_to(&self.log, lsn)?;
         }
@@ -2634,10 +2634,17 @@ impl Database {
             .fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Take this before choosing the frontier, through publication of every
+    /// snapshot in the statement. No SQL evaluation or table opens under it.
+    pub(crate) fn historical_admission(&self) -> parking_lot::RwLockReadGuard<'_, ()> {
+        self.temporal_admission.read()
+    }
+
     pub(crate) fn historical_view_as_of(
         &self,
         target_unix_us: u64,
         statement_start_unix_us: u64,
+        visible_scn: u64,
     ) -> Result<TxnView, QueryError> {
         let statement_start_unix_us = if self.is_snapshot_read_only() {
             self.recovery_context
@@ -2646,7 +2653,6 @@ impl Database {
         } else {
             statement_start_unix_us
         };
-        let visible_scn = self.visible_scn();
         let baseline = self.temporal_history.baseline();
         let with_baseline = |view: TxnView| {
             baseline.map_or(view, |baseline| {
@@ -2899,6 +2905,9 @@ impl Database {
 
     pub fn set_undo_retention_ms(&self, ms: u64) -> Result<(), QueryError> {
         let _admission = crate::storage::capture::Admission::enter(self)?;
+        // Acquire before runtime/transaction latches. A maintenance pass must
+        // not clear a newly enabled baseline using a stale disabled policy.
+        let _policy = self.temporal_admission.write();
         // Serialize concurrent SET GLOBAL operations and keep the published
         // runtime value unchanged until the matching durable baseline update
         // succeeds.
@@ -4139,7 +4148,10 @@ impl Database {
             .iter()
             .flat_map(|(_, keys)| keys.iter().cloned())
             .collect();
-        let result = (|| -> Result<Option<(u64, u64)>, QueryError> {
+        // These records belong to admitted writes with deferred dirty pages.
+        // Use the bounded emergency slice to finish their WAL drain; ordinary
+        // admission pressure must not strand the database in fail-stop.
+        let result = crate::engine::executor::mem_budget::with_critical_memory_reservations(|| -> Result<Option<(u64, u64)>, QueryError> {
             #[cfg(test)]
             if FAIL_TXN_WAL_BUFFER_FLUSH.with(|fail| fail.replace(false)) {
                 return Err(crate::util::io_error::map_io_error(
@@ -4256,7 +4268,7 @@ impl Database {
             let owed = self.buffer_pool.finalize_deferred_batch(&finalize)?;
             self.log_owed_page_images(&owed)?;
             Ok(final_lsn)
-        })();
+        });
         match result {
             Ok(lsn) => Ok(lsn),
             Err(err) => {
@@ -6031,6 +6043,12 @@ impl Database {
         // classification below is per bounded candidate window, not per
         // historical transaction or repeatedly over the slot directory.
         let active_txn_heads = self.txns.read().active_undo_heads_with_txn();
+        // Sampling must not split selection of a historical SCN from its pin.
+        // A busy statement can defer this pass. Never wait under maintenance
+        // or hold this guard while scanning or writing undo.
+        let Some(admission) = self.temporal_admission.try_write() else {
+            return false;
+        };
         let runtime = self.runtime_config_read();
         let batch_limit = runtime.undo_purge_batch_records.max(1);
         let retention_ms = runtime.undo_retention.as_millis().min(u128::from(u64::MAX)) as u64;
@@ -6041,6 +6059,7 @@ impl Database {
         // writer's before-image, so treat the frontier as an implicit active
         // snapshot until its commit gap closes.
         let (oldest_registered_snapshot_scn, visible_scn) = self.snapshot_visibility_horizon();
+        drop(admission);
         if oldest_registered_snapshot_scn.is_none()
             && self.retained_index_deletes.load(Ordering::Acquire) == 0
         {
@@ -6089,12 +6108,19 @@ impl Database {
             // Absent creators need positive committed-slot GC classification.
             // Newly published records are outside this captured candidate batch.
             let committed_creator_watermark = self.min_retained_txn_id.load(Ordering::Acquire);
-            let recent_committed_txns = if retention_ms == 0 {
-                HashSet::new()
-            } else {
-                self.temporal_history
-                    .txn_ids_committed_since_for(retain_since.saturating_mul(1_000), &creator_ids)
-            };
+            // A historical reader can outlive the retention window and start
+            // after its creators' transaction slots were collected. Consult
+            // the commit ledger for those creators even after SET GLOBAL ...=0.
+            let recent_committed_txns =
+                if retention_ms == 0 && oldest_registered_snapshot_scn.is_none() {
+                    HashSet::new()
+                } else {
+                    self.temporal_history.txn_ids_committed_since_for(
+                        retain_since.saturating_mul(1_000),
+                        &creator_ids,
+                        oldest_snapshot_scn.unwrap_or(visible_scn),
+                    )
+                };
             // A rolled-back creator has no commit SCN to fence candidate
             // RowIds. Preserve its undo while a registered reader can retain
             // those identities, i.e. one that may predate the end of the
@@ -6768,12 +6794,11 @@ impl Database {
     }
 
     fn purge_obsolete_index_repairs(&self) {
-        // Read-mostly fast path: take a read lock first to check if any
-        // repair entries exist at all. The vast majority of commits in an
-        // OLTP workload have no index repairs to purge; iterating all
-        // active-snapshot shards and re-acquiring the txns write lock for
-        // every such commit is pure overhead. Only fall through to the
-        // write path when there is actual work to do.
+        // Retain the same policy and baseline from the horizon sample through
+        // publication of the compacted ledger. A concurrent admission wins.
+        let Some(_admission) = self.temporal_admission.try_write() else {
+            return;
+        };
         let has_live_repairs = self.index_repair_state.has_writers();
         let (active_oldest, visible_scn) = self.snapshot_visibility_horizon();
         let retention_ms = self.undo_retention_ms();
@@ -6822,19 +6847,29 @@ impl Database {
                 );
             }
         }
+        // No commit at or below the horizon means neither old keys nor
+        // ledger entries can be pruned. Avoid scanning every live transaction
+        // and rewriting an unchanged SCN prefix on each worker tick.
+        if retention_ms != 0
+            && !self
+                .temporal_history
+                .has_commit_through(oldest_snapshot_scn.unwrap_or(visible_scn))
+        {
+            return;
+        }
         // Ledger pruning advances its availability baseline only when there
         // are no active readers. Existing TxnView values carry the baseline
         // captured at their start and therefore cannot observe a newer one.
-        let safe_first_tracked_txn_id = {
-            let txns = self.txns.read();
-            txns.slots
-                .values()
-                .filter(|slot| slot.status.is_in_flight())
-                .map(|slot| slot.txn_id)
-                .min()
-                .unwrap_or_else(|| self.next_txn_id_atomic.load(Ordering::Acquire))
-        };
         let ledger_baseline = if active_oldest.is_none() && retention_ms != 0 {
+            // The slot directory is ordered by transaction id.
+            let safe_first_tracked_txn_id = self
+                .txns
+                .read()
+                .slots
+                .values()
+                .find(|slot| slot.status.is_in_flight())
+                .map(|slot| slot.txn_id)
+                .unwrap_or_else(|| self.next_txn_id_atomic.load(Ordering::Acquire));
             history_oldest
                 .zip(cutoff_unix_us)
                 .map(

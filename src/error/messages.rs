@@ -6,23 +6,43 @@
 use super::{catalog, QueryError};
 
 pub fn no_such_table(qualified_name: &str) -> QueryError {
-    catalog::ER_NO_SUCH_TABLE.error(format!("Table '{qualified_name}' doesn't exist"))
+    let (schema, table) = crate::storage::naming::split_table_name("", qualified_name);
+    catalog::ER_NO_SUCH_TABLE
+        .error(format!("Table '{qualified_name}' doesn't exist"))
+        .with_table(&schema, &table)
 }
 
 pub fn table_exists(table_name: &str) -> QueryError {
-    catalog::ER_TABLE_EXISTS_ERROR.error(format!("Table '{table_name}' already exists"))
+    let (schema, table) = crate::storage::naming::split_table_name("", table_name);
+    catalog::ER_TABLE_EXISTS_ERROR
+        .error(format!("Table '{table_name}' already exists"))
+        .with_table(&schema, &table)
 }
 
 pub fn bad_null(column_name: &str) -> QueryError {
-    catalog::ER_BAD_NULL_ERROR.error(format!("Column '{column_name}' cannot be null"))
+    catalog::ER_BAD_NULL_ERROR
+        .error(format!("Column '{column_name}' cannot be null"))
+        .with_column(column_name)
 }
 
 pub fn bad_field(column_name: &str, context: &str) -> QueryError {
-    catalog::ER_BAD_FIELD_ERROR.error(format!("Unknown column '{column_name}' in '{context}'"))
+    catalog::ER_BAD_FIELD_ERROR
+        .error(format!("Unknown column '{column_name}' in '{context}'"))
+        .with_column(column_name)
+        .with_details(|details| details.clause = Some(context.to_owned()))
+}
+
+pub fn ambiguous_field(column_name: &str, context: &str) -> QueryError {
+    catalog::ER_NON_UNIQ_ERROR
+        .error(format!("Column '{column_name}' in {context} is ambiguous"))
+        .with_column(column_name)
+        .with_details(|details| details.clause = Some(context.to_owned()))
 }
 
 pub fn duplicate_entry(value: &str, key_name: &str) -> QueryError {
-    catalog::ER_DUP_ENTRY.error(format!("Duplicate entry '{value}' for key '{key_name}'"))
+    catalog::ER_DUP_ENTRY
+        .error(format!("Duplicate entry '{value}' for key '{key_name}'"))
+        .with_details(|details| details.index = Some(key_name.to_owned()))
 }
 
 /// Render binary values without embedding terminators or control bytes in

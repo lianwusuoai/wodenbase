@@ -2983,3 +2983,138 @@ fn physical_replica_explain_preserves_authoritative_statistics_and_index_state()
         }
     }
 }
+
+#[test]
+fn half_precision_resident_bulk_build_preserves_typed_payloads_and_restart() {
+    let _env = HnswEnv::set(&[("WB_VECTOR_STORAGE", "paged")]);
+    let dir = tempfile::tempdir_in("/tmp/mydb").unwrap();
+    {
+        let engine = open_strict_test_engine(dir.path());
+        for datatype in ["FLOAT16", "BFLOAT16"] {
+            engine.execute(&format!("CREATE TABLE bulk_{datatype}(id INT PRIMARY KEY,v VECTOR(3,{datatype}) NOT NULL)")).unwrap();
+            for start in (0..2048).step_by(128) {
+                let values = (start..start + 128)
+                    .map(|i| format!("({i},'[{}, {}, 1]')", i % 64, i / 64))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                engine
+                    .execute(&format!("INSERT INTO bulk_{datatype} VALUES {values}"))
+                    .unwrap();
+            }
+            let before = engine.db_for_tests().native_resident_hnsw_build_count();
+            engine.execute(&format!("CREATE INDEX vi ON bulk_{datatype}(v) USING HNSW WITH(metric=l2,m=8,ef_construction=64)")).unwrap();
+            assert_eq!(
+                engine.db_for_tests().native_resident_hnsw_build_count(),
+                before + 1
+            );
+            assert_eq!(scalar(&engine,&format!("SELECT /*+ HNSW_EF(2048) */ id FROM bulk_{datatype} ORDER BY L2_DISTANCE(v,'[63,31,1]') LIMIT 1")),"2047");
+            engine
+                .execute(&format!(
+                    "UPDATE bulk_{datatype} SET v='[63,32,1]' WHERE id=2047"
+                ))
+                .unwrap();
+        }
+        engine.checkpoint().unwrap();
+    }
+    let engine = open_strict_test_engine(dir.path());
+    for datatype in ["FLOAT16", "BFLOAT16"] {
+        assert_eq!(scalar(&engine,&format!("SELECT /*+ HNSW_EF(2048) */ id FROM bulk_{datatype} ORDER BY L2_DISTANCE(v,'[63,32,1]') LIMIT 1")),"2047");
+        assert_eq!(
+            scalar(&engine, &format!("SELECT COUNT(*) FROM bulk_{datatype}")),
+            "2048"
+        );
+    }
+}
+
+#[test]
+fn low_budget_parallel_vector_graph_crash_recovery() {
+    const NAME: &str = "engine::executor::tests::vector_datatypes::low_budget_parallel_vector_graph_crash_recovery";
+    if let Ok(root) = std::env::var("WB_TEST_LOW_BUDGET_RECOVERY_DIR") {
+        let engine = open_strict_test_engine(std::path::Path::new(&root));
+        let mut session = SessionContext::default();
+        if std::env::var("WB_TEST_LOW_BUDGET_RECOVERY_PHASE").unwrap() == "produce" {
+            engine
+                .execute("CREATE TABLE c_vec(id INT PRIMARY KEY,v VECTOR(8,FLOAT16) NOT NULL)")
+                .unwrap();
+            engine
+                .execute("CREATE INDEX vi ON c_vec(v) USING HNSW WITH(metric=cosine)")
+                .unwrap();
+            engine.execute("CREATE GRAPH g ANY PROPERTY GRAPH").unwrap();
+            engine
+                .execute("CREATE UNIQUE GRAPH INDEX gi ON g NODE LABEL Node(k STRING)")
+                .unwrap();
+            engine
+                .execute_with_session(&mut session, "SESSION SET GRAPH g")
+                .unwrap();
+            engine.execute_with_session(&mut session, "BEGIN").unwrap();
+            for id in 1..=50 {
+                engine
+                    .execute_with_session(
+                        &mut session,
+                        &format!("INSERT INTO c_vec VALUES({id},'[1,0,0,0,0,0,0,0]')"),
+                    )
+                    .unwrap();
+                engine
+                    .execute_with_session(&mut session, &format!("MERGE(n:Node {{k:'n:{id}'}})"))
+                    .unwrap();
+            }
+            engine.execute_with_session(&mut session, "COMMIT").unwrap();
+            engine.execute_with_session(&mut session, "BEGIN").unwrap();
+            engine
+                .execute_with_session(
+                    &mut session,
+                    "INSERT INTO c_vec VALUES(999,'[1,0,0,0,0,0,0,0]')",
+                )
+                .unwrap();
+            engine
+                .execute_with_session(&mut session, "MERGE(n:Node {k:'n:999'})")
+                .unwrap();
+            // Deliberately skip destructors, as a process crash does.
+            std::process::exit(86);
+        }
+        assert_eq!(scalar(&engine, "SELECT COUNT(*) FROM c_vec"), "50");
+        assert_eq!(
+            scalar(&engine, "SELECT COUNT(*) FROM c_vec WHERE id=999"),
+            "0"
+        );
+        engine
+            .execute_with_session(&mut session, "SESSION SET GRAPH g")
+            .unwrap();
+        for (sql, expected) in [
+            ("MATCH(n:Node) RETURN COUNT(n)", "50"),
+            ("MATCH(n:Node {k:'n:999'}) RETURN COUNT(n)", "0"),
+        ] {
+            let response = engine
+                .execute_with_session(&mut session, sql)
+                .unwrap()
+                .materialize()
+                .unwrap();
+            assert_eq!(
+                super::support::result_rows(response)[0][0].to_display_string(),
+                expected
+            );
+        }
+        return;
+    }
+    let dir = tempfile::tempdir_in("/tmp/mydb").unwrap();
+    for phase in ["produce", "recover"] {
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["--exact", NAME, "--nocapture"])
+            .env("WB_TEST_LOW_BUDGET_RECOVERY_DIR", dir.path())
+            .env("WB_TEST_LOW_BUDGET_RECOVERY_PHASE", phase)
+            .env("WB_VECTOR_STORAGE", "paged")
+            .env("WB_RECOVERY_PARALLEL", "1");
+        if phase == "recover" {
+            command.env("WB_MEMORY_LIMIT", "128");
+        }
+        let output = command.output().unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(if phase == "produce" { 86 } else { 0 }),
+            "{phase}: {}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}

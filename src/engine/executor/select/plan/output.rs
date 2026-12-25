@@ -331,13 +331,21 @@ pub(in crate::engine::executor::select) fn empty_result_columns_from_fields(
         fields: cols
             .into_iter()
             .map(|m| PlanField {
-                meta: intern_col_meta(m),
+                // This sample lives for one bind only. Sharing metadata across
+                // execution rows would hash and intern every input descriptor.
+                meta: ColMetaRef::Owned(std::sync::Arc::new(m)),
                 value: Value::Null,
             })
             .collect(),
         group: None,
         agg_values: None,
-        schema: PlanRow::empty_schema(),
+        // Wide metadata projections resolve many identifiers against one
+        // immutable schema. Build the existing lookup lazily, once per bind.
+        schema: if stmt.projection.len() > super::super::row_schema::LOOKUP_THRESHOLD {
+            RowSchema::empty().into()
+        } else {
+            PlanRow::empty_schema()
+        },
     };
     projection_result_columns(stmt, &sample, |expr, alias| {
         projected_expr_column(expr, alias, &sample)
@@ -348,7 +356,7 @@ pub(super) fn projection_result_columns(
     sample: &PlanRow,
     mut project_expr: impl FnMut(&Expr, Option<&str>) -> Result<Column, QueryError>,
 ) -> Result<Vec<Column>, QueryError> {
-    let mut columns = Vec::new();
+    let mut columns = Vec::with_capacity(stmt.projection.len());
     let source_order = wildcard_source_order(stmt);
     let metadata_result = sample
         .fields
@@ -524,7 +532,7 @@ pub(super) fn projected_expr_column(
                     column.source = if name.eq_ignore_ascii_case("__HIDDEN_FIRST_VALUE") {
                         column.source.nullable_field()
                     } else {
-                        min_max_column_source(column.source)
+                        column.source.nullable_aggregate(column.column_type)
                     };
                     return Ok(column);
                 }
@@ -595,8 +603,15 @@ pub(super) fn index_aggregate_output_meta(
                     .schema
                     .wire_column_source_with_alias(index, table.alias.as_deref())
             })
-            .unwrap_or_default(),
-        _ => Default::default(),
+            .unwrap_or_default()
+            .nullable_aggregate(output_type),
+        IndexAggOp::CountStar | IndexAggOp::CountColumn(_) | IndexAggOp::CountDistinctColumn(_) => {
+            crate::types::ColumnSource {
+                length: Some(crate::types::COUNT_DISPLAY_WIDTH),
+                flags: crate::mysql::protocol::NOT_NULL_FLAG,
+                ..Default::default()
+            }
+        }
     };
     ColMeta {
         invisible: false,
@@ -604,14 +619,8 @@ pub(super) fn index_aggregate_output_meta(
         alias: None,
         column: output_alias.to_string(),
         column_type: output_type,
-        source: min_max_column_source(source),
+        source,
     }
-}
-
-pub(in crate::engine::executor) fn min_max_column_source(
-    source: crate::types::ColumnSource,
-) -> crate::types::ColumnSource {
-    source.nullable_aggregate()
 }
 
 pub(super) fn plan_expression_metadata_length(expr: &Expr, sample: &PlanRow) -> Option<u32> {
@@ -798,20 +807,36 @@ pub(in crate::engine::executor::select) fn mark_outer_join_fields(
     }
 }
 
-pub(crate) fn physical_expr_type(
-    plan: &PhysicalPlan,
-    expr: &Expr,
-) -> crate::engine::expr_type::ExprType {
-    use crate::engine::expr_type::{infer_expr_type, ExprType, TypeContext};
-    let mut fields = Vec::new();
-    collect_plan_fields(plan, &mut fields);
-    let lookup = FieldLookup::build(&fields);
-    let resolve = |expr: &Expr| {
-        let index = resolve_hash_join_key_index(expr, &lookup)?;
-        let field = fields.get(index)?;
-        Some(ExprType::from_column_type(field.column_type, &field.source))
-    };
-    infer_expr_type(expr, &TypeContext::context_free(&resolve, &|_| None))
+/// Bind all expressions against one immutable operator output. Constants
+/// and rejected candidates never need to materialize any field metadata.
+pub(crate) struct PhysicalExprTypes<'a> {
+    pub(crate) plan: &'a PhysicalPlan,
+    fields: std::cell::OnceCell<(Vec<ColMeta>, FieldLookup)>,
+}
+
+impl<'a> PhysicalExprTypes<'a> {
+    pub(crate) fn new(plan: &'a PhysicalPlan) -> Self {
+        Self {
+            plan,
+            fields: Default::default(),
+        }
+    }
+
+    pub(crate) fn infer(&self, expr: &Expr) -> crate::engine::expr_type::ExprType {
+        use crate::engine::expr_type::{infer_expr_type, ExprType, TypeContext};
+        let resolve = |expr: &Expr| {
+            let (fields, lookup) = self.fields.get_or_init(|| {
+                let mut fields = Vec::new();
+                collect_plan_fields(self.plan, &mut fields);
+                let lookup = FieldLookup::build(&fields);
+                (fields, lookup)
+            });
+            let index = resolve_hash_join_key_index(expr, lookup)?;
+            let field = fields.get(index)?;
+            Some(ExprType::from_column_type(field.column_type, &field.source))
+        };
+        infer_expr_type(expr, &TypeContext::context_free(&resolve, &|_| None))
+    }
 }
 
 pub(in crate::engine::executor::select) fn collect_plan_fields(

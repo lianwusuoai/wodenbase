@@ -7035,6 +7035,98 @@ fn derived_inputs_keep_only_live_columns_and_push_bound_filters() {
 }
 
 #[test]
+fn joined_wildcard_prunes_live_outputs_and_moves_only_local_filters() {
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let engine = open_test_engine(dir.path());
+    engine.execute("CREATE TABLE readings(k INT, rev INT, enabled CHAR(1), amount INT, stamp DATETIME, payload TEXT, hidden INT INVISIBLE)").unwrap();
+    engine
+        .execute("CREATE TABLE tags(ref_id INT, tag INT)")
+        .unwrap();
+    let db = engine.db_for_tests();
+    let optimize = |sql: &str| {
+        let Statement::Select(mut s) = crate::parser::parse_statement(sql).unwrap() else {
+            unreachable!()
+        };
+        crate::planner_decorrelate::derived::pushdown_derived_predicates_with_db(db, &mut s);
+        s
+    };
+    let body = "SELECT x.* FROM (SELECT * FROM readings WHERE 1=1) x,
+        (SELECT k, MAX(rev) AS last_rev FROM readings GROUP BY k) g
+        WHERE x.k=g.k AND x.rev=g.last_rev";
+    let sql = format!(
+        "SELECT d.amount,t.tag FROM ({body}) d LEFT JOIN tags t ON t.ref_id=d.k
+        WHERE d.enabled='0' AND d.stamp>=STR_TO_DATE('2024-01-01 00:00:00','%Y-%m-%d %H:%i:%s') AND t.tag<>0
+        ORDER BY d.rev LIMIT 3,5"
+    );
+    let s = optimize(&sql);
+    let inner = s.derived.as_ref().unwrap().as_select().unwrap();
+    assert_eq!(
+        query_output_column_names(db, inner).unwrap(),
+        ["k", "rev", "amount"]
+    );
+    let residual = crate::parser::expr_to_sql(s.selection.as_ref().unwrap());
+    assert!(
+        residual.contains("tag") && !residual.contains("enabled") && !residual.contains("stamp"),
+        "{residual}"
+    );
+    assert!(inner.limit.is_none());
+    let mut next = inner.clone();
+    crate::planner_decorrelate::derived::pushdown_derived_predicates_with_db(db, &mut next);
+    let scan = next.derived.as_ref().unwrap().as_select().unwrap();
+    let filter = crate::parser::expr_to_sql(scan.selection.as_ref().unwrap());
+    assert!(
+        filter.contains("enabled") && filter.contains("stamp"),
+        "{filter}"
+    );
+    assert_eq!(
+        query_output_column_names(db, scan).unwrap(),
+        ["k", "rev", "amount"]
+    );
+    let group = next.joins[0].derived.as_ref().unwrap().as_select().unwrap();
+    assert!(group.selection.is_none());
+
+    // Repeated passes (including EXPLAIN) must not move a conversion
+    // through a join just because the first pass expanded the wildcard.
+    for (query, column) in [
+        (sql.replace("enabled='0'", "enabled=0"), "enabled"),
+        (
+            sql.replace(" 00:00:00", "").replace(" %H:%i:%s", ""),
+            "stamp",
+        ),
+    ] {
+        let mut mixed = optimize(&query);
+        crate::planner_decorrelate::derived::pushdown_derived_predicates_with_db(db, &mut mixed);
+        assert!(crate::parser::expr_to_sql(mixed.selection.as_ref().unwrap()).contains(column));
+    }
+
+    // Do not skip over an earlier predicate from a different scope either.
+    let guarded = optimize(&sql.replace("AND d.stamp", "AND t.tag / 0 > 1 AND d.stamp"));
+    let remaining = crate::parser::expr_to_sql(guarded.selection.as_ref().unwrap());
+    assert!(
+        remaining.contains("stamp") && !remaining.contains("enabled"),
+        "{remaining}"
+    );
+
+    for blocked in [
+        body.replace("SELECT x.*", "SELECT DISTINCT x.*"),
+        format!("{body} LIMIT 1"),
+        format!("{body} ORDER BY x.k"),
+        body.replace("1=1", "RAND()>0"),
+        body.replace("x.rev=g.last_rev", "x.rev=g.last_rev AND RAND()>0"),
+    ] {
+        let s = optimize(&sql.replace(body, &blocked));
+        let inner = s.derived.as_ref().unwrap().as_select().unwrap();
+        assert!(
+            matches!(
+                inner.projection.as_slice(),
+                [SelectItem::QualifiedWildcard(_)]
+            ),
+            "{blocked}"
+        );
+    }
+}
+
+#[test]
 fn derived_input_null_function_uses_column_statistics() {
     let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
     let engine = open_test_engine(dir.path());
@@ -7223,4 +7315,204 @@ fn leading_range_has_no_equality_discount_in_index_join() {
             "repeated broad probes must compete with a single scan: {plan:?}"
         );
     }
+}
+
+#[test]
+fn sip_preserves_direct_unique_probes_but_filters_nonunique_targets() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    for sql in [
+        "CREATE TABLE driver (a INT, b INT, sel INT)",
+        "CREATE TABLE dim (x INT, y INT, UNIQUE KEY xy(x,y))",
+        "CREATE TABLE detail (k INT, v INT, KEY by_k(k))",
+        "INSERT INTO driver VALUES (1,1,1),(2,2,0),(3,3,0),(4,4,0)",
+        "INSERT INTO dim VALUES (1,1),(1,2),(2,2),(3,3),(4,4)",
+        "INSERT INTO detail VALUES (1,1),(1,2),(2,2),(3,3),(4,4),(5,5)",
+        "ANALYZE TABLE driver",
+        "ANALYZE TABLE dim",
+        "ANALYZE TABLE detail",
+    ] {
+        engine.execute(sql).unwrap();
+    }
+    let targets = |sql: &str| {
+        let Statement::Select(mut select) = parse_statement(sql).unwrap() else {
+            unreachable!()
+        };
+        propagate_sideways_dimension_filters(engine.db_for_tests(), &mut select);
+        let mut parts = Vec::new();
+        split_conjuncts(select.selection.as_ref().unwrap(), &mut parts);
+        parts
+            .into_iter()
+            .filter_map(|expr| match expr {
+                Expr::InSubquery { expr, .. } => match *expr {
+                    Expr::CompoundIdentifier(parts) => Some(parts.join(".")),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(targets("SELECT d.* FROM driver d JOIN dim m ON m.y=d.b AND d.a=m.x JOIN detail t ON t.k=m.x WHERE d.sel=1"), ["t.k"]);
+    assert_eq!(
+        targets("SELECT d.* FROM driver d JOIN dim m ON m.x=d.a WHERE d.sel=1"),
+        ["m.x"]
+    );
+    assert_eq!(targets("SELECT d.* FROM driver d JOIN dim m IGNORE INDEX (xy) ON m.x=d.a AND m.y=d.b WHERE d.sel=1"), ["m.x"]);
+}
+
+#[test]
+fn dict_kernel_frequency_comparisons_match_executor_domains() {
+    let short =
+        |v: &str| Value::SmallString(crate::types::SmallStringBuf::from_slice(v.as_bytes()));
+    let values = [
+        Value::String("Á".into()),
+        short("a"),
+        short("A "),
+        short("a\0"),
+        Value::String("1".into()),
+        short("01"),
+        Value::Int(1),
+        Value::Null,
+        Value::Bytes(b"a".to_vec()),
+    ];
+    for collation in [
+        "utf8mb4_0900_ai_ci",
+        "utf8mb4_bin",
+        "utf8mb4_0900_as_cs",
+        "binary",
+    ] {
+        let id = crate::charset::collation_id(collation);
+        crate::engine::expr::with_compare_collation(Some(id), || {
+            for left in &values {
+                for right in &values {
+                    let expected = crate::engine::expr::compare_values(left, right)
+                        .is_ok_and(|ord| ord.is_eq());
+                    assert_eq!(
+                        stats_values_equal(left, right),
+                        expected,
+                        "{collation}: {left:?}, {right:?}"
+                    );
+                }
+            }
+        });
+    }
+}
+
+#[test]
+fn blocking_order_compares_parallel_heap_and_prices_the_rewritten_input() {
+    crate::util::env::with_vars(
+        &[
+            ("WB_PARALLEL_DEGREE", Some("4")),
+            ("WB_PARALLEL_DISABLE", Some("0")),
+            ("WB_PARALLEL_SORT_DISABLE", Some("0")),
+            ("WB_PARALLEL_USE_ALL_CORES", Some("1")),
+        ],
+        || {
+            let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+            let engine = open_test_engine(dir.path());
+            engine.execute("CREATE TABLE ranked(id BIGINT PRIMARY KEY, k INT, v VARCHAR(1000), KEY by_k(k))").unwrap();
+            engine
+                .execute("INSERT INTO ranked VALUES(1,1,'a'),(2,2,'b'),(3,3,'c')")
+                .unwrap();
+            engine.execute("ANALYZE TABLE ranked").unwrap();
+            let db = engine.db_for_tests();
+            let mut schema = db.table("ranked").unwrap();
+            let stats = &mut Arc::make_mut(&mut schema).stats;
+            stats.row_count = 800_000;
+            stats.heap_page_count = 10_000;
+            let column = stats.columns.get_mut("k").unwrap();
+            column.distinct_count = 8;
+            column.top_values.clear();
+            column.histogram.clear();
+            column.frequency = Default::default();
+            stats
+                .indexes
+                .get_mut("by_k")
+                .unwrap()
+                .prefix_distinct_counts = vec![8];
+            let table = PlanTable::new(schema.id, schema, None);
+            let ctx = crate::engine::cbo::CboContext::from_db(db);
+            let plan = |hint: &str, index: &str, order: &str, offset: usize| {
+                let Statement::Select(select) = parse_statement(&format!(
+                    "SELECT {hint} * FROM ranked {index} WHERE k IN (1,2) ORDER BY {order} LIMIT 5 OFFSET {offset}"
+                ))
+                .unwrap() else {
+                    unreachable!()
+                };
+                let hints = ScanHints {
+                    order_by: &select.order_by,
+                    limit_with_offset: Some(5 + offset),
+                    blocking_order_offset: Some(offset),
+                    index_hints: &select.from[0].index_hints,
+                    query_hints: &select.query_hints,
+                    ..ScanHints::none()
+                };
+                let scan = choose_scan(db, &table, select.selection.clone(), &hints).unwrap();
+                finish_plan(db, &ctx, &select, scan).unwrap()
+            };
+            let serial = plan("/*+ NO_PARALLEL */", "IGNORE INDEX(by_k)", "v,id", 0);
+            let parallel = plan("", "IGNORE INDEX(by_k)", "v,id", 0);
+            let mut checked = false;
+            parallel.walk(|node| {
+                if let PhysicalPlan::ParallelTopK { cost, input, .. } = node {
+                    checked = true;
+                    assert!(cost.startup >= plan_cost_total(input));
+                    assert!(cost.total < plan_cost_total(&serial), "{cost:?}");
+                    assert!(plan_cost_total(&parallel) >= cost.total);
+                }
+            });
+            assert!(checked && plan_cost_total(&parallel) < plan_cost_total(&serial));
+            let automatic = plan("", "", "v,id", 0);
+            assert!(plan_contains_parallel(&automatic), "{automatic:?}");
+            let shallow = plan("", "", "v,id", 2);
+            assert!(plan_contains_parallel(&shallow), "{shallow:?}");
+            let forced = plan("", "FORCE INDEX(by_k)", "v,id", 0);
+            assert!(
+                plan_cost(&forced).io_seq_pages > 0.0,
+                "missing index leaf work"
+            );
+            assert!(!plan_contains_parallel(&forced));
+            let ordered = plan("", "", "id", 0);
+            assert!(!plan_contains_parallel(&ordered), "{ordered:?}");
+            assert!(plan_cost_total(&ordered) < plan_cost_total(&automatic));
+        },
+    );
+}
+
+#[test]
+fn mixed_numeric_cte_frequency_accounts_for_multiple_spellings() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    for q in [
+        "CREATE TABLE dist(x VARCHAR(10),stamp DATETIME DEFAULT '2024-01-01 12:00:00')",
+        "INSERT INTO dist(x) VALUES (''),('00'),('0'),('1'),(NULL)",
+        "ANALYZE TABLE dist",
+    ] {
+        engine.execute(q).unwrap();
+    }
+    let db = engine.db_for_tests();
+    let crate::engine::api::QueryResponse::ResultSet(rs) = engine
+        .execute("SELECT x AS y, stamp FROM dist")
+        .unwrap()
+        .materialize()
+        .unwrap()
+    else {
+        panic!()
+    };
+    let check = |pred: &str| {
+        mixed_numeric_cte_selectivity(
+            &db,
+            &rs.columns,
+            &crate::parser::parse_expr_fragment(pred).unwrap(),
+        )
+    };
+    assert_eq!(check("y=0"), Some(0.6));
+    assert_eq!(check("0<>y"), Some(0.2));
+    assert_eq!(check("y='0'"), None);
+    let predicate=crate::parser::parse_expr_fragment(
+        "stamp >= STR_TO_DATE('2023-12-01 00:00:00','%Y-%m-%d %H:%i:%s') AND y=0 AND stamp < STR_TO_DATE('2024-02-01 00:00:00','%Y-%m-%d %H:%i:%s')"
+    ).unwrap();
+    let schema = TableSchema::synthetic_for_planning("projected", &rs.columns);
+    let sel = projected_cte_selectivity(&db, &rs.columns, &predicate, &schema, 5.0).unwrap();
+    assert!(sel > 0.5 && sel <= 0.6, "{sel}");
 }

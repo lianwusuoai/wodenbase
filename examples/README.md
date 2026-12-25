@@ -1,7 +1,17 @@
 # Client Examples
 
-For server monitoring, see the [PMM deployment and native dashboard profile](../docs/monitoring-pmm.md)
-and its [configuration assets](monitoring/pmm).
+Try wodenbase with the MySQL driver you already use. Pick a language below
+and run its example against a disposable local instance. If you started the
+[quick-start server](../README.md#quick-start), keep port `8738` and skip
+the server build below. The source-build walkthrough uses port `4837`.
+
+- **Business applications.** Try prepared statements, transactions and
+  stored procedures with the examples in the table.
+- **AI and search.** Run the [Java property graph example](#java-property-graph-example),
+  [retrieve related passages with Python](../docs/graph-rag.md#retrieve-passages-in-one-snapshot)
+  or [combine four rankings in SQL](graph-rag/fused.sql).
+- **Monitoring.** Set up [PMM and Grafana](../docs/monitoring-pmm.md) with
+  the [included configuration](monitoring/pmm).
 
 The Java, Python, Go, C++, and Rust examples are runnable programs with result
 checks. They cover connections, SELECT, DDL, parameterized DML, batch inserts,
@@ -26,19 +36,21 @@ Start a local wodenbase instance from the repository root. The Java example can 
 the same server:
 
 ```bash
-cargo build
+cargo build --locked
 WB_DATA_DIR=/tmp/mydb/client-example-data \
-  ./target/debug/wodenbase --host 127.0.0.1 --port 4837
+  ./target/debug/wodenbase --port 4837
 ```
 
-In another terminal, install the Python dependencies and run all four languages:
+In another terminal, install the Python dependencies and run your chosen
+example. Set `WB_PORT` to match your server. Use `all` when you have all four
+toolchains installed.
 
 ```bash
 python3 -m venv /tmp/mydb/client-example-venv
 /tmp/mydb/client-example-venv/bin/python -m pip install -r examples/python/requirements.txt
 export PYTHON=/tmp/mydb/client-example-venv/bin/python
 export WB_PORT=4837
-bash examples/run_client_demo.sh all
+bash examples/run_client_demo.sh python
 ```
 
 Use the commands in the table to run each language separately. Go and Rust
@@ -137,9 +149,9 @@ the example does not download dependencies automatically.
 Start wodenbase from the repository root:
 
 ```bash
-cargo build
+cargo build --locked
 WB_DATA_DIR=/tmp/mydb/jdbc-example-data \
-  ./target/debug/wodenbase --host 127.0.0.1 --port 4837
+  ./target/debug/wodenbase --port 4837
 ```
 
 Run the example in another terminal:

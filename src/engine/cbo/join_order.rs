@@ -379,6 +379,61 @@ pub fn enumerate_inner_joins(
     )
 }
 
+/// A singleton mask always has the graph's original scan and the full
+/// predicate pool. Thus a directed pair has the same inputs in greedy
+/// seeding, refinement and DP. Larger masks can have several incomparable
+/// physical properties, so they must still be priced independently.
+struct JoinSearch<'a> {
+    ctx: &'a CboContext,
+    graph: &'a JoinGraph,
+    hints: &'a [QueryHint],
+    pairs: Vec<std::cell::OnceCell<Box<PhysicalPlan>>>,
+}
+
+impl<'a> JoinSearch<'a> {
+    fn new(ctx: &'a CboContext, graph: &'a JoinGraph, hints: &'a [QueryHint]) -> Self {
+        // Bound scratch space by the same cap as the DP frontier and drop
+        // it before returning the selected plan. No cross-query state.
+        let n = graph.n();
+        let slots = if n <= MAX_DP_TABLES { n * n } else { 0 };
+        Self {
+            ctx,
+            graph,
+            hints,
+            pairs: (0..slots).map(|_| Default::default()).collect(),
+        }
+    }
+
+    fn join(
+        &self,
+        left: u32,
+        right: u32,
+        predicates: &[usize],
+        inputs: impl FnOnce() -> (PhysicalPlan, PhysicalPlan),
+    ) -> PhysicalPlan {
+        let build = || {
+            let (outer, inner) = inputs();
+            choose_join_with_hints(
+                self.ctx,
+                outer,
+                inner,
+                JoinType::Inner,
+                self.graph.combine_predicate_ids(predicates),
+                self.hints,
+            )
+        };
+        if left.is_power_of_two() && right.is_power_of_two() && !self.pairs.is_empty() {
+            let index =
+                left.trailing_zeros() as usize * self.graph.n() + right.trailing_zeros() as usize;
+            return self.pairs[index]
+                .get_or_init(|| Box::new(build()))
+                .as_ref()
+                .clone();
+        }
+        build()
+    }
+}
+
 fn enumerate_inner_joins_with_operation_budget(
     ctx: &CboContext,
     graph: &JoinGraph,
@@ -406,7 +461,8 @@ fn enumerate_inner_joins_with_operation_budget(
     // exponential DPsub.  If the exact search times out, returning this
     // incumbent is dramatically safer than discarding all search work and
     // restarting from the smallest base relation.
-    let incumbent = multi_start_greedy(ctx, graph, query_hints)?;
+    let search = JoinSearch::new(ctx, graph, query_hints);
+    let incumbent = multi_start_greedy(&search)?;
     if n > MAX_DP_TABLES {
         crate::engine::cbo::trace::event(
             "join_dp_skipped",
@@ -469,10 +525,8 @@ fn enumerate_inner_joins_with_operation_budget(
             if mask <= full {
                 if graph.is_connected(mask) {
                     if !enumerate_bipartitions(
-                        ctx,
-                        graph,
+                        &search,
                         mask,
-                        query_hints,
                         &mut dp,
                         &mut planning_budget,
                         &mut candidate_count,
@@ -594,11 +648,8 @@ fn trace_timeout(
 /// chooser as DPsub, so it honours indexes, residuals, CBO constants, and join
 /// hints.  Seed order is derived from scan estimates and stable table names,
 /// never FROM ordinal, making a timeout insensitive to SQL source order.
-fn multi_start_greedy(
-    ctx: &CboContext,
-    graph: &JoinGraph,
-    query_hints: &[QueryHint],
-) -> Option<CompletePlan> {
+fn multi_start_greedy(search: &JoinSearch<'_>) -> Option<CompletePlan> {
+    let graph = search.graph;
     let n = graph.n();
     if n == 0 || n >= u32::BITS as usize {
         return None;
@@ -614,9 +665,7 @@ fn multi_start_greedy(
     let mut first_extensions = [None; u32::BITS as usize];
     for seed in seeds {
         let Some((complete, first)) = complete_greedy_walk(
-            ctx,
-            graph,
-            query_hints,
+            search,
             1u32 << seed,
             graph.scans[seed].clone(),
             (0..graph.cross_preds.len()).collect(),
@@ -669,19 +718,15 @@ fn multi_start_greedy(
     }
     pair_seeds.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     for (left_name, right_name, left_idx, right_idx, joinable, still) in pair_seeds {
-        let head = choose_join_with_hints(
-            ctx,
-            graph.scans[left_idx].clone(),
-            graph.scans[right_idx].clone(),
-            JoinType::Inner,
-            graph.combine_predicate_ids(&joinable),
-            query_hints,
-        );
+        let head = search.join(1u32 << left_idx, 1u32 << right_idx, &joinable, || {
+            (
+                graph.scans[left_idx].clone(),
+                graph.scans[right_idx].clone(),
+            )
+        });
         let rows = estimated_rows(&head);
         let Some((complete, _)) = complete_greedy_walk(
-            ctx,
-            graph,
-            query_hints,
+            search,
             (1u32 << left_idx) | (1u32 << right_idx),
             head,
             still,
@@ -698,18 +743,14 @@ fn multi_start_greedy(
             best = Some(complete);
         }
     }
-    best.map(|best| refine_complete_order(ctx, graph, query_hints, best))
+    best.map(|best| refine_complete_order(search, best))
 }
 
 /// Greedy cardinality ranking can attach a wide dimension early even when it
 /// removes no rows. Price bounded relocations as complete plans so downstream
 /// hash state and spill width participate before a short DP budget expires.
-fn refine_complete_order(
-    ctx: &CboContext,
-    graph: &JoinGraph,
-    query_hints: &[QueryHint],
-    mut best: CompletePlan,
-) -> CompletePlan {
+fn refine_complete_order(search: &JoinSearch<'_>, mut best: CompletePlan) -> CompletePlan {
+    let graph = search.graph;
     #[derive(Clone)]
     struct Prefix {
         head: PhysicalPlan,
@@ -730,14 +771,9 @@ fn refine_complete_order(
         if joinable.is_empty() {
             return None;
         }
-        let head = choose_join_with_hints(
-            ctx,
-            prefix.head,
-            graph.scans[next].clone(),
-            JoinType::Inner,
-            graph.combine_predicate_ids(&joinable),
-            query_hints,
-        );
+        let head = search.join(prefix.placed, right_mask, &joinable, || {
+            (prefix.head, graph.scans[next].clone())
+        });
         Some(Prefix {
             max_rows: prefix.max_rows.max(estimated_rows(&head)),
             head,
@@ -760,7 +796,7 @@ fn refine_complete_order(
     {
         return best;
     }
-    let mut remaining_work = configured_operation_budget(ctx).min(64);
+    let mut remaining_work = configured_operation_budget(search.ctx).min(64);
     for _ in 0..2 {
         let signature = best.signature.clone();
         let Some(order) = signature
@@ -834,9 +870,7 @@ fn refine_complete_order(
 
 #[allow(clippy::too_many_arguments)]
 fn complete_greedy_walk(
-    ctx: &CboContext,
-    graph: &JoinGraph,
-    query_hints: &[QueryHint],
+    search: &JoinSearch<'_>,
     mut placed: u32,
     mut head: PhysicalPlan,
     mut remaining: Vec<usize>,
@@ -844,6 +878,7 @@ fn complete_greedy_walk(
     mut signature: Vec<String>,
     source: &'static str,
 ) -> Option<(CompletePlan, Option<usize>)> {
+    let graph = search.graph;
     let full = (1u32 << graph.n()) - 1;
     let mut first_extension = None;
     while placed != full {
@@ -872,14 +907,9 @@ fn complete_greedy_walk(
         }
         let mut best = None;
         for (right_idx, joinable, still) in connected {
-            let candidate = choose_join_with_hints(
-                ctx,
-                head.clone(),
-                graph.scans[right_idx].clone(),
-                JoinType::Inner,
-                graph.combine_predicate_ids(&joinable),
-                query_hints,
-            );
+            let candidate = search.join(placed, 1u32 << right_idx, &joinable, || {
+                (head.clone(), graph.scans[right_idx].clone())
+            });
             let rows = estimated_rows(&candidate);
             let cost = plan_cost(&candidate);
             let stable_name = graph.scan_names[right_idx].as_str();
@@ -981,14 +1011,13 @@ fn near_cost_streaming_cmp(
 }
 
 fn enumerate_bipartitions(
-    ctx: &CboContext,
-    graph: &JoinGraph,
+    search: &JoinSearch<'_>,
     mask: u32,
-    query_hints: &[QueryHint],
     dp: &mut [Vec<DpCell>],
     planning_budget: &mut PlanningBudget,
     candidate_count: &mut u64,
 ) -> bool {
+    let graph = search.graph;
     // Iterate over every non-empty proper subset of `mask`.
     let mut sub: u32 = (mask - 1) & mask;
     while sub != 0 {
@@ -1008,11 +1037,11 @@ fn enumerate_bipartitions(
             && graph.is_connected(other)
             && graph.has_edge_between(sub, other)
         {
-            *candidate_count += try_join(ctx, graph, sub, other, query_hints, dp) as u64;
+            *candidate_count += try_join(search, sub, other, dp) as u64;
             // Try the reverse so choose_join can pick the better
             // build/probe assignment for asymmetric algorithms.
             if sub != other {
-                *candidate_count += try_join(ctx, graph, other, sub, query_hints, dp) as u64;
+                *candidate_count += try_join(search, other, sub, dp) as u64;
             }
         }
         sub = (sub - 1) & mask;
@@ -1021,13 +1050,12 @@ fn enumerate_bipartitions(
 }
 
 fn try_join(
-    ctx: &CboContext,
-    graph: &JoinGraph,
+    search: &JoinSearch<'_>,
     left_mask: u32,
     right_mask: u32,
-    query_hints: &[QueryHint],
     dp: &mut [Vec<DpCell>],
 ) -> usize {
+    let graph = search.graph;
     let combined = left_mask | right_mask;
     if dp[left_mask as usize].is_empty() {
         return 0;
@@ -1058,15 +1086,9 @@ fn try_join(
             if joinable.is_empty() {
                 continue;
             }
-            let cond = graph.combine_predicate_ids(&joinable);
-            let new_plan = choose_join_with_hints(
-                ctx,
-                left_cell.plan.clone(),
-                right_cell.plan.clone(),
-                JoinType::Inner,
-                cond,
-                query_hints,
-            );
+            let new_plan = search.join(left_mask, right_mask, &joinable, || {
+                (left_cell.plan.clone(), right_cell.plan.clone())
+            });
             // `plan_cost_total` already covers both subtrees because every
             // join operator's cost formula sums `outer_cost.total` (and, for
             // hash join, `inner_cost.total`) into its own total. Adding
@@ -1403,6 +1425,41 @@ mod tests {
                 right_column.to_string(),
             ])),
         }
+    }
+
+    #[test]
+    fn directed_pairs_are_reused_only_within_one_search() {
+        let ctx = empty_ctx();
+        let graph = JoinGraph::new(
+            vec![
+                named_scan("a", 2, &["id"]),
+                named_scan("b", 1000, &["id"]),
+                named_scan("c", 50, &["id"]),
+            ],
+            vec![equi("a", "id", "b", "id"), equi("b", "id", "c", "id")],
+        );
+        let search = JoinSearch::new(&ctx, &graph, &[]);
+        let a = || graph.scans[0].clone();
+        let b = || graph.scans[1].clone();
+        let first = search.join(1, 2, &[0], || (a(), b()));
+        let again = search.join(1, 2, &[0], || panic!("repeated costing"));
+        assert_eq!(plan_cost(&first).total, plan_cost(&again).total);
+        let mut builds = 0;
+        search.join(2, 1, &[0], || {
+            builds += 1;
+            (b(), a())
+        });
+        for _ in 0..2 {
+            search.join(3, 4, &[1], || {
+                builds += 1;
+                (first.clone(), graph.scans[2].clone())
+            });
+        }
+        JoinSearch::new(&ctx, &graph, &[]).join(1, 2, &[0], || {
+            builds += 1;
+            (a(), b())
+        });
+        assert_eq!(builds, 4);
     }
 
     #[test]

@@ -143,6 +143,13 @@ fn aggregate_metadata_preserves_group_order_sources_and_optional_schema() {
                         org_table: String::new(),
                         org_name: String::new(),
                         flags: UNSIGNED_FLAG,
+                        temporal_extremum: matches!(
+                            column_type,
+                            ColumnType::Date
+                                | ColumnType::DateTime
+                                | ColumnType::Time
+                                | ColumnType::Timestamp
+                        ),
                         ..source.clone()
                     };
                     assert_eq!(result.source, nullable);

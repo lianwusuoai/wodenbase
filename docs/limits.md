@@ -279,7 +279,7 @@ available CPU cores (cgroup-aware where applicable):
 
 | Item | Default / formula | Bound |
 | --- | --- | --- |
-| Connection worker threads (`WB_TOKIO_WORKERS`) | cores × 4, min 16 | Positive `usize`, subject to OS/thread resources; connections are assigned to a fixed set of workers on Unix |
+| Connection worker threads (`WB_TOKIO_WORKERS`) | cores × 4, min 16, max 64 | Explicit 1..1024, subject to OS/thread resources; connections are assigned to a fixed set of workers on Unix |
 | Blocking pool baseline | cores × 4, clamp(16, 128), further limited by stack memory | Explicit baseline up to 4096; ordinary growth ceiling up to **8192** (`WB_BLOCKING_POOL_MAX`), also limited by stack memory |
 | Parallel query degree (`WB_PARALLEL_DEGREE`) | 4 | sysvar `wb_parallel_degree` 1 – **256**; startup degree and positive `/*+ PARALLEL(n) */` requests use u32 without that 256 clamp; hint 0 selects the default; actual DOP depends on operator/resource gates |
 | Parallel admission threshold | 100,000 rows (`WB_PARALLEL_MIN_PAGES` 64 pages) | — |
@@ -410,7 +410,9 @@ There is no separate parser byte/token-count cap on ordinary SQL text. On the
 wire, `max_allowed_packet` bounds the command; nesting, complexity, and memory
 guards still apply, as do the additional encoding limits when saving a view.
 
-There is no explicit JOIN source-count rejection. Inner-join dynamic
+Each parsed query block supports at most 128 FROM/JOIN sources; excess
+sources return `ER_TOO_MANY_TABLES` before planning. Native vector compilation
+uses memory-accounted stack segments for recursive plan trees. Inner-join dynamic
 programming is limited to at most 12 relations and a planning work budget;
 13–31 relations use the multi-start incumbent, and 32 or more use a greedy
 fallback. These are optimizer routing thresholds, not SQL table-count caps.
@@ -578,3 +580,5 @@ above):
 5. `max_relay_log_size` is a display-only compatibility setting. Binlog
    rotation has real startup and runtime controls: `WB_BINLOG_ROTATE_BYTES`
    and `max_binlog_size`.
+
+Uncorrelated IN membership sets are retained within query and process memory limits. If a reusable set cannot be admitted, the statement returns an out-of-memory error rather than rescanning its producer for each input row. Equality ANY comparisons share this membership path. Tuple membership uses hashing within compatible equality domains and preserves row-comparison semantics for NULL and mixed domains. Volatile subqueries retain their per-row evaluation semantics.

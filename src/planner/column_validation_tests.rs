@@ -7,8 +7,8 @@ fn binding_scope() -> ColumnScope<'static> {
             canonical_metadata_names: MetadataNamePolicy::QuerySpelling,
             name: "t".into(),
             alias: None,
-            columns: vec!["a".into(), "b".into()],
-            wildcard_columns: vec!["a".into(), "b".into()],
+            columns: vec!["a".into(), "b".into()].into(),
+            wildcard_columns: vec!["a".into(), "b".into()].into(),
             visible: true,
         }],
         outer: None,
@@ -41,8 +41,15 @@ fn column_validation_preserves_scalar_coverage_and_query_alias_boundaries() {
         "SUM(a) OVER (PARTITION BY b ORDER BY output_alias ROWS 1 PRECEDING)",
     ] {
         let expr = crate::parser::parse_expr_fragment(sql).unwrap();
-        validate_expr_columns(engine.db_for_tests(), &expr, &scope, Some(&aliases), true)
-            .unwrap_or_else(|err| panic!("{sql}: {err}"));
+        validate_expr_columns(
+            engine.db_for_tests(),
+            &expr,
+            &scope,
+            Some(&aliases),
+            true,
+            "field list",
+        )
+        .unwrap_or_else(|err| panic!("{sql}: {err}"));
     }
     for (sql, code, name) in [
         ("a + missing", 1054, "missing"),
@@ -54,8 +61,15 @@ fn column_validation_preserves_scalar_coverage_and_query_alias_boundaries() {
         ("other.a", 1054, "a"),
     ] {
         let expr = crate::parser::parse_expr_fragment(sql).unwrap();
-        let err = validate_expr_columns(engine.db_for_tests(), &expr, &scope, Some(&aliases), true)
-            .unwrap_err();
+        let err = validate_expr_columns(
+            engine.db_for_tests(),
+            &expr,
+            &scope,
+            Some(&aliases),
+            true,
+            "field list",
+        )
+        .unwrap_err();
         assert_eq!(err.code(), code, "{sql}: {err}");
         assert!(err.to_string().contains(name), "{sql}: {err}");
     }
@@ -83,8 +97,15 @@ fn column_validation_keeps_first_error_across_case_and_query_hooks() {
         ("ABS(missing_left) + missing_right", "missing_left"),
     ] {
         let expr = crate::parser::parse_expr_fragment(sql).unwrap();
-        let err =
-            validate_expr_columns(engine.db_for_tests(), &expr, &scope, None, true).unwrap_err();
+        let err = validate_expr_columns(
+            engine.db_for_tests(),
+            &expr,
+            &scope,
+            None,
+            true,
+            "field list",
+        )
+        .unwrap_err();
         assert_eq!(err.code(), 1054, "{sql}: {err}");
         assert!(err.to_string().contains(first), "{sql}: {err}");
     }
@@ -100,8 +121,8 @@ fn column_validation_window_frames_exclude_aliases_and_hidden_sources() {
         canonical_metadata_names: MetadataNamePolicy::QuerySpelling,
         name: "hidden".into(),
         alias: None,
-        columns: vec!["hidden_col".into()],
-        wildcard_columns: vec![],
+        columns: vec!["hidden_col".into()].into(),
+        wildcard_columns: vec![].into(),
         visible: false,
     });
     let aliases = HashSet::from(["output_alias".to_string()]);
@@ -120,9 +141,15 @@ fn column_validation_window_frames_exclude_aliases_and_hidden_sources() {
         args[0] = Expr::Identifier(arg.into());
         frame.as_mut().unwrap().start =
             crate::parser::WindowFrameBound::Preceding(Box::new(Expr::Identifier(bound.into())));
-        let err =
-            validate_expr_columns(engine.db_for_tests(), &expr, &scope, Some(&aliases), false)
-                .unwrap_err();
+        let err = validate_expr_columns(
+            engine.db_for_tests(),
+            &expr,
+            &scope,
+            Some(&aliases),
+            false,
+            "where clause",
+        )
+        .unwrap_err();
         assert_eq!(err.code(), 1054);
         assert!(err.to_string().contains(first), "{err}");
     }
@@ -187,5 +214,35 @@ fn wildcard_binding_preserves_aliases_column_order_and_invisible_columns() {
             .unwrap_err()
             .code(),
         1054
+    );
+}
+
+#[test]
+fn catalog_name_binding_keeps_rowid_and_invisible_columns_out_of_wildcards() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    for sql in [
+        "CREATE TABLE bind_columns (a INT, retired INT, secret_num INT INVISIBLE, b INT)",
+        "ALTER TABLE bind_columns DROP COLUMN retired",
+        "ALTER TABLE bind_columns ADD COLUMN first_col INT FIRST",
+    ] {
+        engine.execute(sql).unwrap();
+    }
+    let Statement::Select(select) =
+        parse_statement("SELECT t.a,t.secret_num,t.rowid FROM bind_columns t").unwrap()
+    else {
+        panic!("SELECT")
+    };
+    let db = engine.db_for_tests();
+    let scope = build_column_scope(db, &select, None).unwrap();
+    validate_select_in_column_scope(db, &select, &scope).unwrap();
+    let table = &scope.tables[0];
+    assert!(table.has_column("SeCrEt_NuM") && table.has_column("rowID"));
+    assert!(!table.has_column("retired"));
+    assert!(table.columns.get().is_none() && table.wildcard_columns.get().is_none());
+    assert_eq!(table.wildcard_columns(), ["first_col", "a", "b"]);
+    assert_eq!(
+        table.columns(),
+        ["first_col", "a", "secret_num", "b", "ROWID"]
     );
 }

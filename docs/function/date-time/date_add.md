@@ -31,6 +31,10 @@ Result: 2026-08-31
 
 ## Notes
 
+- Fractional results keep their temporal numeric value even with a string input.
+  An explicit DECIMAL cast preserves microseconds; string-domain arithmetic uses
+  real-number conversion. Text results retain six fractional digits when nonzero.
+
 - See [temporal inputs and precision](README.md#temporal-inputs-and-precision) for SQL mode, input conversion, fractional seconds, and range diagnostics.
 
 - See [interval units](README.md#interval-units) for supported units, compound values, and operator restrictions.

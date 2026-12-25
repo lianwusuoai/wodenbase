@@ -758,6 +758,22 @@ pub(crate) fn register(reg: &mut Registry) {
         Ok(())
     }));
 
+    reg.register(SysVar::session_backed(
+        SysVarDef::new("windowing_use_high_precision", Scope::Both, DataType::Bool)
+            .with_doc("Avoid inverse aggregation of floating-point window frames."),
+        |ctx| {
+            SysVarValue::Bool(
+                ctx.session
+                    .is_none_or(|s| s.sysvars.windowing_use_high_precision),
+            )
+        },
+        |ctx, v| {
+            ctx.session.sysvars.windowing_use_high_precision =
+                v.as_bool().expect("validated boolean");
+            Ok(())
+        },
+    ));
+
     // div_precision_increment — Both. Used by `/` to decide decimal scale.
     reg.register(SysVar::session_backed(
         SysVarDef::new(

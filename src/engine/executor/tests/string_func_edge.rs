@@ -392,3 +392,44 @@ fn strict_insert_select_promotes_string_numeric_warnings_atomically() {
         Value::Int(4)
     );
 }
+
+#[test]
+fn crc32_concat_counts_rendered_bytes_and_preserves_packet_warnings() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    let mut session = SessionContext::default();
+    for sql in [
+        "CREATE TABLE payload (id INT PRIMARY KEY, doc JSON)",
+        "INSERT INTO payload VALUES (1, JSON_ARRAY(REPEAT('a', 1018)))",
+        "SET GLOBAL max_allowed_packet = 1024",
+    ] {
+        engine.execute_with_session(&mut session, sql).unwrap();
+    }
+    // 1022 bytes of JSON + 2 separator bytes. SQL NULL adds no separator.
+    let row = one_row_s(
+        &engine,
+        &mut session,
+        "SELECT CRC32(CONCAT_WS('::', NULL, CAST(doc AS CHAR), '')) FROM payload",
+    );
+    let expected = format!("[\"{}\"]::", "a".repeat(1018));
+    assert_eq!(
+        row,
+        vec![Value::UInt(crc32fast::hash(expected.as_bytes()) as u64)]
+    );
+    for expression in [
+        "CONCAT_WS('::', doc, 'X')",
+        "CONCAT('XYZ', CAST(doc AS CHAR))",
+    ] {
+        let row = one_row_s(
+            &engine,
+            &mut session,
+            &format!("SELECT CRC32({expression}) FROM payload"),
+        );
+        assert_eq!(row, vec![Value::Null]);
+        let warning = one_row_s(&engine, &mut session, "SHOW WARNINGS");
+        assert_eq!(warning[1], Value::Int(1301));
+        assert!(warning[2]
+            .to_display_string()
+            .contains(&expression.split('(').next().unwrap().to_ascii_lowercase()));
+    }
+}

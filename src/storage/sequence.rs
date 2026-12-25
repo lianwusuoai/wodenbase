@@ -927,6 +927,37 @@ fn err_invalid(msg: impl Into<String>) -> QueryError {
 mod tests {
     use super::*;
 
+    #[test]
+    fn sequence_sync_config_rejects_malformed_uuid_separators() {
+        let canonical = "00112233-4455-6677-8899-aabbccddeeff";
+        for valid in [
+            canonical.to_string(),
+            canonical.to_uppercase(),
+            canonical.replace('-', ""),
+        ] {
+            let config = SequenceSyncConfig {
+                remote_apply: true,
+                replicas: vec![valid.clone()],
+                epoch: 1,
+            };
+            assert!(config.validate().is_ok(), "{valid}");
+        }
+        for invalid in [
+            "001122334-455-6677-8899-aabbccddeeff",
+            "-00112233-4455-6677-8899-aabbccddeeff",
+            "00112233-4455-6677-8899-aabbccddeeff-",
+            "----00112233445566778899aabbccddeeff----",
+        ] {
+            let config = SequenceSyncConfig {
+                remote_apply: true,
+                replicas: vec![invalid.to_string()],
+                epoch: 1,
+            };
+            let error = config.validate().expect_err(invalid);
+            assert!(error.is(crate::error::catalog::WB_ER_INVALID_SEQUENCE));
+        }
+    }
+
     fn schema(
         increment: i64,
         min: i64,

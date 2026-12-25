@@ -1,10 +1,17 @@
 # wodenbase SQL Statement Reference
 
-This directory is a continuously maintained manual of the SQL statements currently visible to wodenbase users. Documentation is organized by canonical statement; aliases and
-deprecated spellings are folded into the recommended syntax, and internal parser wrapper
-nodes do not form part of the user interface. For syntax notation, see
-[syntax conventions](syntax-conventions.md), [shared grammar terms](grammar.md),
-[execution contracts](execution-contracts.md), and [runnable example setup](examples.md).
+Find a statement by task or SQL keyword. Each entry explains syntax,
+privileges, results and examples. Look up aliases and deprecated spellings
+under the recommended statement name.
+
+To try the examples, prepare the [shared tables](examples.md) in a disposable
+database. Start with [SELECT](query/select.md), [INSERT](dml/insert.md) and
+[UPDATE](dml/update.md), or try [returning changed rows](../dml-returning.md)
+through your MySQL client.
+
+See [syntax conventions](syntax-conventions.md), [grammar terms](grammar.md)
+and [execution contracts](execution-contracts.md) for rules shared across
+statements.
 
 ## Categories
 
@@ -21,19 +28,22 @@ nodes do not form part of the user interface. For syntax notation, see
 | [Replication and Binlog](replication/README.md) | MySQL replication, binlog management, and wodenbase native replication |
 | [Backup](backup/README.md) | Online backup, jobs, repository listings, and cancellation |
 | [Row Security](security/README.md) | Policies, enforcement and trusted RLS context |
+| [Property graphs](../graph-rag.md) | Graph DDL, GQL traversal, graph indexes and `GRAPH_TABLE` joins |
 | [AI and HTTP Administration](integration/README.md) | AI objects, external-call policy reload, encryption and HTTP status |
 
 ## Inclusion Criteria
 
-- Each page describes one independently identifiable canonical statement with well-defined execution semantics; aliases with exactly the same semantics do not get a separate document.
-- Subordinate constructs such as `WITH`, set operations, `RETURNING`, windows, partitioning, and hints are described within their owning statement and linked to dedicated documentation.
-- Commands whose syntax is accepted but that only retain metadata, return an empty compatibility result, or produce a deprecation warning are still included, and their effect is stated explicitly.
-- AST-internal wrapper states are not user statements. Explicit rejection references for RESOURCE GROUP and TABLESPACE are retained so imports and client probes have a documented error contract. DELIMITER is documented only as a client directive.
-- The MySQL replica receiver is included in every build; receiving requires source and channel configuration.
+Look for `WITH`, set operations, `RETURNING`, windows, partitioning and hints
+under the statements that use them. For imports and client probes, the
+reference also records metadata-only options, empty compatibility results,
+deprecations and the errors for unsupported statements such as
+`RESOURCE GROUP` and `TABLESPACE`.
 
 ## Statement Matrix
 
-The table lists canonical statement entry points; slash-separated names share a page. In-routine constructs require a stored-program body. DELIMITER is client-only. Entries explicitly marked unsupported are recognized for error reporting and are not executable capabilities. Privileges and context restrictions still apply to every executable entry.
+Slash-separated names share a page. Stored-program constructs require a
+routine body. `DELIMITER` is a client directive. Check each entry for
+privileges and transaction requirements.
 
 ### Query and Data Manipulation
 
@@ -136,7 +146,7 @@ The table lists canonical statement entry points; slash-separated names share a 
 | Accepted options with no distinct effect | CHECK/REPAIR compatibility modifiers, CHECKSUM QUICK, and DROP TABLE/VIEW RESTRICT/CASCADE; each owning page states the current limitation |
 | Metadata-only/declarative properties | Declared routine determinism/data-access characteristics and documented table compatibility options do not promise a separate physical engine or purity proof |
 
-Use the linked page for exact syntax, privileges, errors and transaction boundaries. The matrix describes SQL entry points, not a promise that all MySQL option combinations are supported.
+Use the linked page for exact syntax, privileges, errors and transaction boundaries. For migration planning, see the [MySQL compatibility matrix](../mysql80-compatibility.md).
 
 ## Recycle bin administration
 

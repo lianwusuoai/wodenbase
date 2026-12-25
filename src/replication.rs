@@ -6312,8 +6312,19 @@ pub fn handle_admin_sql(sql: &str) -> Result<QueryResponse, QueryError> {
     }
     if upper.starts_with("STOP REPLICA") || upper.starts_with("STOP SLAVE") {
         let (channel, sel) = parse_stop_replica(trimmed, &["STOP REPLICA", "STOP SLAVE"])?;
-        let channel = channel.unwrap_or_else(|| DEFAULT_CHANNEL.to_string());
-        manager.stop_channel_threads(&channel, sel)?;
+        let names = match channel {
+            Some(channel) => vec![channel],
+            None => manager
+                .channels
+                .lock()
+                .map_err(|_| poisoned_lock("replication channels lock poisoned"))?
+                .keys()
+                .cloned()
+                .collect(),
+        };
+        for channel in names {
+            manager.stop_channel_threads(&channel, sel)?;
+        }
         return Ok(QueryResponse::Ok);
     }
     if upper.starts_with("RESET REPLICA") || upper.starts_with("RESET SLAVE") {
@@ -6336,12 +6347,23 @@ pub fn handle_admin_sql(sql: &str) -> Result<QueryResponse, QueryError> {
         } else {
             trimmed.to_string()
         };
-        let channel = parse_channel_only(normalized.trim(), &["RESET REPLICA", "RESET SLAVE"])?
-            .unwrap_or_else(|| DEFAULT_CHANNEL.to_string());
-        if is_all {
-            manager.reset_channel_all(&channel)?;
-        } else {
-            manager.reset_channel(&channel)?;
+        let names = match parse_channel_only(normalized.trim(), &["RESET REPLICA", "RESET SLAVE"])?
+        {
+            Some(channel) => vec![channel],
+            None => manager
+                .channels
+                .lock()
+                .map_err(|_| poisoned_lock("replication channels lock poisoned"))?
+                .keys()
+                .cloned()
+                .collect(),
+        };
+        for channel in names {
+            if is_all {
+                manager.reset_channel_all(&channel)?;
+            } else {
+                manager.reset_channel(&channel)?;
+            }
         }
         return Ok(QueryResponse::Ok);
     }
@@ -6796,10 +6818,10 @@ fn parse_change_source_onto(
                 cfg.ignore_tables = parse_csv_or_paren_list(&value);
             }
             "REPLICATE_WILD_DO_TABLE" | "WILD_DO_TABLE" => {
-                cfg.wild_do_tables = parse_csv_or_paren_list(&value);
+                cfg.wild_do_tables = parse_wild_filter_list(raw_value)?;
             }
             "REPLICATE_WILD_IGNORE_TABLE" | "WILD_IGNORE_TABLE" => {
-                cfg.wild_ignore_tables = parse_csv_or_paren_list(&value);
+                cfg.wild_ignore_tables = parse_wild_filter_list(raw_value)?;
             }
             "SOURCE_DELAY" | "MASTER_DELAY" => {
                 cfg.source_delay_secs = value.parse().map_err(|_| {
@@ -7159,6 +7181,38 @@ pub(crate) fn parse_csv_or_paren_list(raw: &str) -> Vec<String> {
         .collect()
 }
 
+// Decode SQL string escaping before interpreting wildcard escaping. Keeping
+// the raw client spelling makes a parametrized literal backslash into two.
+fn parse_wild_filter_list(raw: &str) -> Result<Vec<String>, QueryError> {
+    let raw = raw.trim();
+    let parts = if raw.starts_with('(') && raw.ends_with(')') {
+        split_top_level_commas(&raw[1..raw.len() - 1])
+    } else {
+        vec![raw.to_owned()]
+    };
+    let mut patterns = Vec::new();
+    for part in parts {
+        let part = part.trim();
+        let decoded = if part.starts_with(['\'', '"']) {
+            match crate::parser::parse_expr_fragment(part)
+                .map_err(|err| error(crate::error::catalog::ER_PARSE_ERROR, err.to_string()))?
+            {
+                crate::parser::Expr::Literal(crate::parser::Literal::String(value)) => value,
+                _ => {
+                    return Err(error(
+                        crate::error::catalog::ER_PARSE_ERROR,
+                        "replication wildcard filter must be a string literal",
+                    ))
+                }
+            }
+        } else {
+            unquote_sql_value(part)
+        };
+        patterns.extend(parse_csv_or_paren_list(&decoded));
+    }
+    Ok(patterns)
+}
+
 /// MySQL `--replicate-do-db` / `--replicate-ignore-db` semantics. When the
 /// DDL has no current schema, `database` is empty and we follow MySQL: an
 /// empty database is allowed only when both lists are empty.
@@ -7319,10 +7373,9 @@ pub(crate) fn is_replication_builtin_ignore(database: &str, table: &str) -> bool
 /// point, silently dropping matches for multi-byte identifiers) and
 /// was O(2^k) on adversarial `%%%...` inputs.
 pub(crate) fn like_match(pattern: &str, input: &str) -> bool {
-    // Replication rules are identifier-shaped strings — no escape, no
-    // CI folding (MySQL's replicate-wild-* is case-exact). Route
-    // through the byte-exact path so pattern semantics stay verbatim.
-    crate::engine::expr::match_like_pattern(input, pattern, None)
+    // Wildcard rules escape literal %, _ and backslash with backslash.
+    // Preserve exact case and Unicode code-point matching for identifiers.
+    crate::engine::expr::match_like_pattern(input, pattern, Some('\\'))
 }
 
 fn require_secure_transport_for_replication() -> bool {
@@ -8129,7 +8182,7 @@ fn replication_dir(data_dir: &Path) -> PathBuf {
 /// Writable process startup calls this under the data-directory lock before
 /// recovery, so unsupported filesystem permissions fail before expensive I/O.
 pub fn prepare_private_metadata_directory(data_dir: &Path) -> std::io::Result<()> {
-    fs::create_dir_all(data_dir)?;
+    crate::util::file::prepare_private_data_root(data_dir)?;
     private_metadata::ChannelDirectory::prepare_replication(data_dir)
 }
 
@@ -9241,6 +9294,43 @@ mod tests {
         assert!(!like_match("test._sers", "test.user"));
         assert!(like_match("", ""));
         assert!(!like_match("a", ""));
+    }
+
+    #[test]
+    fn replication_wildcard_literals_decode_client_escaping_once() {
+        let sql = r"CHANGE REPLICATION SOURCE TO REPLICATE_WILD_DO_TABLE='db.t\\_a%',REPLICATE_WILD_IGNORE_TABLE=('db.t\\%a','db.t\\\\b')";
+        let config = parse_change_source(sql).unwrap();
+        assert_eq!(config.wild_do_tables, vec![r"db.t\_a%"]);
+        assert_eq!(config.wild_ignore_tables, vec![r"db.t\%a", r"db.t\\b"]);
+        assert!(filter_allows_table(&config, "db", "t_a1"));
+        let _mode = crate::parser::ParserSqlModeGuard::activate(
+            crate::engine::api::SQL_MODE_NO_BACKSLASH_ESCAPES,
+        );
+        let config = parse_change_source(sql).unwrap();
+        assert_eq!(config.wild_do_tables, vec![r"db.t\\_a%"]);
+    }
+
+    #[test]
+    fn replication_wildcard_escapes_preserve_literal_identifier_characters() {
+        for (pattern, value, matches) in [
+            (r"db.t\_a%", "db.t_a1", true),
+            (r"db.t\_a%", "db.txa1", false),
+            (r"db.t\%a", "db.t%a", true),
+            (r"db.t\%a", "db.txxa", false),
+            (r"db.t\\a", r"db.t\a", true),
+            (r"db.\_表_", "db._表字", true),
+            (r"db.\_表_", "db.x表字", false),
+        ] {
+            assert_eq!(like_match(pattern, value), matches, "{pattern}: {value}");
+        }
+        let mut config = ReplicationChannelConfig::default();
+        config.wild_do_tables = vec![r"db.t\_a%".into()];
+        assert!(filter_allows_table(&config, "db", "t_a1"));
+        assert!(!filter_allows_table(&config, "db", "txa1"));
+        config.wild_do_tables.clear();
+        config.wild_ignore_tables = vec![r"db.t\_a%".into()];
+        assert!(!filter_allows_table(&config, "db", "t_a1"));
+        assert!(filter_allows_table(&config, "db", "txa1"));
     }
 
     #[test]

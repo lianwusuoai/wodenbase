@@ -692,7 +692,9 @@ pub(crate) fn execute_physical_select(
     super::analyze_stats::register_execution_plan(plan)?;
     let execute = || {
         super::eval::with_subquery_context(db, txn, || {
-            execute_physical_select_inner(db, txn, stmt, plan)
+            let mut response = execute_physical_select_inner(db, txn, stmt, plan)?;
+            publish_group_fields(stmt, plan, &mut response);
+            Ok(response)
         })
     };
     // Install single-table partition pruning around the complete operator
@@ -1016,6 +1018,95 @@ pub(crate) fn execute_compiled_select(
     stmt: &Select,
     compiled: &crate::engine::cache::CompiledSelectPlan,
 ) -> Result<QueryResponse, QueryError> {
+    let mut response = execute_compiled_select_inner(db, txn, stmt, compiled)?;
+    publish_group_fields(stmt, &compiled.physical, &mut response);
+    Ok(apply_merged_output(stmt, response))
+}
+
+// A temporary grouping publishes COUNT as a field, while PREPARE
+// describes an expression. Ordered and DISTINCT aggregates can require
+// a separate sorted input instead of a temporary grouping table.
+pub(in crate::engine::executor) fn publish_group_fields(
+    stmt: &Select,
+    plan: &PhysicalPlan,
+    response: &mut QueryResponse,
+) {
+    if stmt.group_by.is_empty() || crate::planner::limit_usize(stmt.limit.as_ref()) == Some(0) {
+        return;
+    }
+    let aggregates = match super::vec_bridge::hash_aggregate_node(plan) {
+        Some(
+            PhysicalPlan::HashAggregate { aggregates, .. }
+            | PhysicalPlan::ParallelHashAggregate { aggregates, .. },
+        ) => aggregates,
+        // An explicit sort materializes the grouping input even when
+        // the final accumulator itself can stream from that sort.
+        Some(PhysicalPlan::StreamingAggregate {
+            input, aggregates, ..
+        }) if matches!(
+            input.as_ref(),
+            PhysicalPlan::Sort { .. }
+                | PhysicalPlan::ParallelSort { .. }
+                | PhysicalPlan::IncrementalSort { .. }
+        ) =>
+        {
+            aggregates
+        }
+        _ => return,
+    };
+    if aggregates.iter().any(|expr| {
+        matches!(expr, Expr::Function { name, distinct, .. }
+            if *distinct || name.eq_ignore_ascii_case("GROUP_CONCAT")
+                || name.eq_ignore_ascii_case("__GC_ORDERED"))
+    }) {
+        return;
+    }
+    for (i, item) in stmt.projection.iter().enumerate() {
+        // A wildcard changes subsequent slot numbers.
+        let SelectItem::Expr { expr, .. } = item else {
+            break;
+        };
+        if matches!(expr, Expr::Function { name, .. } if name.eq_ignore_ascii_case("COUNT")) {
+            let Ok(columns) = super::derived_response_columns(response) else {
+                return;
+            };
+            if let Some(column) = columns.get_mut(i) {
+                column.source.numeric_field = true;
+            }
+        }
+    }
+}
+
+pub(super) fn apply_merged_output(stmt: &Select, mut response: QueryResponse) -> QueryResponse {
+    if let Some(output) = &stmt.merged_output {
+        let columns = match &mut response {
+            QueryResponse::ResultSet(result) => result.columns.as_mut_slice(),
+            QueryResponse::SharedResultSet(result) => Arc::make_mut(&mut result.columns),
+            QueryResponse::StreamingResultSet(result) => result.columns.as_mut_slice(),
+            _ => return response,
+        };
+        for output in output.iter() {
+            for (index, name) in &output.slots {
+                if let Some(column) = columns.get_mut(*index) {
+                    if let Some(inner) = &output.inner_table {
+                        column.source.table.clone_from(inner);
+                    }
+                    column
+                        .source
+                        .publish_derived(&output.table, Arc::clone(name), output.publish);
+                }
+            }
+        }
+    }
+    response
+}
+
+fn execute_compiled_select_inner(
+    db: &Arc<Database>,
+    txn: TxnView,
+    stmt: &Select,
+    compiled: &crate::engine::cache::CompiledSelectPlan,
+) -> Result<QueryResponse, QueryError> {
     if !compiled.planning_warnings.is_empty() {
         let current = crate::engine::api::statement_warnings_snapshot();
         for (index, warning) in compiled.planning_warnings.iter().enumerate() {
@@ -1185,6 +1276,19 @@ pub(crate) fn execute_compiled_select(
         }
     }
 
+    // Correlated probes consume their result immediately inside this
+    // statement. Avoid a streaming worker for one bounded set of candidates.
+    if !force_batch
+        && crate::engine::params::has_correlated_bindings()
+        && !super::analyze_stats::is_recording()
+    {
+        if let Some(result) =
+            super::simple::bounded_correlated_lookup(db, txn, stmt, &compiled.physical)?
+        {
+            return Ok(QueryResponse::ResultSet(result));
+        }
+    }
+
     // Building a complete vector graph and a top-level streaming worker costs
     // more than the useful work for a single-table range that provably fits in
     // one batch. Scalar aggregates retain the stable plan-estimate gate; plain,
@@ -1309,6 +1413,12 @@ fn refresh_native_result_column_names(
     {
         for (column, item) in columns.iter_mut().zip(&stmt.projection) {
             if let SelectItem::Expr { expr, alias } = item {
+                // Native projection descriptors only carry semantic types.
+                // Preserve the fractional-digit sentinel of a string function.
+                if matches!(expr,Expr::Function{name,..} if name.eq_ignore_ascii_case("DATE_FORMAT"))
+                {
+                    column.source.decimals = Some(31);
+                }
                 if let Some(alias) = alias {
                     column.name.clone_from(alias);
                 } else {
@@ -1471,12 +1581,22 @@ fn execute_physical_select_inner(
                     SMALL_RESULT_PROBE_MAX_ROWS,
                 )? {
                     super::vec_bridge::NativePlanValues::Complete(native, mut rows) => {
+                        let width = native.len();
                         // Present exactly the result metadata the streaming
                         // response would have used (declared precision,
                         // origins, flags), not the batch template's.
-                        let columns = empty_result_columns(stmt, plan)
-                            .or_else(|_| super::describe_select_columns(db, stmt))?;
-                        if columns.len() == native.len() {
+                        // The qualified wildcard was checked slot by slot
+                        // against the compiled input before opening the probe.
+                        let columns = if matches!(
+                            stmt.projection.as_slice(),
+                            [SelectItem::QualifiedWildcard(_)]
+                        ) {
+                            native
+                        } else {
+                            empty_result_columns(stmt, plan)
+                                .or_else(|_| super::describe_select_columns(db, stmt))?
+                        };
+                        if columns.len() == width {
                             let normalizer = super::stream::SelectResultNormalizer::new(
                                 &columns,
                                 &stmt.projection,
@@ -1659,7 +1779,8 @@ const SMALL_RESULT_PROBE_MAX_ROWS: usize = 256;
 /// oversized result, executed again for streaming. That requires a small
 /// estimated result and a statement whose evaluation has no observable side
 /// effects or volatility beyond diagnostics: only explicit plain column/
-/// constant/parameter expressions and the standard aggregates, no wildcards,
+/// constant/parameter expressions, bounded qualified projections and the
+/// standard aggregates. Exclude source-order-dependent wildcards,
 /// subqueries, variables, window functions, row locks or FOUND_ROWS
 /// bookkeeping.
 fn small_result_probe_allowed(db: &Database, stmt: &Select, plan: &PhysicalPlan) -> bool {
@@ -1677,13 +1798,18 @@ fn small_result_probe_allowed(db: &Database, stmt: &Select, plan: &PhysicalPlan)
         || stmt.json_table.is_some()
         || !stmt.named_windows.is_empty()
         || plan_contains_cte_scan(plan)
-        // Views and CTEs carry their own expressions; only base tables keep
-        // every evaluated expression visible in this statement.
+        // Replaying a probe must not resample inputs or re-evaluate
+        // expressions hidden in a derived source or security policy.
+        || stmt.joins.iter().any(|join| join.derived.is_some())
         || !stmt
             .from
             .iter()
             .chain(stmt.joins.iter().map(|join| &join.table))
-            .all(|table| db.table(&table.name).is_ok())
+            .all(|table| {
+                table.sample.is_none()
+                    && table.system_time.is_none()
+                    && db.table(&table.name).is_ok_and(|schema| !schema.row_security.enabled)
+            })
     {
         return false;
     }
@@ -1704,17 +1830,29 @@ fn small_result_probe_allowed(db: &Database, stmt: &Select, plan: &PhysicalPlan)
             | Expr::Like { .. }
             | Expr::Case { .. }
             | Expr::Tuple(_) => false,
-            Expr::Function { name, .. } => !["COUNT", "SUM", "MIN", "MAX", "AVG"]
+            Expr::Function { name, .. } => !["COUNT", "SUM", "MIN", "MAX", "AVG", "ISNULL"]
                 .iter()
-                .any(|aggregate| name.eq_ignore_ascii_case(aggregate)),
+                .any(|builtin| name.eq_ignore_ascii_case(builtin)),
             _ => true,
         })
     }
-    // Wildcards keep the streaming path's source-order expansion.
-    stmt.projection.iter().all(|item| match item {
-        SelectItem::Expr { expr, .. } => pure(expr),
-        SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => false,
-    }) && stmt.selection.as_ref().is_none_or(pure)
+    // A qualified wildcard preserves one relation's column order even
+    // after join reordering. Require the native binding to agree on its
+    // qualifier (an alias can shadow another table name), and bound the
+    // expanded payload before opening the probe. Bare * needs SQL order.
+    let projection_safe = match stmt.projection.as_slice() {
+        [SelectItem::QualifiedWildcard(qualifier)] => {
+            super::vec_bridge::qualified_output_layout(plan, qualifier).is_some_and(|layout| {
+                bounded_projection_bytes(layout.output_fields(), SMALL_RESULT_PROBE_MAX_ROWS)
+                    .is_some()
+            })
+        }
+        items => items
+            .iter()
+            .all(|item| matches!(item, SelectItem::Expr { expr, .. } if pure(expr))),
+    };
+    projection_safe
+        && stmt.selection.as_ref().is_none_or(pure)
         && stmt.having.as_ref().is_none_or(pure)
         && stmt.group_by.iter().all(pure)
         && stmt.order_by.iter().all(|order| pure(&order.expr))
@@ -1839,6 +1977,10 @@ fn bounded_native_projection_bytes(
         return None;
     }
     let template = super::vec_bridge::preflight_query_output_template(plan).ok()??;
+    bounded_projection_bytes(&template, rows)
+}
+
+fn bounded_projection_bytes(template: &[PlanField], rows: usize) -> Option<usize> {
     let bytes = template.iter().try_fold(0usize, |bytes, field| {
         let heap = match field.column_type {
             crate::types::ColumnType::VarString => {
@@ -2673,7 +2815,7 @@ pub(super) fn execute_plan_rows_inner(
             let metas = synthetic_plan_metas(relation, columns);
             let mut cursor = super::JsonTableRows::new(source)?;
             let mut out = Vec::new();
-            while let Some(values) = cursor.next()? {
+            while let Some(values) = cursor.next(source)? {
                 let row = PlanRow {
                     fields: metas
                         .iter()
@@ -3042,7 +3184,9 @@ pub(super) fn execute_plan_rows_inner(
                         high.clone(),
                         *reverse,
                         filter,
+                        None,
                         projection,
+                        true,
                     )
                 })
             }
@@ -3060,10 +3204,19 @@ pub(super) fn execute_plan_rows_inner(
             index,
             query_probe,
             filter,
+            projected_columns,
             ..
         } => {
             let txn = crate::engine::executor::temporal::txn_for_table(txn, table);
-            execute_spatial_scan(db, txn, table, index, query_probe, filter)
+            execute_spatial_scan(
+                db,
+                txn,
+                table,
+                index,
+                query_probe,
+                filter,
+                projected_columns.clone(),
+            )
         }
         PhysicalPlan::FilteredVectorTopK { .. } => {
             filtered_vector::execute_filtered_vector_topk(db, txn, plan)
@@ -4823,8 +4976,20 @@ fn execute_plan_stream_inner(
             index,
             query_probe,
             filter,
+            projected_columns,
             ..
-        } => open_spatial_scan(db, txn, table, index, query_probe, filter),
+        } => {
+            let txn = crate::engine::executor::temporal::txn_for_table(txn, table);
+            open_spatial_scan(
+                db,
+                txn,
+                table,
+                index,
+                query_probe,
+                filter,
+                projected_columns.clone(),
+            )
+        }
         PhysicalPlan::FulltextScan { .. } => fulltext_stream::open(db, txn, plan, rank),
         PhysicalPlan::GraphTableScan { .. } => Ok(Box::new(graph_source::open(db, txn, plan)?)),
         PhysicalPlan::RrfFusion { .. } => super::hybrid::open_plan(db, txn, plan),
@@ -5272,7 +5437,7 @@ fn execute_plan_stream_limited(
                     )
                 })?
             } else if *covering {
-                read_plan_table_entries_chunked_limited(
+                read_plan_table_entries_chunked(
                     db,
                     txn,
                     table,
@@ -5282,11 +5447,11 @@ fn execute_plan_stream_limited(
                     *reverse,
                     filter,
                     projection,
-                    max_rows,
+                    Some(max_rows),
                 )?
             } else {
                 super::analyze_stats::with_range_scan_plan(plan, || {
-                    read_plan_table_ids_range_chunked_limited(
+                    read_plan_table_ids_range_chunked(
                         db,
                         txn,
                         table,
@@ -5295,7 +5460,7 @@ fn execute_plan_stream_limited(
                         high.clone(),
                         *reverse,
                         filter,
-                        max_rows,
+                        Some(max_rows),
                         projection,
                         true,
                     )
@@ -5324,7 +5489,7 @@ fn execute_plan_stream_limited(
         } => {
             let start = super::analyze_stats::is_recording().then(std::time::Instant::now);
             let io_start = start.map(|_| db.buffer_stats_counts());
-            let rows = read_plan_table_entries_chunked_limited(
+            let rows = read_plan_table_entries_chunked(
                 db,
                 txn,
                 table,
@@ -5334,7 +5499,7 @@ fn execute_plan_stream_limited(
                 *reverse,
                 filter,
                 projected_columns.as_deref().map(|v| v.as_slice()),
-                max_rows,
+                Some(max_rows),
             )?;
             if let Some(start) = start {
                 super::analyze_stats::record_with_io_snapshot(

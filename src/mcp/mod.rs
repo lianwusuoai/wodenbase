@@ -549,7 +549,7 @@ impl<E: QueryEngine> Handler<E> {
                 SqlArgs {
                     database: a.database,
                     session_id: a.session_id,
-                    sql: Some(format!("EXPLAIN {}", a.sql)),
+                    sql: Some(format!("{}{}", sql::EXPLAIN_PREFIX, a.sql)),
                     params: a.params,
                     timeout_ms: a.timeout_ms,
                     request_id: a.request_id,

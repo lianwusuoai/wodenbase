@@ -5044,6 +5044,8 @@ impl TableSchema {
                 crate::error::catalog::ER_BAD_FIELD_ERROR,
                 format!("unknown column '{name}'"),
             )
+            .with_column(name)
+            .with_table(&self.database, &self.name)
         })
     }
 
@@ -5191,10 +5193,19 @@ impl TableSchema {
     ///     in bytes, or the TEXT/BLOB cap; `None` falls back to the
     ///     type-derived default.
     pub fn wire_column_source(&self, idx: usize) -> crate::types::ColumnSource {
+        self.wire_column_source_with_alias(idx, None)
+    }
+
+    /// Bind the visible alias directly while preserving the catalog origin.
+    pub fn wire_column_source_with_alias(
+        &self,
+        idx: usize,
+        alias: Option<&str>,
+    ) -> crate::types::ColumnSource {
         use crate::mysql::protocol::{
             AUTO_INCREMENT_FLAG, BINARY_FLAG, BLOB_FLAG, ENUM_FLAG, MULTIPLE_KEY_FLAG,
-            NOT_NULL_FLAG, NO_DEFAULT_VALUE_FLAG, PRI_KEY_FLAG, SET_FLAG, UNIQUE_KEY_FLAG,
-            UNSIGNED_FLAG,
+            NOT_NULL_FLAG, NO_DEFAULT_VALUE_FLAG, PART_KEY_FLAG, PRI_KEY_FLAG, SET_FLAG,
+            UNIQUE_KEY_FLAG, UNSIGNED_FLAG,
         };
         let column = &self.columns[idx];
         let mut flags: u16 = 0;
@@ -5231,36 +5242,58 @@ impl TableSchema {
             DataTypeKind::Blob { .. } => flags |= BLOB_FLAG | BINARY_FLAG,
             _ => {}
         }
-        if column
+        // Flags, display width and wire charset use the same binding.
+        let declared_collation = column
             .collation
             .as_deref()
-            .and_then(|name| crate::charset::resolve_collation(name).ok())
-            .is_some_and(|collation| collation.binary)
-        {
+            .and_then(|name| crate::charset::resolve_collation(name).ok());
+        if declared_collation.is_some_and(|info| info.binary) {
             flags |= BINARY_FLAG;
         }
+        let text_collation = || {
+            declared_collation.unwrap_or_else(|| {
+                crate::charset::resolve_collation(
+                    column
+                        .collation
+                        .as_deref()
+                        .unwrap_or(crate::charset::DEFAULT_COLLATION),
+                )
+                .expect("catalog collation must be validated before binding")
+            })
+        };
+        // Only automatic TIMESTAMP fields carry these extra attributes.
+        // DDL canonicalizes NOW and its synonyms to CURRENT_TIMESTAMP[(fsp)].
         if matches!(column.data_type, DataTypeKind::Timestamp { .. }) {
-            flags |= crate::mysql::protocol::TIMESTAMP_FLAG;
+            if column.on_update_expr.is_some() {
+                flags |= crate::mysql::protocol::TIMESTAMP_FLAG
+                    | crate::mysql::protocol::ON_UPDATE_NOW_FLAG;
+            } else if column
+                .default_expr
+                .as_deref()
+                .is_some_and(|s| s == "CURRENT_TIMESTAMP" || s.starts_with("CURRENT_TIMESTAMP("))
+            {
+                flags |= crate::mysql::protocol::TIMESTAMP_FLAG;
+            }
         }
-        if column.on_update_expr.is_some() {
-            flags |= crate::mysql::protocol::ON_UPDATE_NOW_FLAG;
-        }
-        // All primary-key parts carry PRI. Secondary-key UNIQUE/MULTIPLE
-        // flags describe only the leading part (MySQL setup_key_part_field).
-        // Accumulate independently when a column leads several indexes.
+        // PART_KEY describes every declared key column, including trailing
+        // parts. UNIQUE/MULTIPLE apply only to leading secondary key parts.
         if self
             .primary_key
             .iter()
             .any(|c| c.eq_ignore_ascii_case(&column.name))
         {
-            flags |= PRI_KEY_FLAG | NOT_NULL_FLAG;
+            flags |= PRI_KEY_FLAG | PART_KEY_FLAG | NOT_NULL_FLAG;
         }
         for index in self.iter_public_indexes().filter(|index| !index.primary) {
-            if index
-                .columns
-                .first()
-                .is_some_and(|c| c.eq_ignore_ascii_case(&column.name))
-            {
+            // Functional expressions and INCLUDE payloads do not make
+            // their input columns key parts. Invisible public indexes do.
+            let Some(pos) = index.columns.iter().enumerate().position(|(pos, name)| {
+                name.eq_ignore_ascii_case(&column.name) && index.key_expression(pos).is_none()
+            }) else {
+                continue;
+            };
+            flags |= PART_KEY_FLAG;
+            if pos == 0 {
                 flags |= if index.unique && index.predicate.is_none() && index.columns.len() == 1 {
                     UNIQUE_KEY_FLAG
                 } else {
@@ -5272,13 +5305,7 @@ impl TableSchema {
         // for unparameterised flavours so the protocol falls back to
         // the type-derived default (e.g. 65_535 for VARCHAR).
         let text_max_bytes_per_character = || {
-            let collation = column
-                .collation
-                .as_deref()
-                .unwrap_or(crate::charset::DEFAULT_COLLATION);
-            crate::charset::resolve_collation(collation)
-                .ok()
-                .and_then(|collation| crate::charset::resolve_charset(collation.charset).ok())
+            crate::charset::resolve_charset(text_collation().charset)
                 .map(|charset| u32::from(charset.max_len))
                 .unwrap_or(1)
         };
@@ -5349,12 +5376,7 @@ impl TableSchema {
             | DataTypeKind::VarChar { .. }
             | DataTypeKind::Text { .. }
             | DataTypeKind::Enum { .. }
-            | DataTypeKind::Set { .. } => Some(crate::charset::collation_id(
-                column
-                    .collation
-                    .as_deref()
-                    .unwrap_or(crate::charset::DEFAULT_COLLATION),
-            )),
+            | DataTypeKind::Set { .. } => Some(text_collation().id),
             _ => None,
         };
         // A materialized derived/CTE column has a visible table name, but no
@@ -5395,10 +5417,17 @@ impl TableSchema {
             collation_coercibility: Some(2),
             dynamic_parameter: false,
             round_decimal_result: false,
+            derived_origin: None,
             canonical_metadata_name: false,
+            temporal_extremum: false,
+            group_concat: false,
+            numeric_field: false,
             wire_type,
             schema: self.database.clone(),
-            table: self.name.clone(),
+            table: alias
+                .filter(|name| !name.is_empty())
+                .unwrap_or(&self.name)
+                .to_owned(),
             org_table,
             org_name,
             flags,
@@ -5407,18 +5436,6 @@ impl TableSchema {
             decimals,
             collation_id,
         }
-    }
-
-    pub fn wire_column_source_with_alias(
-        &self,
-        idx: usize,
-        alias: Option<&str>,
-    ) -> crate::types::ColumnSource {
-        let mut source = self.wire_column_source(idx);
-        if let Some(alias) = alias.filter(|alias| !alias.is_empty()) {
-            source.table = alias.to_string();
-        }
-        source
     }
 
     /// Existing row images were validated when written. Retry only a failed
@@ -5802,10 +5819,10 @@ impl TableSchema {
         })?;
         let idx = self.column_index(col)?;
         let mbr = match values.get(idx) {
-            Some(Value::Geometry(b)) => crate::engine::geo::mbr_of(b),
-            _ => None,
+            Some(Value::Geometry(b)) => crate::engine::geo::mbr_of(b)?,
+            _ => return Err(crate::engine::geo::invalid_gis_data("spatial index")),
         };
-        // Empty / missing geometry → degenerate box at the origin (spatial
+        // Empty geometry → degenerate box at the origin (spatial
         // columns are NOT NULL; an empty geometry has no extent).
         let (minx, miny, maxx, maxy) = mbr
             .map(|m| (m.minx, m.miny, m.maxx, m.maxy))

@@ -73,18 +73,6 @@ pub(crate) fn propagate_sideways_dimension_filters(db: &Database, select: &mut S
             max_source_rows
         }
     };
-    let source_is_selective = |alias: &str, filters: &[Expr]| -> bool {
-        let Some(table) = tables.iter().find(|table| table.alias == alias) else {
-            return false;
-        };
-        let Some(filter) = combine_conjuncts(filters.to_vec()) else {
-            return false;
-        };
-        let total_rows = table.row_count.max(1) as f64;
-        estimate_filter_rows(&table.schema, &filter, total_rows) / total_rows
-            <= max_source_selectivity
-    };
-
     let mut where_conjuncts: Vec<Expr> = Vec::new();
     if let Some(e) = &select.selection {
         split_conjuncts(e, &mut where_conjuncts);
@@ -220,24 +208,26 @@ pub(crate) fn propagate_sideways_dimension_filters(db: &Database, select: &mut S
     let mut added: HashSet<(String, String)> = HashSet::new();
     let mut new_predicates: Vec<Expr> = Vec::new();
 
-    let source_aliases: Vec<String> = {
-        let mut v: Vec<String> = const_filters
-            .keys()
-            .filter(|a| {
-                let filters = const_filters.get(*a).map(Vec::as_slice).unwrap_or(&[]);
-                tables
-                    .iter()
-                    .any(|table| table.alias == **a && table.schema.id != 0)
-                    && row_count_of(a) <= source_row_limit(filters)
-                    && source_is_selective(a, filters)
-            })
-            .cloned()
-            .collect();
-        v.sort();
-        v
-    };
+    let mut sources = Vec::new();
+    for source in &tables {
+        let Some(filters) = const_filters.get(&source.alias) else {
+            continue;
+        };
+        if source.schema.id == 0 || source.row_count > source_row_limit(filters) {
+            continue;
+        }
+        let Some(filter) = combine_conjuncts(filters.clone()) else {
+            continue;
+        };
+        let total = source.row_count.max(1) as f64;
+        let rows = estimate_filter_rows(&source.schema, &filter, total);
+        if rows / total <= max_source_selectivity {
+            sources.push((&source.alias, rows));
+        }
+    }
+    sources.sort_unstable_by_key(|(alias, _)| *alias);
 
-    for source_alias in &source_aliases {
+    for (source_alias, source_rows) in sources {
         let mut visited: HashSet<String> = HashSet::new();
         visited.insert(source_alias.clone());
         let mut queue: VecDeque<(String, Vec<SipStep>)> = VecDeque::new();
@@ -291,7 +281,17 @@ pub(crate) fn propagate_sideways_dimension_filters(db: &Database, select: &mut S
                         || tables
                             .iter()
                             .any(|table| table.alias == target_alias && table.schema.id == 0);
-                    if !transit_too_big
+                    // A single-column IN can only duplicate (or weaken) a
+                    // direct unique lookup. Keep the join edge and continue
+                    // exploring longer paths to non-unique targets.
+                    let direct_lookup = path.is_empty()
+                        && source_rows <= 64.0
+                        && tables
+                            .iter()
+                            .find(|table| table.alias == target_alias)
+                            .is_some_and(|table| has_unique_join_key(table, &graph[source_alias]));
+                    if !direct_lookup
+                        && !transit_too_big
                         && !target_not_larger
                         && !added.contains(&key)
                         && !already_in_lookup.contains(&key)
@@ -324,6 +324,28 @@ pub(crate) fn propagate_sideways_dimension_filters(db: &Database, select: &mut S
     let mut combined = where_conjuncts;
     combined.extend(new_predicates);
     select.selection = combine_conjuncts(combined);
+}
+
+/// Check all equalities on this edge, independently of the first
+/// column chosen by the breadth-first walk. This is a costing decision,
+/// never a uniqueness proof used to remove a join or a predicate.
+fn has_unique_join_key(target: &SipTable, neighbors: &[(String, String, String)]) -> bool {
+    target.schema.iter_queryable_indexes().any(|index| {
+        index.unique
+            && index.index_type.eq_ignore_ascii_case("BTREE")
+            && !index.has_expression_parts()
+            && !index.has_prefix_columns()
+            && index_allowed_by_hints(
+                &index.name,
+                &target.reference.index_hints,
+                IndexHintScope::Join,
+            )
+            && index.columns.iter().all(|column| {
+                neighbors.iter().any(|(alias, _, key)| {
+                    *alias == target.alias && column.eq_ignore_ascii_case(key)
+                })
+            })
+    })
 }
 
 /// Drop any `db.` prefix the qualification pass put on a table name —

@@ -1,14 +1,23 @@
 # wodenbase CLI
 
-`wodenbase-cli` is wodenbase's Rust command-line client. It provides an interactive SQL
-monitor, script execution, TLS, completion and formatted results over the MySQL
-classic protocol. The client is an independent crate and does not link the server
-engine. Packages built from this checkout include it alongside the server and
-the backup tool.
+Run interactive queries, execute scripts and export formatted results with
+`wodenbase-cli`. The Rust client speaks the MySQL classic protocol and
+includes TLS support, SQL completion and command history.
 
-The [1.1.2 release packages](release-notes-1.1.2.md#downloads) include a
-PGO-built client for each published platform. Extract the archive and run
-`./wodenbase-cli` on macOS/Linux or `wodenbase-cli.exe` on Windows.
+The [1.1.5 release packages](release-notes-1.1.5.md#downloads) include the
+PGO-built client alongside the server and backup launcher. After
+[starting the server](../README.md#run-a-downloaded-binary), open a second
+terminal in the extracted directory. On macOS or Linux, connect with the
+following command.
+
+```sh
+./wodenbase-cli --no-config -h127.0.0.1 -P8738 -uroot -p test
+```
+
+On Windows, replace `./wodenbase-cli` with `.\wodenbase-cli.exe` in PowerShell.
+Enter the initial password when prompted. Try the
+[orders example](../README.md#connect-and-try-sql) or go to
+[scripts and output](#scripts-and-output).
 
 ## Build and connect
 
@@ -42,8 +51,8 @@ unchanged after removing the client delimiter.
 
 ```sql
 SELECT 1 AS answer;
-SELECT * FROM orders LIMIT 5\G
-USE reporting;
+SELECT VERSION() AS server_version\G
+USE test;
 ```
 
 Tab completes SQL keywords, client commands, databases, tables and columns. Object
@@ -244,8 +253,9 @@ version. Boolean options accept `--option` or `--option=true|false`.
 The initial client connection uses `utf8mb4`. SQL mode changes are tracked through
 server response metadata, including `ANSI_QUOTES` and `NO_BACKSLASH_ESCAPES`.
 Keep session tracking enabled for correct splitting after SQL-mode changes.
-This is a MySQL classic-protocol client, not MySQL Shell or a dump/backup tool.
-The first version does not implement MySQL option files, automatic reconnection,
+For physical backups and restores, use [wodenbase-backup](backup-and-recovery.md).
+The CLI uses its own [configuration file](#configuration-and-parameter-reference)
+and TCP connections. It does not support MySQL option files, automatic reconnection,
 Unix sockets, named pipes, pager, tee, external editors, system commands, protocol
 compression options or alternative input encodings. Unsupported options and local
 commands produce errors. SQL support remains determined by the server.

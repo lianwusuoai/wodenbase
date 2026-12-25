@@ -85,8 +85,12 @@ See the [service guide](https://github.com/yzsind/wodenbase/blob/main/docs/windo
 '''
     (payload / 'README.md').write_text(f'''# wodenbase {version}
 
-A MySQL-protocol-compatible database. Use a fresh data directory for a new
-installation. Check physical format compatibility before reusing existing data.
+A high-performance MySQL-compatible database for HTAP and AI agents.
+Use the included SQL client to run transactions, analyze live data and
+search vectors. This package includes the server, client and backup launcher.
+
+Start with a fresh data directory. Before reusing existing data, check
+[version compatibility](https://github.com/yzsind/wodenbase/blob/main/docs/changing-versions.md).
 
 ## Quick start
 
@@ -94,10 +98,11 @@ Extract this package and open a terminal in the extracted directory.
 Start the server:
 
 ```{shell}
-{server} --data-dir ./data --host 127.0.0.1 --port 8738
+{server} --data-dir ./data --port 8738
 ```
 
-Connect from another terminal in the same directory:
+By default, the server listens on `0.0.0.0:8738` (all IPv4 interfaces).
+Open another terminal in the same directory and connect locally.
 
 ```{shell}
 {client} --no-config -h127.0.0.1 -P8738 -uroot -p test
@@ -106,6 +111,18 @@ Connect from another terminal in the same directory:
 A fresh data directory creates the loopback-only `root@localhost` account with
 password `root`. Set the `WB_ROOT_PASSWORD` environment variable before the
 first startup to choose a different password. TLS is advertised by default.
+
+At the SQL prompt, check your connection and try a vector distance calculation.
+
+```sql
+SELECT VERSION(), DATABASE();
+SELECT L2_DISTANCE(STRING_TO_VECTOR('[1,0,0]'),
+                   STRING_TO_VECTOR('[1,1,0]')) AS distance;
+```
+
+The selected database is `test` and the distance is `1`. Try the
+[application examples](https://github.com/yzsind/wodenbase/blob/main/examples/README.md)
+to connect with your own MySQL driver.
 {service}
 
 ## Included tools

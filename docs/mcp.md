@@ -1,8 +1,10 @@
 # MCP Server
 
-wodenbase provides an optional Model Context Protocol (MCP) endpoint for AI clients.
-The endpoint executes SQL with the same accounts, roles, row security policies,
-transactions and resource limits as MySQL and the [REST SQL API](rest-api.md).
+Connect an AI client to wodenbase through the built-in Model Context Protocol
+(MCP) server. An agent can discover tables, inspect schemas and query plans,
+and execute parameterized SQL. The endpoint uses the same accounts, roles, row
+security policies, transactions and resource limits as the MySQL listener
+and [REST SQL API](rest-api.md).
 It supports MCP `2026-07-28` and `2025-11-25` over Streamable HTTP.
 
 ## Enable MCP
@@ -147,6 +149,12 @@ A successful `get_request` or `cancel_request` lookup has `isError: false` even
 when the inspected SQL request failed; its stored `error` is execution status
 data. `cancel_requested` is false when no cancellation was issued, including
 when the request was already complete.
+
+SQL errors and warnings in `structuredContent` can include a `details`
+object with a syntax position, target object, clause or input row. The
+text summary omits input values. Use `mysql_errno` and `sqlstate` to classify conditions and
+`statement_index` to identify the failed SQL item. See
+[Error codes and diagnostics](error-codes.md#diagnostic-details).
 
 The delivery deadline begins after tool completion; it does not shorten the
 SQL execution timeout. Completed responses have a 30-second delivery deadline independent of body

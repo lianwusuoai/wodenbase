@@ -239,6 +239,12 @@ pub(super) fn compile_aggregate_final_filter(
     })
 }
 
+fn counts_every_row(expr: &Expr) -> bool {
+    matches!(expr, Expr::Function { name, args, distinct: false }
+        if name.eq_ignore_ascii_case("COUNT")
+        && matches!(args.as_slice(), [Expr::Wildcard | Expr::Literal(Literal::Int(_) | Literal::UInt(_))]))
+}
+
 pub(super) fn hash_agg_output_preflight(
     upstream: &PhysicalPlan,
     group_by: &[Expr],
@@ -248,7 +254,13 @@ pub(super) fn hash_agg_output_preflight(
     if aggregates.is_empty() && group_by.is_empty() {
         return None;
     }
-    let template = plan_output_template(upstream);
+    // No input column participates in the result metadata of a scalar
+    // count over a non-null constant. Avoid reconstructing a wide join.
+    let template = if group_by.is_empty() && aggregates.iter().all(counts_every_row) {
+        Vec::new()
+    } else {
+        plan_output_template(upstream)
+    };
     hash_agg_output_preflight_for_template(template, group_by, having, aggregates, None)
 }
 
@@ -340,16 +352,7 @@ pub(super) fn hash_agg_output_preflight_for_template(
     aggregates: &[Expr],
     runtime_charge: Option<crate::engine::executor::mem_budget::OwnedMemCharge>,
 ) -> Option<HashAggPreflight> {
-    if template.is_empty()
-        && aggregates.iter().any(|aggregate| {
-            !matches!(
-                aggregate,
-                Expr::Function { name, args, distinct: false }
-                    if name.eq_ignore_ascii_case("COUNT")
-                        && matches!(args.as_slice(), [Expr::Wildcard])
-            )
-        })
-    {
+    if template.is_empty() && !aggregates.iter().all(counts_every_row) {
         return None;
     }
     let schema = template_to_batch_schema(&template);
@@ -369,7 +372,10 @@ pub(super) fn hash_agg_output_preflight_for_template(
                         vec_hash_agg::AggregateKind::Min | vec_hash_agg::AggregateKind::Max
                     ) =>
                 {
-                    schema.fields()[column].source.clone().nullable_aggregate()
+                    schema.fields()[column]
+                        .source
+                        .clone()
+                        .nullable_aggregate(result_type)
                 }
                 AggInputSpec::Expr(program)
                     if matches!(
@@ -379,7 +385,7 @@ pub(super) fn hash_agg_output_preflight_for_template(
                 {
                     computed_batch_field(&program, "__agg_input", format!("v{slot_index}"))?
                         .source
-                        .nullable_aggregate()
+                        .nullable_aggregate(result_type)
                 }
                 _ => crate::types::ColumnSource::default(),
             };
@@ -468,7 +474,7 @@ pub(super) fn hash_agg_output_preflight_for_template(
                 |descriptor| descriptor.column_type(),
             );
             let mut source = if matches!(slot.name.to_ascii_uppercase().as_str(), "MIN" | "MAX") {
-                arg_source.nullable_aggregate()
+                arg_source.nullable_aggregate(result_type)
             } else if slot
                 .name
                 .eq_ignore_ascii_case(crate::parser::HIDDEN_FIRST_VALUE_FN)
@@ -494,6 +500,7 @@ pub(super) fn hash_agg_output_preflight_for_template(
         };
         if matches!(aggregate, Expr::Function {name, ..} if name.eq_ignore_ascii_case("COUNT")) {
             source.flags |= crate::mysql::protocol::NOT_NULL_FLAG;
+            source.length = Some(crate::types::COUNT_DISPLAY_WIDTH);
         }
         // Numeric aggregate expressions retain numeric coercibility even
         // when their result is projected as a CTE column. Keep MIN/MAX's
@@ -588,6 +595,63 @@ pub(super) struct DeferredHashAggBatchOperator<'a> {
 }
 
 impl DeferredHashAggBatchOperator<'_> {
+    // A native lookup chain already emits one row per surviving pair.
+    // Consume it directly for scalar COUNT without constructing column
+    // vectors for every intermediate key or allocating a hash table.
+    fn small_index_join_count(&self) -> Result<Option<i64>, QueryError> {
+        if self.started.is_some()
+            || self.worker_count > 1
+            || self.input_filter.is_some()
+            || self.count_witness.is_some()
+            || self.having_program.is_some()
+            || self.final_filter.is_some()
+            || self.count_topk.is_some()
+            || !self.group_by.is_empty()
+            || !matches!(self.aggregates.as_slice(), [expr] if counts_every_row(expr))
+        {
+            return Ok(None);
+        }
+        let (join, predicate) = match self.input_plan {
+            PhysicalPlan::Filter {
+                input, predicate, ..
+            } => {
+                // Only a simple calendar comparison is known to need no
+                // subquery context, runtime filter or extra input columns.
+                let Expr::Binary { left, op, right } = predicate else {
+                    return Ok(None);
+                };
+                if crate::planner::date_filter::comparison(left, *op, right).is_none() {
+                    return Ok(None);
+                }
+                (input.as_ref(), Some(predicate))
+            }
+            input => (input, None),
+        };
+        if !matches!(join, PhysicalPlan::IndexNestedLoopJoin { .. })
+            || crate::planner::estimated_rows(join) > SMALL_SCALAR_AGGREGATE_ROWS
+        {
+            return Ok(None);
+        }
+        let Some(lookup) = super::super::plan::streaming_index_lookup(join) else {
+            return Ok(None);
+        };
+        let Some(mut stream) = try_build_native_inlj_row_stream(self.db, self.txn, join, lookup)?
+        else {
+            return Ok(None);
+        };
+        let mut count = 0i64;
+        while let Some(row) = stream.next()? {
+            crate::engine::cancel::check_cancelled()?;
+            if let Some(expr) = predicate {
+                if !super::super::eval::eval_plan_bool(expr, &row)? {
+                    continue;
+                }
+            }
+            count = count.saturating_add(1);
+        }
+        Ok(Some(count))
+    }
+
     pub(super) fn initialize(&mut self) -> Result<(), QueryError> {
         if self.output.is_some() {
             return Ok(());
@@ -595,6 +659,18 @@ impl DeferredHashAggBatchOperator<'_> {
         let _sample_consumer = super::super::sampling::enter_full_percent_consumer();
         self.started = analyze_stats::is_recording().then(std::time::Instant::now);
         self.io_start = self.started.map(|_| self.db.buffer_stats_counts());
+
+        if let Some(count) = self.small_index_join_count()? {
+            let batch = Batch::new(
+                self.schema.clone(),
+                vec![ColumnVector::from_values(vec![Value::Int(count)])],
+            );
+            self.output = Some(Box::new(MaterializedBatchOperator::new(
+                self.schema.clone(),
+                vec![batch],
+            )));
+            return Ok(());
+        }
 
         // Only the immediate child can drop the ordinal restoration sort.
         // Never propagate through a LIMIT, filter, or order-sensitive operator.
@@ -1993,7 +2069,7 @@ pub(super) fn build_scalar_aggregate_kernel_stream<'a>(
                         if slot.name.eq_ignore_ascii_case("__HIDDEN_FIRST_VALUE") {
                             field.source.clone().nullable_field()
                         } else {
-                            field.source.clone().nullable_aggregate()
+                            field.source.clone().nullable_aggregate(field.column_type)
                         }
                     })
                     .unwrap_or_default()
@@ -2563,46 +2639,13 @@ pub(super) fn fixed_scale_approximate_aggregate(
     aggregates: &[Expr],
     upstream: &PhysicalPlan,
 ) -> bool {
-    let mut fields = Vec::new();
-    crate::engine::executor::select::plan::collect_plan_fields(upstream, &mut fields);
-    aggregates.iter().any(|expr| {
-        let Expr::Function { name, args, .. } = expr else {
-            return false;
-        };
-        if !matches!(name.to_ascii_uppercase().as_str(), "SUM" | "AVG") {
-            return false;
-        }
-        let Some(arg) = args.first() else {
-            return false;
-        };
-        let (qualifier, column) = match arg {
-            Expr::Identifier(column) => (None, column.as_str()),
-            Expr::CompoundIdentifier(parts) if parts.len() >= 2 => (
-                Some(parts[parts.len() - 2].as_str()),
-                parts[parts.len() - 1].as_str(),
-            ),
-            _ => return false,
-        };
-        let mut matches = fields.iter().filter(|field| {
-            field.column.eq_ignore_ascii_case(column)
-                && qualifier.is_none_or(|qualifier| {
-                    field
-                        .alias
-                        .as_deref()
-                        .is_some_and(|alias| alias.eq_ignore_ascii_case(qualifier))
-                        || field.table.eq_ignore_ascii_case(qualifier)
-                })
-        });
-        let Some(field) = matches.next() else {
-            return false;
-        };
-        matches.next().is_none()
-            && matches!(field.column_type, ColumnType::Float | ColumnType::Double)
-            && field
-                .source
-                .decimals
-                .is_some_and(|decimals| decimals != 0x1f)
-    })
+    crate::engine::executor::select::plan::requires_fixed_scale_row_aggregate(
+        upstream,
+        aggregates.iter().filter_map(|expr| match expr {
+            Expr::Function { name, args, .. } => Some((name.as_str(), args.as_slice())),
+            _ => None,
+        }),
+    )
 }
 
 // ---------------------------------------------------------------------

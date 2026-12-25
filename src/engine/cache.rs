@@ -444,7 +444,7 @@ impl Default for PlanSemantics {
 /// The live validation recipe for a prepared memo. Its identity already
 /// captures SQL mode, character sets, collation, time zone and decimal
 /// precision. Store the remaining settings beside that single snapshot.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct PreparedPlanSemantics {
     execution_parallelism: u64,
     identity: Arc<crate::engine::rls::PlanIdentity>,
@@ -505,6 +505,10 @@ pub struct ParsedStatementKey {
     pub sql: Arc<str>,
     pub sql_len: usize,
     pub parser_sql_mode_bits: u16,
+    // A parsed statement containing '?' is not evidence that the parser
+    // extracted only string literals, leaving planning constants intact.
+    quoted_select: bool,
+    literal_shape: bool,
 }
 
 impl ParsedStatementKey {
@@ -513,6 +517,24 @@ impl ParsedStatementKey {
             sql: Arc::from(sql),
             sql_len: sql.len(),
             parser_sql_mode_bits,
+            quoted_select: false,
+            literal_shape: false,
+        }
+    }
+
+    /// Only parser-proven literal templates may populate this namespace.
+    /// A binary PREPARE containing '?' carries different projection labels.
+    pub(crate) fn literal_shape(sql: &str, bits: u16) -> Self {
+        Self {
+            literal_shape: true,
+            ..Self::new(sql, bits)
+        }
+    }
+
+    pub(crate) fn quoted_select(sql: &str, bits: u16) -> Self {
+        Self {
+            quoted_select: true,
+            ..Self::new(sql, bits)
         }
     }
 }

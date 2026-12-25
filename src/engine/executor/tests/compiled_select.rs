@@ -2370,3 +2370,837 @@ fn prepared_unique_pair_rechecks_join_keys_and_declines_residuals() {
         }
     }
 }
+
+#[test]
+fn small_qualified_join_reuses_native_projection_and_matches_streaming() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    let mut session = SessionContext::default();
+    for sql in [
+        "CREATE TABLE jobs(id INT PRIMARY KEY, tag VARCHAR(24), slot INT, note VARCHAR(24), hidden INT INVISIBLE)",
+        "CREATE TABLE flags(tag VARCHAR(24), slot INT, flag INT, UNIQUE KEY pair_key(tag,slot))",
+        "INSERT INTO jobs(id,tag,slot,note) VALUES (1,'Alpha',1,NULL),(2,'Alpha',2,'other'),(3,'Beta',1,'off'),(4,'Alpha',NULL,NULL)",
+        "INSERT INTO flags VALUES ('Alpha',1,1),('Alpha',2,NULL),('Beta',1,0),('X',1,1),('Y',2,1)",
+        "ANALYZE TABLE jobs", "ANALYZE TABLE flags",
+    ] {
+        engine.execute(sql).unwrap();
+    }
+    for (tag, expected) in [
+        ("Alpha", true),
+        ("missing", false),
+        ("Beta", false),
+        ("Alpha", true),
+    ] {
+        let sql = format!("SELECT j.* FROM jobs j LEFT JOIN flags f ON j.tag=f.tag AND j.slot=f.slot WHERE j.tag='{tag}' AND !ISNULL(f.flag) AND f.flag<>0");
+        let response = QueryEngine::execute(&engine, &mut session, &sql).unwrap();
+        let QueryResponse::ResultSet(actual) = response else {
+            panic!("small qualified projection should complete without a worker");
+        };
+        let reference = engine.execute_streaming_for_test(&sql).unwrap();
+        assert!(matches!(reference, QueryResponse::StreamingResultSet(_)));
+        let QueryResponse::ResultSet(reference) = reference.materialize().unwrap() else {
+            unreachable!()
+        };
+        assert_eq!(actual.columns, reference.columns);
+        assert_eq!(actual.rows, reference.rows);
+        assert_eq!(actual.columns.len(), 4);
+        assert_eq!(actual.rows.len(), usize::from(expected));
+        if expected {
+            assert_eq!(actual.rows[0][0], Value::Int(1));
+            assert_eq!(actual.rows[0][3], Value::Null);
+        }
+    }
+}
+
+#[test]
+fn small_qualified_probe_reverts_to_streaming_on_underestimate() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    let mut session = SessionContext::default();
+    engine
+        .execute("CREATE TABLE items(id INT PRIMARY KEY, bucket INT)")
+        .unwrap();
+    engine.execute("INSERT INTO items VALUES (0,0)").unwrap();
+    engine.execute("ANALYZE TABLE items").unwrap();
+    let sql = "SELECT i.* FROM items i WHERE i.bucket=0";
+    let small = QueryEngine::execute(&engine, &mut session, sql).unwrap();
+    assert!(matches!(&small, QueryResponse::ResultSet(_)));
+    assert_eq!(rows_of(small).len(), 1);
+    let values = (1..=320)
+        .map(|id| format!("({id},0)"))
+        .collect::<Vec<_>>()
+        .join(",");
+    engine
+        .execute(&format!("INSERT INTO items VALUES {values}"))
+        .unwrap();
+    let response = QueryEngine::execute(&engine, &mut session, sql).unwrap();
+    assert!(matches!(response, QueryResponse::StreamingResultSet(_)));
+    let mut rows = rows_of(response);
+    rows.sort_by_key(|row| {
+        if let Value::Int(id) = row[0] {
+            id
+        } else {
+            unreachable!()
+        }
+    });
+    assert_eq!(
+        rows,
+        (0..=320)
+            .map(|i| vec![Value::Int(i), Value::Int(0)])
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn small_qualified_outer_join_preserves_nullable_metadata_on_miss_and_hit() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    let mut session = SessionContext::default();
+    engine
+        .execute("CREATE TABLE queue_jobs (k INT, active INT)")
+        .unwrap();
+    engine
+        .execute("CREATE TABLE owners (id INT PRIMARY KEY, label VARCHAR(8) NOT NULL)")
+        .unwrap();
+    engine
+        .execute("INSERT INTO queue_jobs VALUES (1,1),(9,2)")
+        .unwrap();
+    engine
+        .execute("INSERT INTO owners VALUES (1,'a'),(2,'b'),(3,'c')")
+        .unwrap();
+    let not_null = crate::mysql::protocol::NOT_NULL_FLAG;
+    for (key, expected) in [(2, Value::Null), (1, Value::Int(1)), (2, Value::Null)] {
+        let sql = format!(
+            "SELECT r.* FROM queue_jobs q LEFT JOIN owners r ON r.id=q.k WHERE q.active={key}"
+        );
+        let QueryResponse::ResultSet(actual) =
+            QueryEngine::execute(&engine, &mut session, &sql).unwrap()
+        else {
+            panic!("expected a synchronous outer join");
+        };
+        let QueryResponse::ResultSet(reference) = engine
+            .execute_streaming_for_test(&sql)
+            .unwrap()
+            .materialize()
+            .unwrap()
+        else {
+            unreachable!()
+        };
+        assert_eq!(actual.columns, reference.columns);
+        assert_eq!(actual.rows, reference.rows);
+        assert_eq!(actual.rows.len(), 1);
+        assert_eq!(actual.rows[0][0], expected);
+        assert!(actual
+            .columns
+            .iter()
+            .all(|c| c.source.flags & not_null == 0));
+    }
+    let QueryResponse::ResultSet(base) = engine
+        .execute("SELECT o.* FROM owners o WHERE o.id=1")
+        .unwrap()
+        .materialize()
+        .unwrap()
+    else {
+        unreachable!()
+    };
+    assert!(base.columns.iter().all(|c| c.source.flags & not_null != 0));
+}
+
+#[test]
+fn quoted_text_select_rebinds_utf8_preserves_constants_and_warnings() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    let mut session = SessionContext::default();
+    engine
+        .execute("CREATE TABLE names(id INT PRIMARY KEY, tag VARCHAR(32), info VARCHAR(12))")
+        .unwrap();
+    engine
+        .execute("INSERT INTO names VALUES(1,'甲','on'),(2,'β!','ok'),(3,'乙',NULL),(4,'a','off')")
+        .unwrap();
+    let first =
+        "SELECT id FROM names WHERE tag='甲' AND (1 = 0 OR (!ISNULL(info) AND info != 'off'))";
+    let sql_for = |name: &str| first.replace("甲", name);
+    assert_eq!(
+        rows_of(engine.execute_with_session(&mut session, first).unwrap()).len(),
+        1
+    );
+    assert_eq!(session.warnings.len(), 1);
+    let (parsed, _, shape) = engine
+        .cached_text_statement(&session, first)
+        .expect("string-only template");
+    assert!(shape.contains("1 = 0"));
+    let qualified = std::sync::Arc::new(
+        engine
+            .prepare_statement_template(&mut session, first, (*parsed).clone())
+            .unwrap(),
+    );
+    let mut state = PreparedSelectMemoState::default();
+    for (name, expected) in [
+        ("未匹配", None),
+        ("β!", Some(2)),
+        ("乙", None),
+        ("a", None),
+        ("甲", Some(1)),
+    ] {
+        let sql = sql_for(name);
+        let (source, params, rebound) = engine.cached_text_statement(&session, &sql).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&source, &parsed));
+        assert_eq!(shape, rebound);
+        assert_eq!(
+            params,
+            vec![
+                Value::String(name.to_owned()),
+                Value::String("off".to_owned())
+            ]
+        );
+        let expected = expected
+            .map(|id| vec![vec![Value::Int(id)]])
+            .unwrap_or_default();
+        let actual = crate::engine::params::with_auto_params_slice(&params, || {
+            compiled(&engine, &mut session, &mut state, &qualified, &sql, &params)
+        })
+        .expect("compiled text select")
+        .unwrap();
+        assert_eq!(rows_of(actual), expected);
+        assert_eq!(session.warnings.len(), 1);
+        let fallback = engine
+            .execute_parsed_with_params(&mut session, &sql, source, params, rebound)
+            .unwrap();
+        assert_eq!(rows_of(fallback), expected);
+        assert_eq!(session.warnings.len(), 1);
+    }
+    let changed = first.replace("1 = 0", "1 = 1").replace("甲", "乙");
+    assert!(engine.cached_text_statement(&session, &changed).is_none());
+    assert_eq!(
+        rows_of(engine.execute_with_session(&mut session, &changed).unwrap()),
+        vec![vec![Value::Int(3)]]
+    );
+    for bad in [
+        "'甲''乙'",
+        "'甲\\'乙'",
+        "_binary'甲'",
+        "N'甲'",
+        "'甲' /*x*/",
+        "'甲' '乙'",
+        "'甲",
+        "?",
+    ] {
+        assert!(
+            engine
+                .cached_text_statement(&session, &first.replace("'甲'", bad))
+                .is_none(),
+            "{bad}"
+        );
+    }
+    session.sql_mode = "NO_BACKSLASH_ESCAPES".to_string();
+    assert!(engine.cached_text_statement(&session, first).is_none());
+}
+
+#[test]
+fn dict_kernel_text_in_rebinds_each_list_and_trailing_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    let mut session = SessionContext::default();
+    engine
+        .execute("CREATE TABLE tags(id INT PRIMARY KEY, tag VARCHAR(32), flag VARCHAR(8))")
+        .unwrap();
+    engine
+        .execute("INSERT INTO tags VALUES(1,'甲','a'),(2,'乙','b'),(3,'z','c'),(4,NULL,'c')")
+        .unwrap();
+    let first = "SELECT id FROM tags WHERE tag IN ('x','x','甲') AND flag NOT IN ('x','y','y','y','b') AND flag != 'z' ORDER BY id";
+    assert_eq!(
+        rows_of(engine.execute_with_session(&mut session, first).unwrap()),
+        vec![vec![Value::Int(1)]]
+    );
+    let (parsed, _, _) = engine
+        .cached_text_statement(&session, first)
+        .expect("verified exact arity");
+    let qualified = std::sync::Arc::new(
+        engine
+            .prepare_statement_template(&mut session, first, (*parsed).clone())
+            .unwrap(),
+    );
+    let mut state = PreparedSelectMemoState::default();
+    for (last, excluded, tail, expected) in [
+        ("乙", "a", "c", Some(2)),
+        ("甲", "a", "b", None),
+        ("z", "a", "c", None),
+        ("z", "a", "b", Some(3)),
+    ] {
+        let sql = format!("SELECT id FROM tags WHERE tag IN ('x','x','{last}') AND flag NOT IN ('x','y','y','y','{excluded}') AND flag != '{tail}' ORDER BY id");
+        let (source, params, shape) = engine.cached_text_statement(&session, &sql).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&source, &parsed));
+        assert_eq!(params.len(), 9);
+        let actual = crate::engine::params::with_auto_params_slice(&params, || {
+            compiled(&engine, &mut session, &mut state, &qualified, &sql, &params)
+        })
+        .unwrap()
+        .unwrap();
+        let rows = expected
+            .map(|id| vec![vec![Value::Int(id)]])
+            .unwrap_or_default();
+        assert_eq!(rows_of(actual), rows);
+        assert_eq!(
+            rows_of(
+                engine
+                    .execute_parsed_with_params(&mut session, &sql, source, params, shape)
+                    .unwrap()
+            ),
+            rows
+        );
+    }
+    let null = first.replace("'b')", "NULL)");
+    assert!(rows_of(engine.execute_with_session(&mut session, &null).unwrap()).is_empty());
+}
+
+#[test]
+fn dict_kernel_text_in_preserves_limit_slots_and_arity_bound() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    let mut session = SessionContext::default();
+    engine
+        .execute("CREATE TABLE ints(id INT PRIMARY KEY)")
+        .unwrap();
+    engine
+        .execute("INSERT INTO ints VALUES(1),(2),(3)")
+        .unwrap();
+    for n in [3, 4, 11, 63, 64, 65] {
+        let list = (1..=n).map(|v| v.to_string()).collect::<Vec<_>>().join(",");
+        let sql = format!("SELECT id FROM ints WHERE id IN ({list}) ORDER BY id LIMIT 2 OFFSET 1");
+        let expected = rows_of(engine.execute_with_session(&mut session, &sql).unwrap());
+        assert_eq!(expected, vec![vec![Value::Int(2)], vec![Value::Int(3)]]);
+        let cached = engine.cached_text_statement(&session, &sql);
+        if n > 64 {
+            // A literal-only fallback may be cached by exact SQL, but the
+            // oversized list must not publish a shared parameter template.
+            assert!(cached.is_none_or(|(_, params, _)| params.is_empty()));
+            let changed = sql.replace("(1,2,3,", "(1,0,3,");
+            assert_eq!(
+                rows_of(engine.execute_with_session(&mut session, &changed).unwrap()),
+                vec![vec![Value::Int(3)]]
+            );
+            continue;
+        }
+        let (source, params, shape) = cached.unwrap_or_else(|| panic!("arity {n}"));
+        assert_eq!(params.len(), n + 2);
+        assert_eq!(
+            rows_of(
+                engine
+                    .execute_parsed_with_params(&mut session, &sql, source, params, shape)
+                    .unwrap()
+            ),
+            expected
+        );
+    }
+}
+
+#[test]
+fn dict_kernel_selectivity_rechecks_changed_values_and_catalog() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    let mut session = SessionContext::default();
+    engine
+        .execute("CREATE TABLE freq(id INT PRIMARY KEY, v VARCHAR(32), KEY kv(v))")
+        .unwrap();
+    engine
+        .execute("INSERT INTO freq VALUES(1,'rare'),(2,'x'),(3,'x'),(4,'x'),(5,NULL)")
+        .unwrap();
+    engine.execute("ANALYZE TABLE freq").unwrap();
+    let sql = "SELECT id FROM freq WHERE v=? ORDER BY id";
+    let parsed = engine.prepare_cached(&mut session, sql, 1).unwrap();
+    let mut state = PreparedSelectMemoState::default();
+    let rare = Value::String("rare".into());
+    let hot = Value::String("x".into());
+    let first = compiled(
+        &engine,
+        &mut session,
+        &mut state,
+        &parsed,
+        sql,
+        std::slice::from_ref(&rare),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(rows_of(first), vec![vec![Value::Int(1)]]);
+    let PreparedSelectMemoState::Ready(memo) = &state else {
+        panic!("prepared memo")
+    };
+    engine.remember_direct_select(&std::sync::Arc::from(sql), &parsed, memo, 4096);
+    let fresh = engine
+        .try_prepare_direct_select(&mut SessionContext::default(), sql, 1, None)
+        .unwrap()
+        .unwrap()
+        .initial_memo
+        .unwrap();
+    let validate = |memo: &crate::engine::api::PreparedSelectMemo, value: &Value| {
+        let mut suffix = None;
+        let valid = crate::engine::executor::compiled_select::memo_matches_execution(
+            engine.db_for_tests(),
+            memo,
+            engine.plan_cache().current_epoch(),
+            &session,
+            std::slice::from_ref(value),
+            &mut suffix,
+        );
+        (valid, suffix.is_some())
+    };
+    assert_eq!(validate(&fresh, &hot), (false, true));
+    assert!(fresh.selectivity_sample.get().is_none());
+    assert_eq!(validate(&fresh, &rare), (true, true));
+    assert_eq!(validate(&fresh, &rare), (true, false));
+    assert_eq!(validate(&fresh, &hot), (false, true));
+    let check = |value: &Value| validate(memo, value);
+    assert_eq!(check(&rare), (true, false));
+    assert_eq!(check(&hot), (false, true));
+    assert!(!check(&Value::Int(1)).0);
+    engine
+        .execute("UPDATE freq SET v='rare' WHERE id IN (2,3,4)")
+        .unwrap();
+    engine.execute("ANALYZE TABLE freq").unwrap();
+    assert!(!check(&rare).0);
+    for value in [rare, hot, Value::Null, Value::String("z".repeat(4096))] {
+        let values = [value];
+        let expected = rows_of(legacy(&engine, &mut session, &parsed, sql, &values).unwrap());
+        let response = compiled(&engine, &mut session, &mut state, &parsed, sql, &values)
+            .unwrap()
+            .unwrap();
+        assert_eq!(rows_of(response), expected);
+        if matches!(&values[0], Value::String(v) if v.len() > 2048) {
+            let mut fresh = PreparedSelectMemoState::default();
+            let response = compiled(&engine, &mut session, &mut fresh, &parsed, sql, &values)
+                .unwrap()
+                .unwrap();
+            assert_eq!(rows_of(response), expected);
+            let PreparedSelectMemoState::Ready(memo) = fresh else {
+                panic!("prepared memo")
+            };
+            assert!(matches!(memo.selectivity_sample.get(), Some(None)));
+        }
+    }
+}
+
+#[test]
+fn reprepare_select_guards_catalog_temporary_tables_and_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    let mut session = SessionContext::default();
+    engine
+        .execute("CREATE TABLE rprep (id INT PRIMARY KEY, tag VARCHAR(16))")
+        .unwrap();
+    engine
+        .execute("INSERT INTO rprep VALUES (1,'x'),(2,'y')")
+        .unwrap();
+    let sql = "SELECT id AS k,tag FROM rprep WHERE tag=? ORDER BY id LIMIT ?";
+    let parsed = engine.prepare_cached(&mut session, sql, 2).unwrap();
+    let mut state = PreparedSelectMemoState::default();
+    let values = [Value::String("x".into()), Value::UInt(1)];
+    let result = compiled(&engine, &mut session, &mut state, &parsed, sql, &values)
+        .unwrap()
+        .unwrap();
+    assert_eq!(rows_of(result).len(), 1);
+    let PreparedSelectMemoState::Ready(memo) = state else {
+        panic!("expected memo")
+    };
+    let expected = engine
+        .describe_prepared_statement(&mut session, sql)
+        .unwrap();
+    let fresh = engine
+        .try_prepare_direct_select(&mut session, sql, 2, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(fresh.parsed, parsed);
+    assert_eq!(fresh.columns, expected);
+    let bad = engine
+        .try_prepare_direct_select(&mut session, sql, 1, None)
+        .unwrap()
+        .err()
+        .unwrap();
+    assert_eq!(
+        bad,
+        engine.prepare_cached(&mut session, sql, 1).unwrap_err()
+    );
+    let reopen = |session: &mut SessionContext| {
+        engine.try_prepare_direct_select(session, sql, 2, Some(&memo))
+    };
+    assert_eq!(reopen(&mut session).unwrap().unwrap().columns, expected);
+    let limit = session.sysvars.sql_select_limit;
+    session.sysvars.sql_select_limit = 3;
+    assert!(reopen(&mut session).is_none());
+    session.sysvars.sql_select_limit = limit;
+    engine
+        .execute_with_session(
+            &mut session,
+            "CREATE TEMPORARY TABLE rprep(id INT, tag INT)",
+        )
+        .unwrap();
+    assert!(reopen(&mut session).is_none());
+    engine
+        .execute_with_session(&mut session, "DROP TEMPORARY TABLE rprep")
+        .unwrap();
+    engine
+        .execute("ALTER TABLE rprep ADD COLUMN other INT")
+        .unwrap();
+    assert!(reopen(&mut session).is_none());
+}
+
+#[test]
+fn reprepare_select_declines_dynamic_or_unbounded_metadata() {
+    for sql in [
+        "SELECT * FROM t",
+        "SELECT ? FROM t",
+        "SELECT f(id) FROM t",
+        "SELECT id FROM t WHERE id IN (SELECT id FROM u)",
+        "SELECT id FROM t FOR UPDATE",
+        "SELECT id FROM t JOIN u ON t.k=u.k",
+        "SELECT id FROM t WHERE tag=@@sql_mode",
+        "SELECT id FROM t WHERE k=ABS(?)",
+        "SELECT id FROM t WHERE k=1 ORDER BY f(k)",
+    ] {
+        let stmt = crate::parser::parse_statement(sql).unwrap();
+        assert!(
+            crate::engine::executor::direct_prepare_select_bytes(&stmt).is_none(),
+            "{sql}"
+        );
+    }
+    let list = vec!["?"; 257].join(",");
+    let stmt =
+        crate::parser::parse_statement(&format!("SELECT id FROM t WHERE id IN ({list})")).unwrap();
+    assert!(crate::engine::executor::direct_prepare_select_bytes(&stmt).is_none());
+}
+
+#[test]
+fn reprepare_select_fresh_connection_only_borrows_the_physical_plan() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    engine
+        .execute("CREATE TABLE fresh_ps (id INT PRIMARY KEY, tag VARCHAR(16))")
+        .unwrap();
+    engine
+        .execute("INSERT INTO fresh_ps VALUES (1,'x'),(2,'y')")
+        .unwrap();
+    let sql = "SELECT id FROM fresh_ps WHERE tag=?";
+    let mut a = SessionContext::default();
+    let parsed = engine.prepare_cached(&mut a, sql, 1).unwrap();
+    let mut state = PreparedSelectMemoState::default();
+    let first = compiled(
+        &engine,
+        &mut a,
+        &mut state,
+        &parsed,
+        sql,
+        &[Value::String("x".into())],
+    )
+    .unwrap()
+    .unwrap();
+    let PreparedSelectMemoState::Ready(memo) = state else {
+        panic!("expected plan")
+    };
+    engine.remember_direct_select(&std::sync::Arc::from(sql), &parsed, &memo, 4096);
+    let mut b = SessionContext::default();
+    let open = |s: &mut SessionContext| {
+        engine
+            .try_prepare_direct_select(s, sql, 1, None)
+            .unwrap()
+            .unwrap()
+            .initial_memo
+    };
+    let fresh = open(&mut b).expect("shortcut");
+    assert!(!std::sync::Arc::ptr_eq(&memo, &fresh));
+    assert!(std::sync::Arc::ptr_eq(&memo.compiled, &fresh.compiled));
+    assert!(fresh.selectivity_sample.get().is_none());
+    assert!(fresh.alternates.lock().is_empty());
+    assert_eq!(
+        fresh
+            .authorized_auth_epoch
+            .load(std::sync::atomic::Ordering::Relaxed),
+        0
+    );
+    let mut other = PreparedSelectMemoState::Ready(fresh);
+    let values = [Value::String("y".into())];
+    let second = compiled(&engine, &mut b, &mut other, &parsed, sql, &values)
+        .unwrap()
+        .unwrap();
+    let expected = legacy(&engine, &mut b, &parsed, sql, &values).unwrap();
+    let rows = rows_of(second);
+    assert_ne!(rows_of(first), rows);
+    assert_eq!(rows, rows_of(expected));
+    b.sysvars.sql_select_limit = 4;
+    assert!(open(&mut b).is_none());
+    engine
+        .execute("ALTER TABLE fresh_ps ADD COLUMN extra INT")
+        .unwrap();
+    assert!(open(&mut a).is_none());
+}
+
+#[test]
+fn merged_join_rebinds_patterns_and_invalidates_discarded_columns() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    let mut session = SessionContext::default();
+    engine
+        .execute("CREATE TABLE driver(k INT, label VARCHAR(20))")
+        .unwrap();
+    engine
+        .execute("CREATE TABLE detail(k INT, tag INT, extra INT, KEY ix(k,tag))")
+        .unwrap();
+    engine
+        .execute("INSERT INTO driver VALUES (1,'west'),(2,NULL),(3,'east')")
+        .unwrap();
+    engine
+        .execute("INSERT INTO detail VALUES (1,1,5),(1,1,6),(2,1,7),(3,NULL,8)")
+        .unwrap();
+    let sql = "SELECT COUNT(1) FROM (SELECT d.k, v.extra FROM driver d
+        LEFT JOIN (SELECT * FROM detail WHERE tag=1) v ON d.k=v.k
+        WHERE d.label LIKE ? ORDER BY d.k) x";
+    let parsed = engine.prepare_cached(&mut session, sql, 1).unwrap();
+    let mut state = PreparedSelectMemoState::default();
+    let mut first = None;
+    for (value, expected) in [("%es%", 2), ("%as%", 1), ("%absent%", 0), ("%st%", 3)] {
+        let params = [Value::String(value.into())];
+        let result = compiled(&engine, &mut session, &mut state, &parsed, sql, &params)
+            .expect("merged join should use a compiled plan")
+            .unwrap();
+        assert_eq!(rows_of(result), vec![vec![Value::Int(expected)]]);
+        let PreparedSelectMemoState::Ready(memo) = &state else {
+            panic!()
+        };
+        assert!(Arc::ptr_eq(
+            first.get_or_insert_with(|| Arc::clone(&memo.compiled)),
+            &memo.compiled
+        ));
+    }
+    let params = [Value::Null];
+    assert_eq!(
+        rows_of(
+            compiled(&engine, &mut session, &mut state, &parsed, sql, &params)
+                .unwrap()
+                .unwrap()
+        ),
+        vec![vec![Value::Int(0)]]
+    );
+    engine
+        .execute("ALTER TABLE detail DROP COLUMN extra")
+        .unwrap();
+    let params = [Value::String("%es%".into())];
+    assert!(compiled(&engine, &mut session, &mut state, &parsed, sql, &params).is_none());
+    assert!(legacy(&engine, &mut session, &parsed, sql, &params)
+        .unwrap_err()
+        .is(crate::error::catalog::ER_BAD_FIELD_ERROR));
+}
+
+#[test]
+fn merged_join_authorizes_discarded_input_columns_on_every_grant_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    for sql in [
+        "CREATE TABLE driving(id INT, detail INT)",
+        "CREATE TABLE lookup_table(id INT, tag INT)",
+        "INSERT INTO driving VALUES(1,23)",
+        "INSERT INTO lookup_table VALUES(1,1)",
+        "CREATE USER 'reader'@'%' IDENTIFIED BY 'pw'",
+        "GRANT SELECT(id) ON test.driving TO 'reader'@'%'",
+        "GRANT SELECT ON test.lookup_table TO 'reader'@'%'",
+    ] {
+        engine.execute(sql).unwrap();
+    }
+    let sql = "SELECT COUNT(*) FROM (SELECT a.detail FROM test.driving a
+        JOIN (SELECT * FROM test.lookup_table WHERE tag=1) b ON a.id=b.id) q";
+    let parsed = Arc::new(crate::parser::parse_statement(sql).unwrap());
+    let mut session = SessionContext::default();
+    session.user = "reader".into();
+    session.login_user = session.user.clone();
+    session.authenticated_as = crate::engine::auth::AccountKey::new("reader", "%");
+    session.auth_epoch = engine.db.auth_catalog().epoch;
+    let mut state = PreparedSelectMemoState::default();
+    let mut execute = || {
+        compiled(&engine, &mut session, &mut state, &parsed, sql, &[])
+            .expect("expected a merged physical join")
+    };
+    assert_eq!(execute().unwrap_err().code(), 1143);
+    engine
+        .execute("GRANT SELECT(detail) ON test.driving TO 'reader'@'%'")
+        .unwrap();
+    assert_eq!(rows_of(execute().unwrap()), vec![vec![Value::Int(1)]]);
+    engine
+        .execute("REVOKE SELECT(detail) ON test.driving FROM 'reader'@'%'")
+        .unwrap();
+    assert_eq!(execute().unwrap_err().code(), 1143);
+}
+
+#[test]
+fn merged_join_exact_text_revalidates_shortcut_on_new_connections() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    engine
+        .execute("CREATE TABLE keys_a(id INT, name VARCHAR(10))")
+        .unwrap();
+    engine
+        .execute("CREATE TABLE keys_b(id INT, k INT)")
+        .unwrap();
+    engine
+        .execute("INSERT INTO keys_a VALUES (1,'north'), (2,'south')")
+        .unwrap();
+    let sql = "SELECT COUNT(*) FROM (SELECT a.id, b.k FROM keys_a a
+      LEFT JOIN (SELECT * FROM keys_b WHERE k=4) b ON b.id=a.id
+      WHERE a.name LIKE '%or%') j";
+    let mut first = SessionContext::default();
+    let parsed = engine.prepare_cached(&mut first, sql, 0).unwrap();
+    let read = |session: &mut SessionContext| {
+        let mut state = PreparedSelectMemoState::default();
+        let rows = crate::engine::params::with_auto_params_slice(&[], || {
+            rows_of(
+                compiled(&engine, session, &mut state, &parsed, sql, &[])
+                    .unwrap()
+                    .unwrap(),
+            )
+        });
+        let PreparedSelectMemoState::Ready(memo) = state else {
+            panic!()
+        };
+        (rows, memo)
+    };
+    let (rows, old) = read(&mut first);
+    assert_eq!(rows, vec![vec![Value::Int(1)]]);
+    let mut other = SessionContext::default();
+    let lookup = || {
+        engine.prepare_shortcuts.lookup(
+            &engine.db,
+            engine.plan_cache.current_epoch(),
+            &SessionContext::default(),
+            sql,
+            &parsed,
+        )
+    };
+    assert!(lookup().is_some());
+    engine
+        .execute("INSERT INTO keys_b VALUES (1,4),(1,4)")
+        .unwrap();
+    let (rows, fresh) = read(&mut other);
+    assert_eq!(rows, vec![vec![Value::Int(2)]]);
+    assert!(!Arc::ptr_eq(&old, &fresh));
+    assert!(Arc::ptr_eq(&old.compiled, &fresh.compiled));
+    engine.execute("ALTER TABLE keys_b DROP COLUMN k").unwrap();
+    assert!(lookup().is_none());
+}
+
+#[test]
+fn merged_join_date_ranges_rebind_across_sessions() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    for sql in [
+        "CREATE TABLE events(id INT PRIMARY KEY, created DATE, label VARCHAR(20))",
+        "CREATE TABLE tags(id INT, k INT, KEY ix(id,k))",
+        "INSERT INTO events VALUES (1,CURDATE(),'red'),(2,DATE_SUB(CURDATE(), INTERVAL 9 DAY),'blue'),(3,NULL,'red')",
+        "INSERT INTO tags VALUES (1,1),(1,1),(2,2),(3,1)",
+    ] {
+        engine.execute(sql).unwrap();
+    }
+    let sql = "SELECT COUNT(1) FROM (SELECT e.id, IF(t.k > 0, 1, 0) AS flag FROM events e
+        LEFT JOIN (SELECT * FROM tags WHERE k=1) t ON e.id=t.id
+        WHERE DATEDIFF(NOW(),e.created) <= 60 AND e.label LIKE '%e%') x";
+    let mut first = SessionContext::default();
+    engine
+        .prepare_execution(&mut first, sql, None, &[])
+        .unwrap()
+        .unwrap();
+    let shape = first.derived_text.clone().unwrap();
+    let mode = crate::engine::api::parse_temporal_sql_mode_bits(&first.sql_mode);
+    let mut plan = None;
+    let mut qualified = None;
+    for (days, pattern, expected) in [
+        (60, "%e%", 3),
+        (0, "%e%", 2),
+        (8, "%blue%", 0),
+        (999, "%blue%", 1),
+    ] {
+        let query = sql
+            .replace("<= 60", &format!("<= {days}"))
+            .replace("%e%", pattern);
+        let mut session = SessionContext::default();
+        let ticket = engine
+            .try_prepare_execution(&mut session, &query, None, &[])
+            .unwrap()
+            .unwrap();
+        if plan.is_some() {
+            assert!(ticket.cost.is_some());
+            assert_eq!(
+                ticket.ticket.priority,
+                crate::util::workload::config().classify(ticket.cost)
+            );
+            assert!(Arc::ptr_eq(
+                ticket.qualified_join.as_ref().unwrap(),
+                qualified.as_ref().unwrap()
+            ));
+        }
+        assert!(Arc::ptr_eq(&shape, session.derived_text.as_ref().unwrap()));
+        let (template, params, key) = shape.join_binding(&query, mode).unwrap();
+        assert_eq!(params, [Value::Int(days), Value::String(pattern.into())]);
+        let parsed = engine
+            .prepare_text_template(&mut session, &query, &template)
+            .unwrap();
+        assert!(Arc::ptr_eq(
+            qualified.get_or_insert_with(|| Arc::clone(&parsed)),
+            &parsed
+        ));
+        let mut state = PreparedSelectMemoState::default();
+        let result = crate::engine::perf_events::with_statement_digest_sql_override(key, || {
+            crate::engine::params::with_auto_params_slice(&params, || {
+                compiled(&engine, &mut session, &mut state, &parsed, &query, &params)
+                    .unwrap()
+                    .unwrap()
+            })
+        });
+        assert_eq!(rows_of(result), vec![vec![Value::Int(expected)]]);
+        let PreparedSelectMemoState::Ready(memo) = state else {
+            panic!()
+        };
+        assert!(Arc::ptr_eq(
+            plan.get_or_insert_with(|| Arc::clone(&memo.compiled)),
+            &memo.compiled
+        ));
+    }
+    for value in [
+        "-1",
+        "1.0",
+        "5e0",
+        "01",
+        "9223372036854775808",
+        "NULL",
+        "0 OR TRUE",
+        "1/**/",
+    ] {
+        assert!(shape
+            .join_binding(&sql.replace("60", value), mode)
+            .is_none());
+    }
+    assert!(shape
+        .join_binding(&sql.replace("k > 0", "k > 7"), mode)
+        .is_none());
+    let (template, _, _) = shape.join_binding(sql, mode).unwrap();
+    let qualified = qualified.unwrap();
+    engine
+        .execute("ALTER TABLE events ADD COLUMN extra INT")
+        .unwrap();
+    let changed = engine
+        .prepare_text_template(&mut first, sql, &template)
+        .unwrap();
+    assert!(!Arc::ptr_eq(&qualified, &changed));
+    let mut other = SessionContext::default();
+    other.current_database = "elsewhere".into();
+    other.derived_text = Some(Arc::clone(&shape));
+    let different = engine
+        .prepare_text_template(&mut other, sql, &template)
+        .unwrap();
+    assert_ne!(different, changed);
+    let date_only = sql.replace(" AND e.label LIKE '%e%'", "");
+    engine
+        .prepare_execution(&mut first, &date_only, None, &[])
+        .unwrap()
+        .unwrap();
+    let (_, params, _) = first
+        .derived_text
+        .unwrap()
+        .join_binding(&date_only.replace("60", "100"), mode)
+        .unwrap();
+    assert_eq!(params, [Value::Int(100)]);
+}

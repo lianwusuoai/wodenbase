@@ -16,7 +16,11 @@ fn startup_replication_secures_owned_parents_before_initializing_role() {
         for parent in [dir.path(), system.as_path()] {
             assert_eq!(
                 fs::metadata(parent).unwrap().permissions().mode() & 0o777,
-                mode & !0o022
+                if parent == dir.path() {
+                    0o700
+                } else {
+                    mode & !0o022
+                }
             );
         }
         // The credential path remains usable after native initialization.

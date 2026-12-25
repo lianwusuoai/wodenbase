@@ -148,6 +148,19 @@ mod retained_cursor_cost_tests {
     }
 }
 
+/// Population of an already predicate-proven compatible vector index.
+/// Keep unknown predicates conservative; membership proof remains independent.
+pub(super) fn vector_index_population(table: &PlanTable, index: &IndexSchema, total: f64) -> f64 {
+    index
+        .predicate
+        .as_ref()
+        .and_then(|p| p.ast.as_ref())
+        .map_or(total, |predicate| {
+            estimate_filter_rows(&table.schema, predicate, total)
+        })
+        .clamp(1.0, total.max(1.0))
+}
+
 /// Remaining work after scalar filtering, in the ordinary CBO cost units.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn filtered_vector_remaining_cost(
@@ -160,7 +173,8 @@ pub(crate) fn filtered_vector_remaining_cost(
     effort: usize,
 ) -> Result<(f64, f64), QueryError> {
     use crate::engine::cbo::{operator_cost, CboContext};
-    let population = table_row_estimate(db, table)?.max(1.0);
+    let table_rows = table_row_estimate(db, table)?.max(1.0);
+    let population = vector_index_population(table, index, table_rows);
     let survivors = survivors as f64;
     let context = CboContext::from_db(db);
     let distance =
@@ -169,7 +183,7 @@ pub(crate) fn filtered_vector_remaining_cost(
         table.schema.stats.heap_page_count as f64
     } else {
         operator_cost::estimated_heap_pages(
-            population,
+            table_rows,
             operator_cost::estimated_row_width(&table.schema),
         )
     };
@@ -350,7 +364,10 @@ pub(super) fn plan_filtered_vector(
         k.saturating_mul(crate::engine::vector::session::effective_rerank_mult(&cfg, idx) as usize)
             .max(32)
     });
-    let survival = (survivors / total_rows.max(1.0)).clamp(1.0 / total_rows.max(1.0), 1.0);
+    let population = index.map_or(total_rows, |idx| {
+        vector_index_population(table, idx, total_rows)
+    });
+    let survival = (survivors / population.max(1.0)).clamp(1.0 / population.max(1.0), 1.0);
     let widening = index.is_none_or(|idx| {
         if idx.vector_algo() == crate::storage::schema::VectorAlgo::Ivf {
             cfg.ivf_iterative_scan != crate::engine::vector::session::IterativeScan::Off
@@ -362,7 +379,7 @@ pub(super) fn plan_filtered_vector(
     let navigation_rows = index.map_or(0.0, |idx| {
         retained_navigation_rows(
             idx,
-            total_rows.max(1.0),
+            population.max(1.0),
             ef,
             pool as f64,
             if widening { survival } else { 1.0 },
@@ -378,7 +395,7 @@ pub(super) fn plan_filtered_vector(
         _ => 16.0,
     };
     let graph_pages = crate::engine::cbo::operator_cost::estimated_heap_pages(
-        total_rows,
+        population,
         payload + index.map_or(0.0, navigation_overhead) + 32.0,
     );
     let navigation_fetch = crate::engine::cbo::operator_cost::index_lookup(
@@ -394,7 +411,7 @@ pub(super) fn plan_filtered_vector(
         navigation_fetch.total + navigation_rows * distance
     };
     let prefilter_navigation_rows = index.map_or(0.0, |idx| {
-        retained_navigation_rows(idx, total_rows.max(1.0), ef, pool as f64, survival, lists)
+        retained_navigation_rows(idx, population.max(1.0), ef, pool as f64, survival, lists)
     });
     let prefilter_navigation_fetch = crate::engine::cbo::operator_cost::index_lookup(
         &context,
@@ -407,7 +424,7 @@ pub(super) fn plan_filtered_vector(
         predicate_navigation_distances(
             index,
             &table.schema.columns[column_index].data_type,
-            total_rows,
+            population,
             survivors,
             prefilter_navigation_rows,
             // A graph-side saving alone should not introduce a scalar

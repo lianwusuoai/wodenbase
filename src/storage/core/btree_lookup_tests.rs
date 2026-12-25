@@ -1150,3 +1150,80 @@ fn routed_cold_siblings_batch_reads_and_keep_key_offsets() {
         .unwrap()
         .is_none());
 }
+
+#[test]
+fn exact_batch_probes_recheck_every_key_and_follow_mutations() {
+    let make = |n: i64| {
+        IndexKey::from(vec![
+            KeyPart::CollatedString {
+                value: format!("Entry{n:03}"),
+                collation_id: 255,
+            },
+            KeyPart::Int(n),
+        ])
+    };
+    let keys: Vec<_> = (0..96).map(make).collect();
+    let (_dir, mut index) = index_fixture(keys.clone());
+    let ordinary = |tree: &IndexFile, keys: &[IndexKey]| {
+        tree.lookup_entries_many_sorted_keyed(keys, true, false)
+            .unwrap()
+    };
+    let reference = ordinary(&index, &keys);
+    for _ in 0..3 {
+        assert_eq!(index.exact_batch_probes(&keys).unwrap(), reference);
+    }
+    let slice = &keys[12..42];
+    let subset = ordinary(&index, slice);
+    let hits = index.buffer_pool.buffer_stats().hits;
+    assert_eq!(index.exact_batch_probes(slice).unwrap(), subset);
+    assert_eq!(index.buffer_pool.buffer_stats().hits, hits);
+    let mut changed = keys.clone();
+    changed[33].0[1] = KeyPart::Int(555);
+    assert_eq!(
+        index.exact_batch_probes(&changed).unwrap(),
+        ordinary(&index, &changed)
+    );
+    let old = reference[33].1;
+    index.delete(keys[33].clone(), old).unwrap();
+    assert_eq!(
+        index.exact_batch_probes(&keys).unwrap(),
+        ordinary(&index, &keys)
+    );
+    let new = RowId {
+        page_id: 102,
+        slot_id: 3,
+    };
+    index.insert(keys[33].clone(), new, true).unwrap();
+    for _ in 0..3 {
+        let rows = index.exact_batch_probes(&keys).unwrap();
+        assert_eq!(rows, ordinary(&index, &keys));
+        assert_eq!(rows[33], (33, new));
+    }
+    // A writer in flight disallows reuse of any completed generation.
+    let _writer = index.begin_mutation();
+    let hits = index.buffer_pool.buffer_stats().hits;
+    assert_eq!(
+        index.exact_batch_probes(slice).unwrap(),
+        ordinary(&index, slice)
+    );
+    assert!(index.buffer_pool.buffer_stats().hits > hits);
+}
+
+#[test]
+fn exact_batch_probes_preserve_duplicate_and_missing_keys() {
+    let keys: Vec<_> = (0..64)
+        .map(|i| IndexKey::from(vec![KeyPart::Int(i)]))
+        .collect();
+    let mut data = keys.clone();
+    data[5] = keys[6].clone();
+    let (_dir, index) = index_fixture(data);
+    let reference = index
+        .lookup_entries_many_sorted_keyed(&keys, true, false)
+        .unwrap();
+    assert_eq!(reference.len(), keys.len());
+    assert!(reference.iter().all(|(i, _)| *i != 5));
+    assert_eq!(reference.iter().filter(|(i, _)| *i == 6).count(), 2);
+    for _ in 0..3 {
+        assert_eq!(index.exact_batch_probes(&keys).unwrap(), reference);
+    }
+}

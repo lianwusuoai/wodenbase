@@ -1,9 +1,13 @@
 # wodenbase-cli
 
-An independent Rust CLI for wodenbase, with an interactive monitor and batch SQL execution.
-It uses the repository's maintained MySQL protocol driver without depending on the
-server crate. Build from the repository checkout so both vendored driver crates are
-available:
+Use `wodenbase-cli` to explore data interactively, run SQL scripts and export
+results from the terminal. The [release packages](../../docs/wodenbase-cli.md)
+include a ready-to-run client for each published platform.
+
+To build the standalone Rust client, run the following commands from the
+repository root with a [local server](../../README.md#quick-start) running.
+The client uses both vendored MySQL driver crates and builds independently
+of the server.
 
 ```sh
 cargo build --locked --release --manifest-path clients/wodenbase-cli/Cargo.toml

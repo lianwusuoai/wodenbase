@@ -2289,7 +2289,11 @@ impl AuthCatalog {
             if (acct.key.user == user || acct.key.user.is_empty())
                 && host_matches(&acct.key.host, host)
             {
-                let current = (host_specificity(&acct.key.host), !acct.key.user.is_empty());
+                let current = (
+                    host_specificity(&acct.key.host),
+                    acct.key.host.eq_ignore_ascii_case(host),
+                    !acct.key.user.is_empty(),
+                );
                 // Keep the last equal key, as in the ordered scan.
                 if rank.is_none_or(|r| current >= r) {
                     rank = Some(current);
@@ -4379,6 +4383,21 @@ mod tests {
             auth.match_account("Teacher", "127.0.0.1").unwrap().key.host,
             "localhost"
         );
+    }
+
+    #[test]
+    fn exact_peer_account_precedes_loopback_alias() {
+        let mut auth = AuthCatalog::default();
+        for host in ["localhost", "127.0.0.1", "::1", "%"] {
+            let key = AccountKey::new("peer", host);
+            auth.accounts.insert(
+                account_id(&key),
+                UserAccount::new(key, "mysql_native_password".into(), String::new()),
+            );
+        }
+        for host in ["localhost", "127.0.0.1", "::1"] {
+            assert_eq!(auth.match_account("peer", host).unwrap().key.host, host);
+        }
     }
 
     #[test]

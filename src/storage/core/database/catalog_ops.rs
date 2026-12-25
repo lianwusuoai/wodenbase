@@ -535,12 +535,7 @@ impl Database {
             .tables
             .get(&key)
             .cloned()
-            .ok_or_else(|| {
-                error(
-                    crate::error::catalog::ER_NO_SUCH_TABLE,
-                    format!("Table '{name}' doesn't exist"),
-                )
-            })?;
+            .ok_or_else(|| crate::error::messages::no_such_table(name))?;
         let table = if !header.columns.is_empty() || header.system {
             header
         } else {
@@ -629,6 +624,14 @@ impl Database {
         let key = table_key(&database, &table);
         let table = self.table_by_key(&key)?;
         (table.stats.row_count > 0).then_some(table.stats.row_count)
+    }
+
+    /// Advisory only. Admission must never wait for descriptor loading or
+    /// DDL publication. The executor resolves the live table again under MDL.
+    pub(crate) fn resident_read_table(&self, key: &str) -> Option<Arc<TableSchema>> {
+        let catalog = self.catalog.live.try_read().ok()?;
+        let table = catalog.tables.get(key)?;
+        (!table.system && !table.columns.is_empty()).then(|| Arc::clone(table))
     }
 
     /// Scheduling hint only: never load a descriptor or wait for publication

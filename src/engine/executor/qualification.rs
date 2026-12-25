@@ -338,32 +338,15 @@ pub(super) fn qualify_select_tables(
     session: &SessionContext,
     stmt: &mut Select,
 ) -> Result<(), QueryError> {
-    fn qualified_source(
-        table: &crate::parser::TableRef,
-        derived: Option<&crate::parser::SubQuery>,
-    ) -> bool {
-        if table.name == "$nested_join_preserve" && table.alias.is_none() {
-            return derived
-                .and_then(crate::parser::SubQuery::leftmost_select)
-                .is_some_and(qualified_block);
-        }
-        derived.is_none() && table.name.contains('.')
-    }
-    fn qualified_block(select: &Select) -> bool {
-        select.from.iter().enumerate().any(|(index, table)| {
-            qualified_source(
-                table,
-                if index == 0 {
-                    select.derived.as_ref()
-                } else {
-                    None
-                },
-            )
-        }) || select
-            .joins
-            .iter()
-            .any(|join| qualified_source(&join.table, join.derived.as_ref()))
-    }
+    // Resolve aliases before temporary table identities or schema
+    // qualification replace the source spelling used by this query block.
+    crate::parser::validate_query_table_names(
+        &stmt.from,
+        stmt.derived.as_ref(),
+        &stmt.joins,
+        Some((&session.current_database, super::cte::has_cte)),
+    )
+    .map_err(|err| err.spec.error(err.message))?;
     let locking_read = stmt.for_update || stmt.lock_clause.is_some();
     for table in stmt
         .from
@@ -388,13 +371,9 @@ pub(super) fn qualify_select_tables(
             }
         }
     }
-    let check_bound_names = qualified_block(stmt);
     for table in &mut stmt.from {
-        if table.graph_table.is_some() || stmt.derived.is_some() {
-            continue;
-        }
-        if db.is_system_table_name(&session.current_database, &table.name) {
-            table.name = qualify_table_name(session, &table.name);
+        if table.graph_table.is_some() || table.generate_series.is_some() || stmt.derived.is_some()
+        {
             continue;
         }
         if super::cte::has_cte(&table.name) {
@@ -411,7 +390,7 @@ pub(super) fn qualify_select_tables(
         table.name = qualify_table_name(session, &table.name);
     }
     for join in &mut stmt.joins {
-        if join.table.graph_table.is_some() {
+        if join.table.graph_table.is_some() || join.table.generate_series.is_some() {
             continue;
         }
         if join.table.system_time.is_some() && super::cte::has_cte(&join.table.name) {
@@ -429,15 +408,6 @@ pub(super) fn qualify_select_tables(
     let mut qualifier = QueryQualifier::new(db, session, true);
     crate::parser::visit::visit_select_mut(&mut qualifier, stmt);
     qualifier.result?;
-    if check_bound_names {
-        crate::parser::validate_query_table_names(
-            &stmt.from,
-            stmt.derived.as_ref(),
-            &stmt.joins,
-            Some(&session.current_database),
-        )
-        .map_err(|err| err.spec.error(err.message))?;
-    }
     stmt.table = stmt.from.first().map(|table| table.name.clone());
     Ok(())
 }

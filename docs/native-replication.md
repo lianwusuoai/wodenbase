@@ -1,6 +1,14 @@
 # wodenbase Native Physical Replication
 
-Native replication is a wodenbase→wodenbase WAL stream independent of the MySQL binlog. Protocol v5 only connects nodes whose physical formats match exactly and distinguishes four progress watermarks:
+Maintain a wodenbase standby by streaming WAL from a primary. Choose
+asynchronous or semi-synchronous replication, monitor progress and rehearse a
+[planned switchover](#planned-switchover). Start with the
+[local two-node example](#local-two-node-rehearsal) or the
+[remote mutual TLS setup](#remote-mutual-tls-example).
+
+Native replication runs independently of MySQL binlogs. For a MySQL source,
+use the [logical receiver](mysql-migration.md). Native protocol v5 requires
+matching physical formats and tracks four progress watermarks.
 
 - `received_lsn`: network frames have passed envelope/WAL CRC and range validation;
 - `durable_lsn`: frames have entered the replica's durable WAL;
@@ -9,6 +17,11 @@ Native replication is a wodenbase→wodenbase WAL stream independent of the MySQ
 
 Native replication peers must use compatible physical formats. Check the
 [format registry](storage-format-versions.md) before connecting nodes.
+
+Use `WB_DURABILITY=strict` on both nodes. A strict source streams WAL only
+through its `Durable_LSN`. In relaxed mode it can send later records and
+accept replica acknowledgments for them. If the source loses that tail on
+restart, the two nodes can have different histories.
 
 The local WAL tail cannot be inferred as applied within the process. After an apply failure, reconnection requests data from the last `durable_applied_lsn + 1`; a Database still alive within the same process skips the prefix it has already applied successfully, preventing a repeated BEGIN from temporarily overriding the visibility of already-committed transactions. Reconnect reconciles the progress watermark with the minimum of the engine's successfully applied position and the locally durable WAL position; received but failed records are retried. Restartpoints also preserve the WAL needed by the persisted progress file. After a process restart, recovery redoes the local WAL before advancing progress.
 
@@ -21,6 +34,12 @@ After a replica restart, a streamed XA decision releases the recovered branch's
 reservation, row/table locks, and prepared metadata locks. Rollback retains
 these protections until its EndTxn compensation boundary, so subsequent DDL
 can proceed without restarting or reseeding the replica.
+
+When a replica applies a table definition, it also updates the minimum schema
+version accepted for writes to the table and its partitions. After promotion,
+a write using an older definition fails with error 1412 (table definition
+changed), even if the ALTER changed only metadata or constraints. Retry the
+transaction using the current definition.
 
 ## Local two-node rehearsal
 
@@ -142,7 +161,7 @@ Zone Map v8 uses 16 KiB standard pages, and the current physical page version is
 
 A physical replica does not rebuild or allocate Zone Map pages locally; when a summary is missing, untrusted, or corrupted it conservatively scans the heap and waits for the source to replay valid pages. Both queries and cost sampling compare a zone's `rebuild_scn` against the safe-SCN lower bound of registered read views: a rebuild summary newer than that bound must not exclude the corresponding zone, so rows that an older RR snapshot on the replica still needs to read are not missed after a rebuild shrinks on the source. Final row visibility is still decided by MVCC.
 
-If persisted replica progress is missing on startup, a consistent re-seed is required; the receiver does not guess an apply boundary from local data. Crash recovery rebuilds affected physical indexes from the recovered heap when their interrupted page layout cannot safely accept logical index redo. Recovered in-flight source transactions remain invisible to readers; bulk-built index pages retain a conservative writer bound for snapshot visibility checks.
+When a source is configured but persisted progress is missing, startup requires a new base backup. The receiver cannot infer a safe replay boundary from local data. Crash recovery rebuilds affected physical indexes from the recovered heap when their interrupted page layout cannot safely accept logical index redo. Recovered in-flight source transactions remain invisible to readers; bulk-built index pages retain a conservative writer bound for snapshot visibility checks.
 
 Every file must strictly match its manifest path, contiguous offsets, declared length, EOF, and SHA-256. The replica writes into a staging tree on the same filesystem and replaces the data through a persistent install journal after `fsync` completes; a network interruption, verification failure, or insufficient disk never installs an incomplete backup. Data and replication progress commit together: a crash before the install-complete marker is persisted rolls back to the old directory, while a crash afterwards keeps the new directory and continues cleaning up the old one. Role/TLS/node-local configuration is never overridden from the master.
 
@@ -156,15 +175,46 @@ When the master is temporarily unreachable, bootstrap retries up to the configur
 SHOW WB MASTER STATUS;
 SHOW WB REPLICA STATUS;
 SHOW WB REPLICAS;
-CHANGE WB MASTER TO HOST='127.0.0.1', PORT=3316;
-START WB REPLICATION;
-STOP WB REPLICATION;
-RESET WB REPLICATION;
 ```
 
 `SHOW WB REPLICAS` separates connection state from WAL retention state: a disconnected slot may still retain WAL but immediately leaves the semi-sync quorum. `Replica_Acked_LSN` is the per-slot watermark maintained by the master; MASTER STATUS additionally lists the number of invalidated and abandoned slots. An invalidated slot regains WAL retention protection at an approved new backup or a valid resume boundary; an ordinary ACK does not unconditionally revive an invalidated slot. An ACK must satisfy `applied ≤ durable ≤ received ≤ highest_sent ≤ source durable/current`, and an ACK that runs ahead causes a disconnect.
 
-RESET removes the source configuration and clears live replication progress. A physical replica remains read-only; RESET does not promote it or enable the event scheduler. Use the explicit promotion procedure to open writes. After RESET, configure its source again via CHANGE WB MASTER TO. Entering replica mode or changing the source always requires re-seeding, preventing locally diverged data from being stitched in. Trigger it explicitly with `START WB REPLICATION FORCE_RESYNC`: it requires `SYSTEM_VARIABLES_ADMIN` and `SHUTDOWN`, reuses the RESTART drain/restart flow, disconnects clients, and automatically resumes replication once the backup is installed. Before requesting restart, it performs an authenticated source eligibility check with a 10-second timeout. An unreachable source, authentication failure, or existing XA PREPARED branch returns an error without marking the replica for resync or disconnecting its SQL sessions. This check neither freezes source writes nor creates a replication slot. Capture checks XA again because source state can change after the probe. Platforms that do not support RESTART return an explicit error; seeding can still be completed by a manual restart.
+### Pause, reset or change the source
+
+| Goal | Command | Effect on the replica |
+| --- | --- | --- |
+| Pause replay | [STOP WB REPLICATION](statement/replication/stop-wb-replication.md) | Keeps the endpoint and progress. Use a plain START to resume. |
+| Detach from the source | [RESET WB REPLICATION](statement/replication/reset-wb-replication.md) | Clears the endpoint, progress and resync marker. The replica stays read-only with the event scheduler disabled. |
+| Configure a standalone node or a replica without an endpoint | [CHANGE WB MASTER TO](statement/replication/change-wb-master.md) | Enables replica write protection and marks the node for a new base backup. |
+| Repoint a configured replica | `STOP WB REPLICATION`, then `CHANGE WB MASTER TO` | Preserves progress. Without a resync marker, START attempts to resume from the new source. |
+
+**Before restarting a detached replica**, remove `WB_REPL_MASTER_HOST` and
+any equivalent startup source setting. An existing seeded replica can open
+for administration without a source. A fresh replica requires one. If a
+source is available after RESET, startup can replace local data because
+progress is missing. Disabling `WB_REPL_AUTO_START` only prevents automatic
+receiver startup on the replica. It does not skip the base backup.
+
+After START, inspect [SHOW WB REPLICA STATUS](statement/replication/status-fields.md#show-wb-replica-status).
+A successful START can precede the source's checks for compatible history
+and retained WAL. Check `Receiver_Running`, `Last_Status` and
+`Resync_Required`, then verify replay against a known source position.
+A resync marker with a configured source triggers a new seed on restart.
+
+### Request a new base backup
+
+[START WB REPLICATION FORCE_RESYNC](statement/replication/start-wb-replication.md)
+requires `SYSTEM_VARIABLES_ADMIN`, `SHUTDOWN` and in-process RESTART support.
+It checks source eligibility with a 10-second timeout. An unreachable source,
+authentication failure or existing XA PREPARED branch fails the check before
+the command writes a marker or disconnects clients. The probe neither freezes
+writes nor creates a slot. Capture checks XA again.
+
+After a successful probe the command requests a controlled restart, which
+disconnects clients and replaces local data with a new backup. If
+`WB_REPL_AUTO_START=OFF`, issue a plain START after seeding. On platforms
+without RESTART support, use a manual restart with a configured source and
+a pending resync marker.
 
 ### Old Read Snapshots and Physical Reclamation
 
@@ -176,20 +226,54 @@ This mechanism does not report replica snapshots back to the master and does not
 
 ## Planned Switchover
 
-1. The old master runs `STOP MASTER WRITES WAIT 30` and obtains `Fence_LSN`, `Timeline_ID`, and `Fence_Token`. The freeze is persisted, so the old master remains non-writable after a restart.
-2. The replica runs:
+Designate one coordinator and one promotion candidate. Keep all other
+candidates isolated from application writes. Each replica checks its own
+cached fence information. Multiple replicas can see the same valid token,
+and a replica can briefly accept an old token after the source resumes writes.
+Discard tokens from abandoned switches.
+
+After a new seed, verify incremental replay before promoting a replica,
+including with `FORCE FENCED`. The seed itself initializes
+`Durable_Applied_LSN` to the backup position. Record a later durable source
+LSN and check that `Durable_Applied_LSN` reaches it and `Local_Next_LSN`
+passes it. The local allocation position alone cannot prove replay.
+
+1. Finish seeding and sequence policy changes before obtaining the final
+   fence. On the old master run `STOP MASTER WRITES WAIT 30`. Require a
+   successful result with `Fence_LSN`, `Timeline_ID` and `Fence_Token`.
+   A timeout can leave a provisional fence. Keep application writes blocked
+   externally. Verify that `Current_LSN` and `Durable_LSN` in
+   `SHOW WB MASTER STATUS` still match the fence before promotion.
+   A new base backup, a sequence policy change or recovery can advance WAL.
+   If the position has changed, stop the switch and obtain a fresh fence
+   while the old master is still the only writer.
+2. On the designated replica, run the following command with the returned LSN and token.
 
    ```sql
    PROMOTE TO MASTER AT LSN <Fence_LSN>
      FENCE_TOKEN='<Fence_Token>' WAIT 30;
    ```
 
-   The replica requires a recent heartbeat proving the source is still frozen and that the token hash and LSN match, and it must have caught up to the durable-applied watermark; it then stops the receiver, rolls back unfinished source transactions, checkpoints, and opens writes only after creating a new timeline with an explicit parent/fork.
+   The replica checks the cached source freeze flag, fence LSN, token hash,
+   freshness of the progress update and durable-applied position. Active read
+   snapshots block the switch. The replica stops the receiver, applies the
+   remaining local WAL, rolls back unfinished source transactions, restores
+   prepared XA branches and checkpoints before opening the new timeline.
+   If promotion fails, check the role and receiver state. Even an incorrect
+   sequence epoch can leave the receiver stopped.
+
    If sequence synchronization uses `remote_apply`, append the confirmed current
    `SEQUENCE_SYNC_EPOCH=<epoch>` after WAIT. Omitting it or supplying another
-   epoch blocks promotion. Record the persisted epoch during preparation; see
+   epoch blocks promotion. Record the persisted epoch during preparation. See
    [sequence synchronization administration](statement/replication/change-wb-sequence-sync.md).
-3. The old master runs `DEMOTE TO REPLICA WITH MASTER='new-primary:3316'`. If the old timeline is a parent of the new master and has not passed the fork LSN, streaming resumes directly; otherwise a divergence/resync is returned and WAL is never stitched together.
+3. Confirm the new master before running
+   `DEMOTE TO REPLICA WITH MASTER='new-primary:3316'` on the old one.
+   DEMOTE rejects a durable LSN past the old master's fence. To resume
+   directly, the old timeline must be the parent of the new timeline,
+   the old master's position must be at or before the fork, and the
+   new master must still have the required WAL. Verify receiver status
+   and catch-up. If demotion fails, isolate the old node and preserve
+   its files for reconciliation.
 
 If the frozen old master restarts during this procedure, recovery can append
 internal WAL beyond the recorded fence. Do not assume the old `Fence_LSN` and
@@ -201,7 +285,12 @@ to bypass a DEMOTE fence error. Rejoining may require an explicit full reseed
 from the authoritative new master. This conservative rejection prevents
 joining divergent histories.
 
-Unplanned promotion only permits `PROMOTE TO MASTER FORCE FENCED`, with `SEQUENCE_SYNC_EPOCH=<epoch>` appended when strict sequence synchronization requires it. This command asserts that the operator has isolated the old master through external systems; the promotion point is the last `durable_applied_lsn`, and data after that point may be lost. wodenbase provides no automatic master election or consensus and cannot prevent split-brain without external fencing.
+For unplanned replica promotion, externally isolate the old master before
+issuing `PROMOTE TO MASTER FORCE FENCED`. Append `SEQUENCE_SYNC_EPOCH=<epoch>`
+when strict sequence synchronization requires it. The replica starts from
+its durable-applied position and attempts to apply the remaining local WAL
+before choosing the fork. Unreplicated changes can be lost. wodenbase has
+no automatic master election or consensus.
 
 Before promotion, complete replicated undo frames beyond missing source physical allocation prefixes are persisted at local offsets with durable source-ID aliases. Unlogged allocations lost in a source crash therefore cannot permanently block failover. Transaction undo chains are preserved, and missing logical before-images still fail rollback and prevent promotion.
 
@@ -214,7 +303,7 @@ reconciliation.
 
 ### Connection Recovery and Wait Cancellation
 
-Connection failures without progress (including an already-connected identical node UUID) back off exponentially from the configured initial reconnect interval, with a base delay capped at 60 seconds and ±20% jitter; the backoff resets once the persisted apply position advances. An identical UUID does not preempt an existing connection, preventing mistakenly started clones from kicking each other offline; stop the surplus instance or reinitialize the clone's replication identity. The master closes a connection and releases its online membership when no complete frame has arrived for more than `max(6 × heartbeat, 30s)`.
+Connection failures without progress (including an already-connected identical node UUID) back off exponentially from the configured initial reconnect interval, with a base delay capped at 60 seconds and ±20% jitter; the backoff resets once the persisted apply position advances. An identical UUID does not preempt an existing connection, preventing mistakenly started clones from kicking each other offline; stop the surplus instance or reinitialize the clone's replication identity. The sender checks for missing inbound frames on heartbeat ticks and closes the connection after `max(6 × heartbeat, 30s)` of silence. A blocked stream write can delay the check.
 
 If opening the master-side WAL hits a transient IO error, the connection is dropped and reconnection is allowed without generating a permanent resync marker; a reclaimed position or divergent history still requires a rebuild. Frame reading preserves progress across heartbeats and new-WAL notifications, so brief fragmentation does not break protocol parsing.
 
@@ -229,11 +318,17 @@ a node instead of streaming an incomplete history. Use a source that generates
 logical binlog events; native physical replication remains the supported path
 for replicating the received physical history.
 
-Physical replication is asynchronous. Heartbeat and chunk publication intervals
-can delay status/read observation after a source commit; a fixed 100 ms sleep
-is not a consistency barrier. For verification, record the desired source LSN,
-wait for the replica's `Durable_Applied_LSN` to reach it, and start a new read
-statement/transaction. Existing repeatable-read snapshots retain their original
+Physical replication defaults to asynchronous mode. With
+`WB_REPL_MODE=semi_sync`, a commit can still succeed without enough replica
+acknowledgments if too few replicas are available or the wait times out.
+Check `Semi_Sync_Degraded_Commits` and `Semi_Sync_Timeout_Commits` in
+`SHOW WB MASTER STATUS`.
+
+Heartbeat and chunk publication intervals can delay replay and status updates
+after a source commit. A fixed delay cannot guarantee that a replica is current.
+Record the desired source LSN and wait for the replica's
+`Durable_Applied_LSN` to reach it before starting a fresh read statement
+or transaction. Existing repeatable-read snapshots retain their original
 view. Planned promotion already enforces the explicit fence-LSN barrier.
 
 ## Sequence reservations

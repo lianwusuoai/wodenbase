@@ -4,6 +4,10 @@
 [Docker Hub](https://hub.docker.com/r/ninedata/wodenbase) ·
 [Releases](https://github.com/yzsind/wodenbase/releases)
 
+Run transactions, analytical SQL and vector search in one container.
+Use the bundled SQL client for a first query, then connect your application
+over the MySQL classic protocol.
+
 Run a published image using the [Docker Hub quick start](dockerhub.md#quick-start),
 or build this checkout locally as `wodenbase:local` using the commands below.
 The image enables TLS, `fast-alloc`, and `zstd-compression` by default, and the
@@ -20,7 +24,9 @@ reusing an existing volume with another image version.
 ## Quick start
 
 Run the following commands from the repository root to build an image from
-this source revision and start it with persistent storage.
+this source revision and start it with persistent storage. Replace `change-me`
+with a unique password. Wait for `ready for connections` in the startup log
+before running the client.
 
 ```bash
 docker build -t wodenbase:local .
@@ -32,18 +38,24 @@ docker run -d --name wodenbase \
   -e WB_ROOT_PASSWORD='change-me' \
   wodenbase:local
 
-docker exec -it wodenbase mysql -h127.0.0.1 -P8738 -uroot -p --ssl
+docker logs --tail 100 wodenbase
+docker exec -it wodenbase mysql -h127.0.0.1 -P8738 -uroot -p --ssl test
 ```
 
 Enter the configured initial password at the prompt. The initial administrator
 is `root@localhost`; Docker bridge/NAT clients are not loopback clients, so a
 published port does not authorize an external root login. From the container's
-loopback connection, create a dedicated account for the published endpoint:
+loopback connection, create a read-only account for the `test` database.
+Replace the sample password and restrict the host pattern for your network.
 
 ```sql
 CREATE USER 'app'@'%' IDENTIFIED BY 'choose-a-separate-password';
-GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER, INDEX, DROP ON test.* TO 'app'@'%';
+GRANT SELECT ON test.* TO 'app'@'%';
 ```
+
+Try these commands from the host. To create tables and indexes in the
+[vector search example](dockerhub.md#try-vector-search), use the administrator
+session inside the container.
 
 ```bash
 mysql -h127.0.0.1 -P8738 -uapp -p test -e 'SELECT 1'

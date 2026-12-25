@@ -87,6 +87,27 @@ aliases.
 
 ## Diagnostic Details
 
+Syntax diagnostics report a one-based line and column when the parser can
+locate the failure. A column counts Unicode characters. REST and MCP also
+return a zero-based UTF-8 byte range with an exclusive end. An unexpected end
+of SQL has an empty range. MySQL text batches use coordinates in the entire
+decoded request. REST and MCP use coordinates in the failing SQL item.
+
+Name resolution and writes can report the schema, table, column, constraint,
+index, or SQL clause. A row number identifies the one-based input row when the
+executor can track it. `SHOW WARNINGS` exposes the text of each retained
+condition. `GET DIAGNOSTICS CONDITION` exposes the standard schema, table,
+column, and constraint fields when known.
+
+REST and MCP generate SQL error and warning summaries from the error
+catalog and known positions. The optional `details` object contains only
+source coordinates, row numbers, simple object names and clause names.
+It omits SQL text, input values, parser excerpts, paths and custom
+`SIGNAL` messages. Treat object names as application metadata. Request
+status omits the summary and details. These protections apply to diagnostic
+envelopes. SQL result rows, including explicit `SHOW WARNINGS` and
+`GET DIAGNOSTICS` queries, can contain sensitive data.
+
 OS failures, corruption details, and worker failures can be associated with
 stable `WB-DIAG-*` identifiers in server diagnostics. Clients receive the
 corresponding MySQL condition and a message suitable for applications.

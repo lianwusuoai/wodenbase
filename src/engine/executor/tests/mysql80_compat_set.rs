@@ -72,6 +72,61 @@ fn innodb_strict_mode_is_session_writable_and_warns() {
     assert!(other_session.sysvars.innodb_strict_mode);
 }
 
+#[test]
+fn windowing_use_high_precision_is_registered_and_round_trips() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    let mut session = SessionContext::default();
+
+    assert_eq!(
+        select_one(
+            &engine,
+            &mut session,
+            "SELECT @@session.windowing_use_high_precision"
+        ),
+        Value::Int(1)
+    );
+
+    exec(
+        &engine,
+        &mut session,
+        "SET SESSION windowing_use_high_precision = FALSE",
+    )
+    .unwrap();
+    assert_eq!(
+        select_one(
+            &engine,
+            &mut session,
+            "SELECT @@session.windowing_use_high_precision"
+        ),
+        Value::Int(0)
+    );
+    let QueryResponse::ResultSet(vars) = exec(
+        &engine,
+        &mut session,
+        "SHOW VARIABLES LIKE 'windowing_use_high_precision'",
+    )
+    .unwrap() else {
+        panic!("expected SHOW VARIABLES result set");
+    };
+    assert_eq!(
+        vars.rows,
+        vec![vec![
+            Value::String("windowing_use_high_precision".into()),
+            Value::String("OFF".into()),
+        ]]
+    );
+
+    assert_eq!(
+        select_one(
+            &engine,
+            &mut session,
+            "SELECT @@global.windowing_use_high_precision"
+        ),
+        Value::Int(1)
+    );
+}
+
 // ---------------------------------------------------------------------------
 // P0 — G1: SET PERSIST / SET PERSIST_ONLY + RESET PERSIST + persisted_variables
 // ---------------------------------------------------------------------------
@@ -1323,4 +1378,176 @@ fn integer_sysvar_accepts_valid_integers() {
         v,
         Value::Int(_) | Value::UInt(_) | Value::String(_)
     ));
+}
+
+#[test]
+fn window_precision_set_var_is_scoped_and_validated() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    let mut s = SessionContext::default();
+    let read = "SELECT @@session.windowing_use_high_precision";
+    let hinted = "SELECT /*+ SET_VAR(windowing_use_high_precision = OFF) */ @@session.windowing_use_high_precision";
+    assert_eq!(select_one(&engine, &mut s, hinted), Value::Int(0));
+    assert_eq!(select_one(&engine, &mut s, read), Value::Int(1));
+    exec(&engine, &mut s, &format!("PREPARE prec FROM '{hinted}'")).unwrap();
+    assert_eq!(select_one(&engine, &mut s, "EXECUTE prec"), Value::Int(0));
+    assert_eq!(select_one(&engine, &mut s, read), Value::Int(1));
+    assert!(exec(
+        &engine,
+        &mut s,
+        "SELECT /*+ SET_VAR(windowing_use_high_precision=0) */ missing_col"
+    )
+    .is_err());
+    assert_eq!(select_one(&engine, &mut s, read), Value::Int(1));
+    assert_eq!(
+        select_one(
+            &engine,
+            &mut s,
+            "SELECT /*+ SET_VAR(windowing_use_high_precision=2) */ @@windowing_use_high_precision"
+        ),
+        Value::Int(1)
+    );
+    let QueryResponse::ResultSet(warnings) = exec(&engine, &mut s, "SHOW WARNINGS").unwrap() else {
+        panic!()
+    };
+    assert!(
+        warnings
+            .rows
+            .iter()
+            .any(|r| r[1].to_display_string() == "1231"),
+        "{warnings:?}"
+    );
+    assert_eq!(
+        exec(&engine, &mut s, "SET windowing_use_high_precision=2")
+            .unwrap_err()
+            .code(),
+        1231
+    );
+    exec(
+        &engine,
+        &mut s,
+        "SET GLOBAL windowing_use_high_precision=OFF",
+    )
+    .unwrap();
+    let mut next = SessionContext::default();
+    assert_eq!(select_one(&engine, &mut s, read), Value::Int(1));
+    assert_eq!(select_one(&engine, &mut next, read), Value::Int(0));
+    exec(
+        &engine,
+        &mut s,
+        "SET GLOBAL windowing_use_high_precision=DEFAULT",
+    )
+    .unwrap();
+    exec(
+        &engine,
+        &mut next,
+        "SET SESSION windowing_use_high_precision=DEFAULT",
+    )
+    .unwrap();
+    assert_eq!(select_one(&engine, &mut next, read), Value::Int(1));
+}
+
+#[test]
+fn window_precision_controls_float_inverse_aggregation() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    let mut s = SessionContext::default();
+    exec(
+        &engine,
+        &mut s,
+        "CREATE TABLE fp (id INT PRIMARY KEY, v DOUBLE, d DECIMAL(20,0))",
+    )
+    .unwrap();
+    exec(&engine, &mut s, "INSERT INTO fp VALUES (1,1e20,1000000000000000000),(2,1,1),(3,2,2),(4,NULL,NULL),(5,NULL,NULL),(6,7,7)").unwrap();
+    // Removing 1e20 loses the 1 hidden in the previous rounded sum.
+    let check = |s: &mut SessionContext, hint: &str, expected: f64| {
+        for unit in ["ROWS", "RANGE"] {
+            let sql = format!("SELECT {hint} SUM(v) OVER w, AVG(v) OVER w, SUM(v+0) OVER w, SUM(d) OVER w FROM fp WINDOW w AS (ORDER BY id {unit} BETWEEN 1 PRECEDING AND CURRENT ROW) ORDER BY id");
+            let QueryResponse::ResultSet(r) = exec(&engine, s, &sql).unwrap() else {
+                panic!()
+            };
+            assert_eq!(r.rows[2][0], Value::Double(expected), "{sql}");
+            assert_eq!(r.rows[2][1], Value::Double(expected / 2.0), "{sql}");
+            assert_eq!(r.rows[2][2], Value::Double(expected), "{sql}");
+            assert_eq!(r.rows[2][3].to_display_string(), "3");
+            assert_eq!(r.rows[4], vec![Value::Null; 4]);
+            assert_eq!(r.rows[5][0], Value::Double(7.0));
+        }
+    };
+    check(&mut s, "", 3.0);
+    check(
+        &mut s,
+        "/*+ SET_VAR(windowing_use_high_precision=FALSE) */",
+        2.0,
+    );
+    check(&mut s, "", 3.0);
+    exec(
+        &engine,
+        &mut s,
+        "SET SESSION windowing_use_high_precision=OFF",
+    )
+    .unwrap();
+    check(&mut s, "", 2.0);
+    check(
+        &mut s,
+        "/*+ SET_VAR(windowing_use_high_precision=ON) */",
+        3.0,
+    );
+    check(&mut s, "", 2.0);
+}
+
+#[test]
+fn window_precision_moving_variance_handles_nulls_empty_frames_and_partitions() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    let mut s = SessionContext::default();
+    exec(
+        &engine,
+        &mut s,
+        "CREATE TABLE moments (id INT PRIMARY KEY, p INT, v DOUBLE)",
+    )
+    .unwrap();
+    exec(&engine, &mut s, "INSERT INTO moments VALUES (1,1,1),(2,1,3),(3,1,5),(4,1,7),(5,1,NULL),(6,1,NULL),(7,2,4),(8,2,6)").unwrap();
+    for mode in ["ON", "OFF"] {
+        let sql = format!("SELECT /*+ SET_VAR(windowing_use_high_precision={mode}) */ VAR_POP(v) OVER w, VAR_SAMP(v) OVER w, STDDEV_POP(v) OVER w, STDDEV_SAMP(v) OVER w FROM moments WINDOW w AS (PARTITION BY p ORDER BY id ROWS BETWEEN 2 PRECEDING AND 1 PRECEDING) ORDER BY id");
+        let QueryResponse::ResultSet(r) = exec(&engine, &mut s, &sql).unwrap() else {
+            panic!()
+        };
+        for i in [0, 6] {
+            assert_eq!(r.rows[i], vec![Value::Null; 4]);
+        }
+        for i in [1, 5, 7] {
+            assert_eq!(
+                r.rows[i],
+                vec![
+                    Value::Double(0.0),
+                    Value::Null,
+                    Value::Double(0.0),
+                    Value::Null
+                ]
+            );
+        }
+        for i in [2, 3, 4] {
+            assert_eq!(
+                r.rows[i],
+                vec![
+                    Value::Double(1.0),
+                    Value::Double(2.0),
+                    Value::Double(1.0),
+                    Value::Double(2.0f64.sqrt())
+                ]
+            );
+        }
+        // Three non-NULL values exercise the inverse second-moment update.
+        let sql = format!(
+            "SELECT /*+ SET_VAR(windowing_use_high_precision={mode}) */ \
+             VAR_SAMP(v) OVER (PARTITION BY p ORDER BY id ROWS 2 PRECEDING) \
+             FROM moments ORDER BY id"
+        );
+        let QueryResponse::ResultSet(r) = exec(&engine, &mut s, &sql).unwrap() else {
+            panic!()
+        };
+        assert_eq!(r.rows[3][0], Value::Double(4.0));
+        assert_eq!(r.rows[4][0], Value::Double(2.0));
+    }
 }

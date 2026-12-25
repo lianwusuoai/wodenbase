@@ -1070,7 +1070,7 @@ fn audit1108_enum_set_nonstrict_and_ignore_warn_without_discarding_valid_bits() 
 }
 
 #[test]
-fn audit1108_enum_set_full_width_and_prepared_values_keep_exact_masks() {
+fn audit1108_enum_set_full_width_and_prepared_values_match_mysql() {
     let members = (0..64)
         .map(|i| format!("'m{i}'"))
         .collect::<Vec<_>>()
@@ -1085,7 +1085,6 @@ fn audit1108_enum_set_full_width_and_prepared_values_keep_exact_masks() {
     for value in [
         "-1",
         "18446744073709551615",
-        "18446744073709551615.0",
         "'18446744073709551615'",
         "'-1'",
     ] {
@@ -1099,18 +1098,28 @@ fn audit1108_enum_set_full_width_and_prepared_values_keep_exact_masks() {
             "{value}"
         );
     }
-    engine
-        .execute("UPDATE full_set SET s=9223372036854775808.0")
-        .unwrap();
-    assert_eq!(rows(&engine, "SELECT s FROM full_set"), vec![vec!["m63"]]);
-    assert_eq!(
+    // MySQL 8.0.46 keeps unsigned integers exact but clamps DOUBLE and
+    // DECIMAL to signed BIGINT before interpreting the mask.
+    let signed_max = all.strip_suffix(",m63").unwrap();
+    for (value, expected) in [
+        ("9223372036854775808", "m63"),
+        ("9223372036854775808.0", signed_max),
+        ("18446744073709551615.0", signed_max),
+        ("18446744073709551616.0", signed_max),
+        ("1e100", signed_max),
+        ("-1e100", "m63"),
+        ("9007199254740993", "m0,m53"),
+        ("9007199254740993.0", "m53"),
+    ] {
         engine
-            .execute("UPDATE full_set SET s=18446744073709551616.0")
-            .unwrap_err()
-            .code(),
-        1265
-    );
-    assert_eq!(rows(&engine, "SELECT s FROM full_set"), vec![vec!["m63"]]);
+            .execute(&format!("UPDATE full_set SET s={value}"))
+            .unwrap();
+        assert_eq!(
+            rows(&engine, "SELECT s FROM full_set"),
+            vec![vec![expected]],
+            "{value}"
+        );
+    }
     let mut session = SessionContext::default();
     for sql in [
         "CREATE TABLE set_ps(s SET('a','b','c'))",

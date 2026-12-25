@@ -129,6 +129,11 @@ fn hunt1209_missing_repository_can_be_discarded_using_status_uri() {
         c.control.lock().unwrap().as_ref().unwrap().effective,
         Policy::Disabled
     );
+    // A discarded stream must not depend on its vanished repository.
+    let other = root.path().join("replacement");
+    c.configure(&other, Policy::Manual, false, None).unwrap();
+    let replacement = c.backup(&other).unwrap();
+    assert_eq!(terminal(&c, &replacement.id).state, "COMPLETED");
     c.shutdown().unwrap();
     e.shutdown().unwrap();
 }

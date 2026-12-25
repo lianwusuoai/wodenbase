@@ -1020,12 +1020,26 @@ pub(crate) fn any_expr_matching(
     matches: impl FnMut(&Expr) -> bool,
     descend: impl Fn(&Expr) -> bool,
 ) -> bool {
-    struct Search<P, D> {
+    any_expr_or_subquery(expr, matches, descend, |_| false)
+}
+
+/// Test each nested SELECT as a unit after its scalar operands. The caller
+/// decides how to resolve names in that scope. Stop at the first match.
+pub(crate) fn any_expr_or_subquery(
+    expr: &Expr,
+    matches: impl FnMut(&Expr) -> bool,
+    descend: impl Fn(&Expr) -> bool,
+    query: impl FnMut(&Select) -> bool,
+) -> bool {
+    struct Search<P, D, Q> {
         matches: P,
+        query: Q,
         descend: D,
         found: bool,
     }
-    impl<P: FnMut(&Expr) -> bool, D: Fn(&Expr) -> bool> AstVisitor for Search<P, D> {
+    impl<P: FnMut(&Expr) -> bool, D: Fn(&Expr) -> bool, Q: FnMut(&Select) -> bool> AstVisitor
+        for Search<P, D, Q>
+    {
         fn enter_expr(&mut self, expr: &Expr) {
             self.found |= (self.matches)(expr);
         }
@@ -1034,6 +1048,11 @@ pub(crate) fn any_expr_matching(
         }
         fn walk_expr_children(&self, expr: &Expr) -> bool {
             !self.found && (self.descend)(expr)
+        }
+        fn enter_select(&mut self, select: &Select) {
+            if !self.found {
+                self.found = (self.query)(select);
+            }
         }
         fn walk_select_children(&self, _: &Select) -> bool {
             false
@@ -1050,6 +1069,7 @@ pub(crate) fn any_expr_matching(
     }
     let mut search = Search {
         matches,
+        query,
         descend,
         found: false,
     };
@@ -1190,6 +1210,30 @@ pub(crate) fn has_window_expression(expr: &Expr) -> bool {
 #[cfg(test)]
 mod expression_search_tests {
     use super::*;
+
+    #[test]
+    fn query_search_stops_before_the_select_when_the_probe_matches() {
+        let expr = parse_expr_fragment("x IN (SELECT y FROM t)").unwrap();
+        assert!(any_expr_or_subquery(
+            &expr,
+            |e| matches!(e, Expr::Identifier(_)),
+            |_| true,
+            |_| panic!("the probe has already matched")
+        ));
+        let mut columns = Vec::new();
+        assert!(any_expr_or_subquery(
+            &expr,
+            |e| {
+                if let Expr::Identifier(name) = e {
+                    columns.push(name.clone());
+                }
+                false
+            },
+            |_| true,
+            |_| true
+        ));
+        assert_eq!(columns, ["x"]);
+    }
 
     #[test]
     fn scalar_search_prunes_owned_scopes_and_stops_on_match() {

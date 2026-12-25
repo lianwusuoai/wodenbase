@@ -85,7 +85,8 @@ mysql -h127.0.0.1 -P4837 -uroot -p \
 as `VECTOR_TO_STRING`. Values remain native vectors during SQL execution,
 storage, and distance calculations. Prepared-statement binary results, including
 cursor fetches, always retain the native VECTOR format. New or reset sessions
-inherit the global setting, initially `NATIVE`. Unsupported names are errors.
+inherit the global setting, initially `NATIVE`. Changing the global setting
+leaves existing sessions unchanged. Unsupported names are errors.
 For a single readable result without changing the session, use `VECTOR_TO_STRING`.
 
 ## Distances and queries
@@ -199,6 +200,21 @@ use an exact path until statistics become available, unless an explicit
 `IVF_NPROBE` query hint or `wb_hnsw_brute_threshold=0` opts into ANN. A newly created empty table's
 statistics timestamp alone does not establish filter selectivity. `ANALYZE TABLE`
 can supply the column statistics used for subsequent cost decisions.
+
+An algorithm-specific query hint (`HNSW_EF` or `IVF_NPROBE`) opts into ANN
+and bypasses automatic cost-based exact fallback for selective filters too.
+To tune search effort while preserving automatic exact selection, use the
+session setting (`wb_hnsw_ef_search` or `wb_ivf_nprobe`) without the query hint.
+Snapshot and visibility requirements can still require an exact execution.
+
+Compatible partial HNSW indexes are costed using the estimated population of
+their stored predicate, after proving that the query implies that predicate.
+A smaller partial index can therefore win over a full index on the same column.
+Table index hints also constrain scalar prefilter access: `FORCE INDEX(partial)`
+can exclude a useful scalar B-tree. `USE INDEX(scalar, partial)` retains both.
+Filtered ANN `EXPLAIN` identifies the vector and scalar indexes in `Extra`;
+TREE also shows scalar input rows. The traditional `ALL` access type alone
+does not imply that prefiltering scans the full heap.
 
 Search effort resolves in this order: query hint (`HNSW_EF` or `IVF_NPROBE`),
 explicit session setting, index `ef_search` or `nprobe`, then the session
@@ -594,3 +610,24 @@ New cosine-index restrictions are validated against the visible build cohort and
 and replay work while a build is active, so reduced writer exclusion does not
 guarantee lower total DDL elapsed time. Sustained changes that exceed the
 bounded capture or final-tail budget cause the build to fail explicitly.
+
+Unquantized FLOAT16 and BFLOAT16 HNSW bulk builds can use a budget-admitted
+parallel resident topology, while published payloads retain their declared
+precision and existing on-disk format. If admission declines, bounded or
+incremental construction remains available. Half-precision cosine probes use
+batched conversion and multiplication on AArch64 while preserving the typed
+distance reduction order, including zero-vector and tie behavior.
+
+Half-precision HNSW can also retain aligned typed payloads in its governed
+immutable navigation cache, avoiding repeated page-file access during scoring.
+The cache is optional, can spill under its existing resource limits, and is
+invalidated with graph updates. It does not cache visible query results or alter
+stored vectors or exact re-ranking.
+Cosine navigation can retain exact squared norms with that immutable typed
+payload cohort. Norms use the same accumulation order as uncached scoring,
+are included in the cache reservation, and are discarded with the cohort.
+Half-precision cosine navigation can score four neighbors together. SIMD lanes
+represent different candidates, preserving each candidate's dimension-by-dimension
+f64 accumulation order and the original graph-edge admission order. This does
+not reduce ef, reranking effort, precision, or visibility checks; missing cache
+state retains scalar scoring.

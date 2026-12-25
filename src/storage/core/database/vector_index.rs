@@ -20,6 +20,9 @@ use crate::storage::schema::VectorAlgo;
 #[cfg(test)]
 static VECTOR_BUILD_HEAP_SCANS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+#[cfg(test)]
+static NATIVE_RESIDENT_HNSW_BUILDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn hnsw_build_memory_gate() -> &'static std::sync::Mutex<()> {
     static GATE: OnceLock<std::sync::Mutex<()>> = OnceLock::new();
     GATE.get_or_init(|| std::sync::Mutex::new(()))
@@ -921,6 +924,11 @@ impl Database {
         Ok(model)
     }
 
+    #[cfg(test)]
+    pub(crate) fn native_resident_hnsw_build_count(&self) -> u64 {
+        NATIVE_RESIDENT_HNSW_BUILDS.load(Ordering::Relaxed)
+    }
+
     fn vector_native_hnsw_load_or_build(
         &self,
         table: &TableSchema,
@@ -1059,9 +1067,9 @@ impl Database {
                     .estimated_bytes(meta.m as usize, hnsw_build_threads())
                     .saturating_add(stats.rows().saturating_mul(stats.dim()).saturating_mul(4))
                     .saturating_add(stats.rows().saturating_mul(64));
-                if requested
-                    && encodable
-                    && datatype == crate::vector::VectorDataType::Float32
+                if encodable
+                    && ((requested && datatype == crate::vector::VectorDataType::Float32)
+                        || (!requested && matches!(datatype, crate::vector::VectorDataType::Float16 | crate::vector::VectorDataType::BFloat16)))
                     && stats.rows() >= 2048
                     && resident_bytes as u64 <= hnsw_bulk_memory_budget_bytes()?
                 {
@@ -1104,9 +1112,13 @@ impl Database {
                             },
                             file,
                             q,
-                            Some(&topology),
+                            // Native typed records must retain the original heap payload.
+                            // Resident topology vectors are decoded FLOAT32 navigation data.
+                            (datatype == crate::vector::VectorDataType::Float32).then_some(&topology),
                         )?;
                         graph.import_resident_layout(&topology, vids)?;
+                        #[cfg(test)]
+                        NATIVE_RESIDENT_HNSW_BUILDS.fetch_add(1, Ordering::Relaxed);
                         used_parallel = true;
                         if std::env::var_os("WB_HNSW_BUILD_TIMING").is_some() {
                             eprintln!("[hnsw] native resident topology: {:?}", started.elapsed());

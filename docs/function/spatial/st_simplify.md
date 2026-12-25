@@ -15,7 +15,7 @@ ST_SIMPLIFY(geometry, tolerance)
 | Parameter | Required | Accepted Types | Description |
 | --- | --- | --- | --- |
 | `geometry` | Yes | GEOMETRY | The geometry to simplify |
-| `tolerance` | Yes | Non-negative numeric value | The simplification tolerance |
+| `tolerance` | Yes | Positive numeric value | The simplification tolerance |
 
 ## Return Value
 
@@ -33,7 +33,7 @@ Result: `LINESTRING(0 0,2 2)`.
 
 - See [spatial inputs and diagnostics](README.md#spatial-inputs-and-diagnostics) for encoding, SRID, empty-geometry, and geometry-type rules.
 
-- Tolerance must be finite and nonnegative and is measured in coordinate units. Zero tolerance retains nonredundant source detail. Simplification can produce degenerate or invalid topology; it is not a validity repair operation. Use ST_ISVALID/ST_VALIDATE when the application requires a valid surface.
+- Tolerance must be finite and positive in coordinate units. Zero raises error 1210. Simplification can produce degenerate or invalid topology; it is not a validity repair operation. Use ST_ISVALID/ST_VALIDATE when the application requires a valid surface.
 
 ## Related Functions
 

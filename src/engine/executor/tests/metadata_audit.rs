@@ -13,6 +13,92 @@ fn result(engine: &StorageQueryEngine, sql: &str) -> Vec<Vec<Value>> {
 }
 
 #[test]
+fn index_metadata_preserves_declared_column_case() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_strict_test_engine(dir.path());
+    engine
+        .execute(
+            "CREATE TABLE key_case (
+                ID INT NOT NULL, TenantID INT NOT NULL, Code VARCHAR(32) NOT NULL,
+                FullName VARCHAR(64), lower_col INT,
+                PRIMARY KEY (ID, TenantID) USING BTREE, UNIQUE KEY uq (Code),
+                KEY ix (FullName(8), lower_col)
+            )",
+        )
+        .unwrap();
+    engine
+        .execute("ALTER TABLE key_case ADD UNIQUE KEY ux (tenantid, ID)")
+        .unwrap();
+    engine.shutdown().unwrap();
+    drop(engine);
+
+    let engine = open_strict_test_engine(dir.path());
+    let names = |sql: &str, pos: usize| {
+        result(&engine, sql)
+            .into_iter()
+            .map(|row| row[pos].to_display_string())
+            .collect::<Vec<_>>()
+    };
+    let declared = ["ID", "TenantID", "Code", "FullName", "lower_col"];
+    assert_eq!(names("SHOW FULL COLUMNS FROM key_case", 0), declared);
+    assert_eq!(
+        names(
+            "SELECT COLUMN_NAME FROM information_schema.COLUMNS
+             WHERE TABLE_SCHEMA='test' AND TABLE_NAME='key_case' ORDER BY ORDINAL_POSITION",
+            0,
+        ),
+        declared
+    );
+    for command in ["INDEX", "INDEXES", "KEYS"] {
+        for (key, expected) in [
+            ("PRIMARY", &["ID", "TenantID"][..]),
+            ("uq", &["Code"][..]),
+            ("ix", &["FullName", "lower_col"][..]),
+            ("ux", &["TenantID", "ID"][..]),
+        ] {
+            let sql = format!("SHOW {command} FROM key_case WHERE Key_name = '{key}'");
+            assert_eq!(names(&sql, 4), expected, "{sql}");
+        }
+    }
+    let all_parts = [
+        "FullName",
+        "lower_col",
+        "ID",
+        "TenantID",
+        "Code",
+        "TenantID",
+        "ID",
+    ];
+    assert_eq!(
+        names(
+            "SELECT COLUMN_NAME FROM information_schema.STATISTICS
+             WHERE TABLE_SCHEMA='test' AND TABLE_NAME='key_case' ORDER BY INDEX_NAME, SEQ_IN_INDEX",
+            0,
+        ),
+        all_parts
+    );
+    assert_eq!(
+        names(
+            "SELECT COLUMN_NAME FROM information_schema.KEY_COLUMN_USAGE
+             WHERE TABLE_SCHEMA='test' AND TABLE_NAME='key_case'
+             ORDER BY CONSTRAINT_NAME, ORDINAL_POSITION",
+            0,
+        ),
+        ["ID", "TenantID", "Code", "TenantID", "ID"]
+    );
+    assert_eq!(
+        names(
+            "SELECT f.NAME FROM information_schema.INNODB_FIELDS f
+             JOIN information_schema.INNODB_INDEXES i ON i.INDEX_ID=f.INDEX_ID
+             JOIN information_schema.INNODB_TABLES t ON t.TABLE_ID=i.TABLE_ID
+             WHERE t.NAME='test/key_case' ORDER BY i.NAME, f.POS",
+            0,
+        ),
+        all_parts
+    );
+}
+
+#[test]
 fn metadata_audit_trigger_cold_descriptor() {
     let dir = dir();
     let engine = open_strict_test_engine(dir.path());

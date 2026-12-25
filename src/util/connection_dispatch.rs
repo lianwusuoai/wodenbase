@@ -16,6 +16,12 @@ use std::time::{Duration, Instant};
 use smallvec::SmallVec;
 use tokio::task::JoinSet;
 
+/// Only automatic sizing is capped. An explicit tokio_workers has already
+/// been validated by the startup option registry.
+pub fn default_worker_count(parallelism: usize) -> usize {
+    parallelism.saturating_mul(4).clamp(16, 64)
+}
+
 type ConnectionFuture = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
 type ConnectionJob = Box<dyn FnOnce() -> ConnectionFuture + Send + 'static>;
 const ADMISSION_RETRY: Duration = Duration::from_millis(1);
@@ -29,6 +35,7 @@ struct WorkerState {
     connections: AtomicUsize,
     polling: AtomicBool,
     worker_count: usize,
+    reclaim_pending: AtomicBool,
 }
 
 struct Worker {
@@ -38,6 +45,7 @@ struct Worker {
 
 enum Message {
     Connection(Arc<Admission>),
+    Reclaim,
     Stop,
 }
 
@@ -123,6 +131,7 @@ struct Dispatcher {
     load: Arc<AtomicUsize>,
     drain: Arc<Drain>,
     next: AtomicUsize,
+    reclaim: parking_lot::Mutex<ReclaimSweep>,
     // Serialize admission with shutdown, never with statement execution.
     admission: parking_lot::Mutex<Option<mpsc::Sender<Event>>>,
     controller: parking_lot::Mutex<Option<thread::JoinHandle<()>>>,
@@ -433,6 +442,15 @@ fn worker_main(
                     Some(Message::Connection(admission)) => {
                         connections.spawn(run_connection(admission, Arc::clone(&worker)));
                     }
+                    Some(Message::Reclaim) => {
+                        // Outside the session future and its latches. Only the
+                        // owning thread can collect this reactor's mimalloc heap.
+                        let started = Instant::now();
+                        crate::engine::memory_reclaimer::collect_reactor_heap();
+                        RECLAIM_US.fetch_add(started.elapsed().as_micros() as usize, Ordering::Relaxed);
+                        RECLAIM_DONE.fetch_add(1, Ordering::Relaxed);
+                        worker.reclaim_pending.store(false, Ordering::Release);
+                    }
                     Some(Message::Stop) | None => break,
                 },
                 result = connections.join_next(), if !connections.is_empty() => {
@@ -539,6 +557,63 @@ fn control_loop(workers: &[Worker], drain: &Drain, events: mpsc::Receiver<Event>
     }
 }
 
+// Drive bounded sweeps from the existing pressure worker, never from the
+// connection hot path. An epoch on the blocking pool cannot wake an idle
+// current-thread runtime. A control message can, without waiting for it.
+const RECLAIM_BATCH: usize = 8;
+const RECLAIM_INTERVAL: Duration = Duration::from_millis(200);
+static RECLAIM_DONE: AtomicUsize = AtomicUsize::new(0);
+static RECLAIM_US: AtomicUsize = AtomicUsize::new(0);
+
+#[derive(Default)]
+struct ReclaimSweep {
+    requested: bool,
+    next: usize,
+    due: Option<Instant>,
+}
+
+impl ReclaimSweep {
+    fn batch(&mut self, count: usize, now: Instant) -> std::ops::Range<usize> {
+        if self.due.is_some_and(|due| now < due) {
+            return 0..0;
+        }
+        if self.next == 0 && !std::mem::take(&mut self.requested) {
+            return 0..0;
+        }
+        let start = self.next;
+        let end = (start + RECLAIM_BATCH).min(count);
+        if end == count {
+            self.next = 0;
+            self.due = Some(now + Duration::from_secs(1));
+        } else {
+            self.next = end;
+            self.due = Some(now + RECLAIM_INTERVAL);
+        }
+        start..end
+    }
+}
+
+#[cfg(feature = "fast-alloc")]
+pub(crate) fn request_reactor_reclaim() {
+    if let Some(dispatcher) = DISPATCHER.get() {
+        dispatcher.reclaim.lock().requested = true;
+    }
+}
+
+pub(crate) fn poll_reactor_reclaim() {
+    if let Some(dispatcher) = DISPATCHER.get() {
+        dispatcher.poll_reclaim(Instant::now());
+    }
+}
+
+pub(crate) fn reactor_stats() -> (usize, usize, usize) {
+    (
+        DISPATCHER.get().map_or(0, |d| d.workers.len()),
+        RECLAIM_DONE.load(Ordering::Relaxed),
+        RECLAIM_US.load(Ordering::Relaxed),
+    )
+}
+
 impl Dispatcher {
     fn new(count: usize, on_start: fn()) -> io::Result<Self> {
         let count = count.max(1);
@@ -617,6 +692,7 @@ impl Dispatcher {
                 load,
                 drain,
                 next: AtomicUsize::new(0),
+                reclaim: Default::default(),
                 admission: parking_lot::Mutex::new(Some(events)),
                 controller: parking_lot::Mutex::new(Some(controller)),
             }),
@@ -626,6 +702,18 @@ impl Dispatcher {
                     Ok(Err(error)) => error,
                     _ => io::Error::other("connection controller failed to initialize"),
                 })
+            }
+        }
+    }
+
+    fn poll_reclaim(&self, now: Instant) {
+        let batch = self.reclaim.lock().batch(self.workers.len(), now);
+        for worker in &self.workers[batch] {
+            let pending = &worker.state.reclaim_pending;
+            if !pending.swap(true, Ordering::AcqRel)
+                && worker.sender.send(Message::Reclaim).is_err()
+            {
+                pending.store(false, Ordering::Release);
             }
         }
     }
@@ -734,6 +822,70 @@ pub(crate) fn test_set_worker_connection_count(connections: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reactor_sweeps_are_bounded_and_coalesce_repeated_requests() {
+        let mut sweep = ReclaimSweep::default();
+        let t = Instant::now();
+        assert!(sweep.batch(10, t).is_empty());
+        sweep.requested = true;
+        assert_eq!(sweep.batch(10, t), 0..8);
+        for _ in 0..100 {
+            sweep.requested = true;
+            assert!(sweep.batch(10, t).is_empty());
+        }
+        assert_eq!(sweep.batch(10, t + RECLAIM_INTERVAL), 8..10);
+        assert!(sweep.batch(10, t + RECLAIM_INTERVAL * 2).is_empty());
+        assert_eq!(sweep.batch(10, t + Duration::from_secs(2)), 0..8);
+        assert_eq!(sweep.batch(10, t + Duration::from_secs(3)), 8..10);
+        assert!(sweep.batch(10, t + Duration::from_secs(4)).is_empty());
+    }
+
+    #[test]
+    fn idle_reactors_collect_on_their_owner_and_accept_subsequent_jobs() {
+        let dispatcher = Dispatcher::new(2, || {}).unwrap();
+        dispatcher.reclaim.lock().requested = true;
+        dispatcher.poll_reclaim(Instant::now());
+        let (tx, rx) = mpsc::channel();
+        for _ in 0..2 {
+            let tx = tx.clone();
+            dispatcher
+                .spawn(Box::new(move || {
+                    Box::pin(async move {
+                        tx.send(
+                            CURRENT_WORKER
+                                .with(|w| w.get().unwrap().reclaim_pending.load(Ordering::Acquire)),
+                        )
+                        .unwrap();
+                    })
+                }))
+                .unwrap();
+        }
+        for _ in 0..2 {
+            assert!(!rx.recv_timeout(Duration::from_secs(5)).unwrap());
+        }
+        dispatcher.stop();
+        assert!(dispatcher
+            .workers
+            .iter()
+            .all(|w| !w.state.reclaim_pending.load(Ordering::Acquire)));
+    }
+
+    #[test]
+    fn default_workers_preserve_cpu_scaling_up_to_sixty_four() {
+        for (cpus, count) in [
+            (1, 16),
+            (4, 16),
+            (5, 20),
+            (8, 32),
+            (16, 64),
+            (17, 64),
+            (48, 64),
+            (usize::MAX, 64),
+        ] {
+            assert_eq!(default_worker_count(cpus), count);
+        }
+    }
 
     #[test]
     fn transaction_completion_uses_reactor_ownership_and_observes_new_peers() {

@@ -35,6 +35,11 @@ Result:
 
 ## Notes
 
+- For UCS2/UTF16/UTF16LE and UTF32, each integer is padded on the left
+  to a complete 2-byte or 4-byte code unit before concatenation and decoding.
+  For example, `CHAR(256,65 USING utf16)` returns `ĀA`; an invalid surrogate
+  still returns NULL with a character-string warning.
+
 - USING preserves the requested charset for CHARSET, HEX and result metadata.
   If its default linguistic collation is unavailable, CHAR uses the implemented
   binary collation of that charset, such as gbk_bin.

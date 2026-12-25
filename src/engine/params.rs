@@ -160,6 +160,10 @@ pub(crate) fn with_internal_param_start<R>(start: usize, f: impl FnOnce() -> R) 
     with_parameter_scope(start, f)
 }
 
+pub(crate) fn has_correlated_bindings() -> bool {
+    INTERNAL_PARAM_START.with(|slot| slot.get() != usize::MAX)
+}
+
 pub(crate) fn user_parameter_active(index: usize) -> bool {
     !auto_parameterized_active()
         && has_active_param(index)

@@ -2443,7 +2443,7 @@ relation	636	742
 relation	636	534
 keyword	753	RESET REPLICA
 relation	636	753
-topic	637	RESET WB REPLICATION	27	Clears native replication progress, source configuration, and resync markers, restoring a non-master node to standalone.	STOP WB REPLICATION;\nRESET WB REPLICATION;	docs/statement/replication/reset-wb-replication.md
+topic	637	RESET WB REPLICATION	27	Stops the native receiver and clears its progress, stored source endpoint, and resync marker. The node keeps its role. A physical replica remains read-only.	STOP WB REPLICATION;\nRESET WB REPLICATION;	docs/statement/replication/reset-wb-replication.md
 relation	637	736
 relation	637	534
 keyword	754	RESET WB REPLICATION

@@ -159,7 +159,9 @@ pub(super) fn seed_rows<'p>(
     let registry = super::super::select::current_session_registry()
         .unwrap_or_else(crate::engine::session_registry::SessionRegistry::new);
     let response = super::super::select::execute_select(db, store.txn, query.clone(), &registry)?;
-    let QueryResponse::ResultSet(result) = response else {
+    // Compiled point/range kernels may return shared metadata, and general
+    // SELECTs may stream. Preserve exact values and all response reservations.
+    let QueryResponse::ResultSet(result) = response.materialize_preserving_precision()? else {
         return Err(invalid("GRAPH_TABLE seed SELECT must return a result set"));
     };
     for column in &result.columns {

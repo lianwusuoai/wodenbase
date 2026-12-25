@@ -281,3 +281,33 @@ fn cte_join_wide_projection_resolves_shared_schema() {
         ]
     );
 }
+
+#[test]
+fn post_aggregate_projection_and_sort_bind_each_layout_independently() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    engine
+        .execute("CREATE TABLE observations(g INT, v INT, label VARCHAR(20))")
+        .unwrap();
+    engine
+        .execute("INSERT INTO observations VALUES (1,5,'aa'),(1,-1,'bb'),(2,NULL,'cc'),(3,4,'dd')")
+        .unwrap();
+    let run = |mode, sql: &str| {
+        with_test_env(&[("WB_VECTORIZED", Some(mode))], || {
+            let QueryResponse::ResultSet(rs) = engine.execute(sql).unwrap().materialize().unwrap()
+            else {
+                panic!("missing result")
+            };
+            (rs.columns, rs.rows)
+        })
+    };
+    for measures in [
+        "MAX(v)+1,MIN(v)-1,IF(COUNT(v)=0,'empty',MAX(label))",
+        "LOWER(MIN(label)),COALESCE(MIN(v),-1),COUNT(*)+1",
+    ] {
+        let sql=format!("SELECT g,{measures} FROM observations GROUP BY g ORDER BY SUM(v)+1,LOWER(MAX(label)),g LIMIT 3");
+        let reference = run("off", &sql);
+        assert_eq!(reference.1.len(), 3);
+        assert_eq!(run("on", &sql), reference);
+    }
+}

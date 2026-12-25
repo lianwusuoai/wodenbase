@@ -3397,6 +3397,8 @@ pub(crate) struct FastDecodeSteps {
     /// Complex kinds still need the full column codec to invoke the
     /// legacy decoder. Common numeric/string/date projections do not.
     pub(crate) has_fallback_step: bool,
+    /// Every destination is an INT or BIGINT with a fixed signed encoding.
+    signed_scan: bool,
     /// Steps for every projected column that is part of this layout's
     /// prefix. Walked in null-bitmap order so the bit test stride
     /// matches a forward scan.
@@ -3654,6 +3656,51 @@ impl<'a> RowDecodeSink for ValueVecSink<'a> {
 }
 
 impl RowDecodePlan {
+    /// Narrow vector scans can decode fixed signed lanes without dispatching
+    /// the generic (including LOB and default-value) decoder for every row.
+    /// All fallback decisions precede the first append. Use the same layout
+    /// and envelope checks as the general sink, including external bitmaps.
+    #[inline]
+    pub(crate) fn decode_signed_scan(
+        &self,
+        input: &[u8],
+        layout_id: u32,
+        has_external: bool,
+        mut append: impl FnMut(usize, Option<i64>),
+    ) -> Result<bool, QueryError> {
+        let Some(fast) = self.fast_for_layout(layout_id) else {
+            return Ok(false);
+        };
+        let count = fast.stored_column_count;
+        if !fast.signed_scan || count >= 128 || input.first() != Some(&(count as u8)) {
+            return Ok(false);
+        }
+        let section = row_value_section!(
+            input,
+            1usize,
+            count,
+            fast.fixed_len,
+            fast.var_count,
+            has_external,
+        );
+        for step in &fast.steps {
+            let offset = section.fixed_start + step.src_loc as usize;
+            let value = if step.nullable
+                && column_is_null(input, section.null_bitmap_start, step.null_idx as usize)
+            {
+                None
+            } else if step.op_tag == OP_INT_S8 {
+                Some(i64::from_le_bytes(
+                    input[offset..offset + 8].try_into().unwrap(),
+                ))
+            } else {
+                Some(i32::from_le_bytes(input[offset..offset + 4].try_into().unwrap()) as i64)
+            };
+            append(step.dest as usize, value);
+        }
+        Ok(true)
+    }
+
     /// A single temporal predicate needs no generic projection loop or value
     /// scratch. Retain the same row envelope checks and typed decode kernels;
     /// prefix/unknown layouts leave the sink untouched for the full decoder.
@@ -3957,6 +4004,8 @@ fn build_fast_steps_for_layout(
         fixed_len: value_layout.fixed_len,
         var_count: value_layout.var_count,
         has_fallback_step: steps.iter().any(|step| step.op_tag == OP_FALLBACK),
+        signed_scan: covers_full_projection
+            && steps.iter().all(|s| matches!(s.op_tag, OP_INT_S4 | OP_INT_S8)),
         steps,
         covers_full_projection,
     })
@@ -6174,7 +6223,7 @@ fn parse_decimal_to_magnitude_from_value(
                 parse_decimal_string_to_magnitude(&v.to_string(), scale)
             }
         }
-        Value::Float(v) => parse_decimal_string_to_magnitude(&v.to_string(), scale),
+        Value::Float(v) => parse_decimal_string_to_magnitude(&f64::from(*v).to_string(), scale),
         Value::Double(v) => parse_decimal_string_to_magnitude(&v.to_string(), scale),
         Value::Date(_)
         | Value::Time(_)
@@ -7569,6 +7618,117 @@ mod row_codec_tests {
         let err =
             decode_row_schema_columns_into_ext(&buf, &codec, &[2], &mut out2, true).unwrap_err();
         assert_eq!(err.code(), 1030);
+    }
+
+    #[test]
+    fn signed_scan_matches_generic_projection_across_layouts() {
+        let mut codec = test_row_codec_from_columns(vec![
+            ColumnCodec {
+                kind: ColumnKind::Int {
+                    width: 4,
+                    signed: true,
+                },
+            },
+            ColumnCodec {
+                kind: ColumnKind::VarBytes,
+            },
+            ColumnCodec {
+                kind: ColumnKind::Int {
+                    width: 8,
+                    signed: true,
+                },
+            },
+        ]);
+        let mut second = codec.layouts[0].clone();
+        second.layout_id = 2;
+        codec.layouts.push(second);
+        codec.active_layout_id = 2;
+        let lob = LobRef {
+            first_page_id: 1,
+            last_page_id: 1,
+            total_len: 8,
+            generation: 3,
+        };
+        for projection in [&[0, 2][..], &[2, 0], &[0], &[2]] {
+            let plan = RowDecodePlan::compile_with_codec(projection, &codec);
+            for (small, large) in [
+                (Value::Int(i32::MIN as i64), Value::Int(i64::MAX)),
+                (Value::Int(i32::MAX as i64), Value::Int(i64::MIN)),
+                (Value::Null, Value::Int(-9)),
+                (Value::Int(-7), Value::Null),
+                (Value::Null, Value::Null),
+            ] {
+                let values = [small, Value::Bytes(vec![1, 2, 3]), large];
+                for external in [false, true] {
+                    let mut buf = Vec::new();
+                    encode_row_schema_into_ext(
+                        &values,
+                        &codec,
+                        &[None, external.then_some(lob), None],
+                        &mut buf,
+                    )
+                    .unwrap();
+                    for layout in [1, 2] {
+                        let mut expected = Vec::new();
+                        decode_row_schema_columns_into_with_plan_ext_for_layout(
+                            &buf,
+                            &codec,
+                            layout,
+                            &plan,
+                            &mut expected,
+                            external,
+                        )
+                        .unwrap();
+                        let mut got = vec![Value::Null; projection.len()];
+                        let mut calls = 0;
+                        assert!(plan
+                            .decode_signed_scan(&buf, layout, external, |dest, v| {
+                                got[dest] = v.map_or(Value::Null, Value::Int);
+                                calls += 1;
+                            })
+                            .unwrap());
+                        assert_eq!(calls, projection.len());
+                        assert_eq!(got, expected);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn signed_scan_declines_before_appending_and_checks_row_bounds() {
+        let codec = test_row_codec_from_columns(vec![
+            ColumnCodec {
+                kind: ColumnKind::Int {
+                    width: 8,
+                    signed: true,
+                },
+            },
+            ColumnCodec {
+                kind: ColumnKind::Int {
+                    width: 8,
+                    signed: false,
+                },
+            },
+        ]);
+        let mut buf = Vec::new();
+        encode_row_schema_into(&[Value::Int(-2), Value::UInt(3)], &codec, &mut buf).unwrap();
+        let no_append = |_, _| panic!("partial row reached the accumulator");
+        for projection in [&[0, 1][..], &[0, 0], &[1], &[]] {
+            let plan = RowDecodePlan::compile_with_codec(projection, &codec);
+            assert!(!plan.decode_signed_scan(&buf, 1, false, no_append).unwrap());
+        }
+        let plan = RowDecodePlan::compile_with_codec(&[0], &codec);
+        assert!(!plan.decode_signed_scan(&buf, 42, false, no_append).unwrap());
+        assert!(!plan.decode_signed_scan(&[1], 1, false, no_append).unwrap());
+        assert!(plan
+            .decode_signed_scan(&buf[..buf.len() - 1], 1, false, no_append)
+            .is_err());
+        let wide = test_row_codec_from_columns(vec![codec.columns[0].clone(); 128]);
+        let plan = RowDecodePlan::compile_with_codec(&[0], &wide);
+        assert!(!plan
+            .decode_signed_scan(&[128, 1], 1, false, no_append)
+            .unwrap());
     }
 
     #[test]

@@ -150,6 +150,12 @@ pub fn run_window_partition_with_collations(
     Ok(out)
 }
 
+pub(crate) fn float_partition(values: &[Value]) -> bool {
+    values
+        .iter()
+        .all(|v| matches!(v, Value::Float(_) | Value::Double(_) | Value::Null))
+}
+
 /// Both ROWS offsets and precomputed RANGE/GROUPS frames use these states.
 /// Nonempty intervals must have monotone endpoints. Empty intervals do not
 /// advance either cursor, so an empty gap cannot discard the next frame.
@@ -173,9 +179,8 @@ pub(crate) fn sliding_aggregate(
             // The slide adds rows entering the frame and subtracts rows
             // leaving it; for an `Exact` state that is precise i128
             // arithmetic, so the result equals a fresh per-frame
-            // re-accumulation. The dispatch fast path only routes
-            // *exact, uniform-scale* arguments here — float SUM/AVG stays
-            // on the legacy path because f64 add/subtract would drift.
+            // re-accumulation. Floating point can drift, so SQL dispatch
+            // only opts in with windowing_use_high_precision=OFF.
             use crate::engine::executor::select::aggregate::{
                 accumulate_numeric_state, finalize_avg_value, numeric_state_to_value,
                 subtract_numeric_state, NumericAggState,
@@ -213,12 +218,17 @@ pub(crate) fn sliding_aggregate(
                     }
                     prev_lo += 1;
                 }
+                // Discard rounding residue even if a new non-NULL value
+                // enters in this same step. Never publish an infinite sum.
+                if count == 0 {
+                    state = NumericAggState::default();
+                } else {
+                    crate::engine::executor::select::aggregate::validate_numeric_state(&state)?;
+                }
                 // Add rows above prev_hi up to new_hi.
                 let mut add_from = (prev_hi + 1) as usize;
                 if prev_hi < new_lo as i64 - 1 {
                     // Frame jumped past the previous range; reset state.
-                    state = NumericAggState::default();
-                    count = 0;
                     add_from = new_lo;
                     prev_lo = new_lo;
                 }
@@ -236,14 +246,6 @@ pub(crate) fn sliding_aggregate(
                     add_from += 1;
                 }
                 prev_hi = new_hi;
-
-                // When the frame empties (count == 0) reset the state so
-                // the next non-empty frame re-derives its scale from its
-                // own values — matching the legacy fresh-accumulation, and
-                // avoiding a stale `Exact{magnitude:0, scale}` lingering.
-                if count == 0 {
-                    state = NumericAggState::default();
-                }
 
                 let value = match func {
                     WindowFn::Sum => {

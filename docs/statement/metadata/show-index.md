@@ -16,6 +16,7 @@ Shows a table's index definitions and estimated cardinality; KEYS and INDEXES ar
 ## Behavior, Privileges, and Results
 
 - Returns compatibility columns such as Non_unique, Key_name, Seq_in_index, Column_name, Collation, Cardinality, Index_type, and Visible.
+- For a column key part, `Column_name` preserves the spelling in the table's column definition, even if the index definition uses different capitalization. For a functional key part, `Column_name` is `NULL` and `Expression` contains the expression.
 - Expressions/types of functional, multi-valued, full-text, spatial, and vector indexes are presented according to the current catalog.
 
 ## Result and Visibility Details

@@ -412,7 +412,7 @@ fn eval_checked(upper: &str, name: &str, values: &[Value]) -> Result<Value, Quer
         }
         "ST_ISSIMPLE" => {
             let g = one_geom(name, values)?;
-            Ok(Value::Int(is_simple(&g.geom) as i64))
+            Ok(Value::Int(is_simple(&g.geom)? as i64))
         }
         "ST_ISVALID" => {
             let g = one_geom(name, values)?;
@@ -701,19 +701,9 @@ fn st_geohash(name: &str, values: &[Value]) -> Result<Value, QueryError> {
 fn st_from_geohash(name: &str, values: &[Value], want_lon: bool) -> Result<Value, QueryError> {
     check_count(name, values, 1)?;
     let hash = text_of(&values[0]);
-    if hash.is_empty()
-        || !hash
-            .bytes()
-            .all(|b| GEOHASH_BASE32.contains(&b.to_ascii_lowercase()))
-    {
-        return Err(geo_err(
-            crate::error::catalog::ER_NOT_IMPLEMENTED_FOR_GEOGRAPHIC_SRS,
-            format!("Incorrect arguments to {name} (not a valid geohash string)"),
-        ));
-    }
     let (lon, lat) = geohash_decode(&hash).ok_or_else(|| {
         geo_err(
-            crate::error::catalog::ER_NOT_IMPLEMENTED_FOR_GEOGRAPHIC_SRS,
+            crate::error::catalog::ER_WRONG_VALUE_FOR_TYPE,
             format!("Incorrect arguments to {name} (not a valid geohash string)"),
         )
     })?;
@@ -759,7 +749,7 @@ fn check_range(name: &str, values: &[Value], lo: usize, hi: usize) -> Result<(),
 
 /// Decode an argument that must be a geometry (column value, constructor
 /// output, or internal/WKB bytes).
-fn geom_value(v: &Value, func: &str) -> Result<Geometry, QueryError> {
+pub(crate) fn geom_value(v: &Value, func: &str) -> Result<Geometry, QueryError> {
     let bytes = super::geometry_input_bytes(v, func)?;
     let geometry = read_geometry(&bytes)?;
     validate_geometry_srs(&geometry, func)?;
@@ -890,15 +880,52 @@ fn apply_axis_option(
     let Some(option) = option else { return Ok(()) };
     let text = text_of(option);
     let text = text.trim().to_ascii_lowercase();
-    let text = text.split_once('=').map_or_else(
-        || text.clone(),
-        |(key, value)| format!("{}={}", key.trim(), value.trim()),
-    );
-    let axis = match text.as_str() {
-        "" | "axis-order=srid-defined" => return Ok(()),
-        "axis-order=lat-long" => super::srs::AxisOrder::LatLong,
-        "axis-order=long-lat" => super::srs::AxisOrder::LongLat,
-        _ => return Err(buffer_strategy_arguments_error(name)),
+    use crate::error::catalog::{
+        ER_DUPLICATE_OPTION_KEY, ER_INVALID_OPTION_KEY, ER_INVALID_OPTION_KEY_VALUE_PAIR,
+        ER_INVALID_OPTION_VALUE,
+    };
+    if text.is_empty() {
+        return Ok(());
+    }
+    let mut axis = None;
+    for pair in text.split(',') {
+        let invalid_pair = || {
+            geo_err(
+                ER_INVALID_OPTION_KEY_VALUE_PAIR,
+                format!("Invalid option pair '{pair}' in {name}"),
+            )
+        };
+        let (key, value) = pair.split_once('=').ok_or_else(invalid_pair)?;
+        let (key, value) = (key.trim(), value.trim());
+        if key.is_empty() || value.is_empty() || value.contains('=') {
+            return Err(invalid_pair());
+        }
+        if key != "axis-order" {
+            return Err(geo_err(
+                ER_INVALID_OPTION_KEY,
+                format!("Invalid option key '{key}' in {name}"),
+            ));
+        }
+        if axis.is_some() {
+            return Err(geo_err(
+                ER_DUPLICATE_OPTION_KEY,
+                format!("Duplicate option '{key}' in {name}"),
+            ));
+        }
+        axis = Some(match value {
+            "srid-defined" => None,
+            "lat-long" => Some(super::srs::AxisOrder::LatLong),
+            "long-lat" => Some(super::srs::AxisOrder::LongLat),
+            _ => {
+                return Err(geo_err(
+                    ER_INVALID_OPTION_VALUE,
+                    format!("Invalid axis order '{value}' in {name}"),
+                ))
+            }
+        });
+    }
+    let Some(Some(axis)) = axis else {
+        return Ok(());
     };
     let srs = super::srs::require(srid, name)?;
     if srs.kind == super::srs::SrsKind::Geographic && axis != srs.axis_order {
@@ -1193,7 +1220,7 @@ fn make_envelope(name: &str, values: &[Value]) -> Result<Value, QueryError> {
     };
     let envelope =
         algo::envelope(&Geom::MultiPoint(vec![a, b])).ok_or_else(|| invalid_gis_data(name))?;
-    geom_to_value(Geometry::new(left.srid, envelope))
+    geom_to_value(Geometry::new(0, envelope))
 }
 
 fn swap_xy(name: &str, values: &[Value]) -> Result<Value, QueryError> {
@@ -1392,6 +1419,15 @@ fn st_area(name: &str, values: &[Value]) -> Result<Value, QueryError> {
     let geometry = geom_value(&values[0], name)?;
     let srs = super::srs::require(geometry.srid, name)?;
     reject_geographic_srs(name, srs)?;
+    if !matches!(geometry.geom, Geom::Polygon(_) | Geom::MultiPolygon(_)) {
+        return Err(geo_err(
+            crate::error::catalog::ER_UNEXPECTED_GEOMETRY_TYPE,
+            format!(
+                "{name} requires Polygon or MultiPolygon, got {}",
+                geometry.geom.type_name()
+            ),
+        ));
+    }
     Ok(Value::Double(algo::area(&geometry.geom)))
 }
 
@@ -1401,9 +1437,7 @@ fn st_length(name: &str, values: &[Value]) -> Result<Value, QueryError> {
     let srs = super::srs::require(g.srid, name)?;
     reject_geographic_srs(name, srs)?;
     let length = match &g.geom {
-        Geom::LineString(_) | Geom::MultiLineString(_) | Geom::GeometryCollection(_) => {
-            algo::length(&g.geom)
-        }
+        Geom::LineString(_) | Geom::MultiLineString(_) => algo::length(&g.geom),
         _ => return Ok(Value::Null),
     };
     let scale = measurement_unit_scale(name, srs, values.get(1))?;
@@ -1419,7 +1453,8 @@ fn st_distance(name: &str, values: &[Value]) -> Result<Value, QueryError> {
     }
     let srs = super::srs::require(a.srid, name)?;
     reject_geographic_srs(name, srs)?;
-    let distance = algo::distance(&a.geom, &b.geom);
+    let distance =
+        algo::distance_checked(&a.geom, &b.geom, crate::engine::cancel::check_cancelled)?;
     let Some(distance) = distance else {
         return Ok(Value::Null);
     };
@@ -1570,12 +1605,26 @@ fn st_distance_sphere(name: &str, values: &[Value]) -> Result<Value, QueryError>
                 c.y *= degrees;
             });
         }
-        let mut valid = true;
-        geom.for_each_coord(&mut |c| {
-            valid &= c.x > -180.0 && c.x <= 180.0 && (-90.0..=90.0).contains(&c.y)
-        });
-        if !valid {
-            return Err(buffer_strategy_arguments_error(name));
+        if a.srid == 0 {
+            let mut invalid = None;
+            geom.for_each_coord(&mut |c| {
+                if invalid.is_none() {
+                    if c.x <= -180.0 || c.x > 180.0 {
+                        invalid = Some(geo_err(
+                            crate::error::catalog::ER_LONGITUDE_OUT_OF_RANGE,
+                            format!("Longitude {} out of range in {name}", c.x),
+                        ));
+                    } else if !(-90.0..=90.0).contains(&c.y) {
+                        invalid = Some(geo_err(
+                            crate::error::catalog::ER_LATITUDE_OUT_OF_RANGE,
+                            format!("Latitude {} out of range in {name}", c.y),
+                        ));
+                    }
+                }
+            });
+            if let Some(error) = invalid {
+                return Err(error);
+            }
         }
         Ok(geom)
     };
@@ -1591,9 +1640,11 @@ fn st_distance_sphere(name: &str, values: &[Value]) -> Result<Value, QueryError>
             "the radius must be greater than zero.",
         ));
     }
-    Ok(algo::distance_sphere(&a, &b, radius)
-        .map(Value::Double)
-        .unwrap_or(Value::Null))
+    Ok(
+        algo::distance_sphere_checked(&a, &b, radius, crate::engine::cancel::check_cancelled)?
+            .map(Value::Double)
+            .unwrap_or(Value::Null),
+    )
 }
 
 fn curve_coords<'a>(geometry: &'a Geometry, name: &str) -> Result<&'a [Coord], QueryError> {
@@ -1634,50 +1685,62 @@ fn discrete_curve_distance(
     if left.is_empty() || right.is_empty() {
         return Ok(Value::Null);
     }
+    // Poll at block boundaries, not in the per-pair arithmetic.
+    const BLOCK: usize = 4096;
     if !frechet {
-        let directed = |a: &[Coord], b: &[Coord]| {
-            a.iter()
-                .map(|point| {
-                    b.iter()
-                        .map(|candidate| coord_distance(*point, *candidate))
-                        .fold(f64::INFINITY, f64::min)
-                })
-                .fold(0.0, f64::max)
+        let directed = |a: &[Coord], b: &[Coord]| -> Result<f64, QueryError> {
+            let mut worst = 0.0f64;
+            for point in a {
+                let mut nearest = f64::INFINITY;
+                'search: for block in b.chunks(BLOCK) {
+                    crate::engine::cancel::check_cancelled()?;
+                    for candidate in block {
+                        nearest = nearest.min(coord_distance(*point, *candidate));
+                        if nearest <= worst {
+                            break 'search;
+                        }
+                    }
+                }
+                worst = worst.max(nearest);
+            }
+            Ok(worst)
         };
         return Ok(Value::Double(
-            directed(left, right).max(directed(right, left)),
+            directed(left, right)?.max(directed(right, left)?),
         ));
     }
-
-    let bytes = right
-        .len()
-        .saturating_mul(std::mem::size_of::<f64>())
-        .saturating_mul(2);
+    // The recurrence is symmetric. Keep the shorter axis in memory.
+    let (left, right) = if right.len() > left.len() {
+        (right, left)
+    } else {
+        (left, right)
+    };
+    let bytes = right.len().saturating_mul(std::mem::size_of::<f64>());
     let _arena = crate::engine::executor::mem_budget::ControlledMemoryCharge::try_new(
         crate::engine::executor::mem_budget::ControlledMemoryCategory::Executor,
         bytes,
     )?;
-    let mut previous: Vec<f64> = vec![0.0; right.len()];
-    let mut current: Vec<f64> = vec![0.0; right.len()];
-    for (i, left_point) in left.iter().enumerate() {
-        for (j, right_point) in right.iter().enumerate() {
-            let distance = coord_distance(*left_point, *right_point);
-            current[j] = if i == 0 && j == 0 {
-                distance
-            } else if i == 0 {
-                current[j - 1].max(distance)
-            } else if j == 0 {
-                previous[0].max(distance)
-            } else {
-                previous[j]
-                    .min(previous[j - 1])
-                    .min(current[j - 1])
-                    .max(distance)
-            };
+    // Only the origin has a finite predecessor outside the grid. Carry
+    // the upper-left value before overwriting each cell in the single row.
+    let mut row = vec![f64::INFINITY; right.len()];
+    for (i, &point) in left.iter().enumerate() {
+        let mut diagonal = if i == 0 { 0.0 } else { f64::INFINITY };
+        let mut west = f64::INFINITY;
+        for start in (0..right.len()).step_by(BLOCK) {
+            crate::engine::cancel::check_cancelled()?;
+            for j in start..(start + BLOCK).min(right.len()) {
+                let cell = &mut row[j];
+                let previous = *cell;
+                west = previous
+                    .min(diagonal)
+                    .min(west)
+                    .max(coord_distance(point, right[j]));
+                *cell = west;
+                diagonal = previous;
+            }
         }
-        std::mem::swap(&mut previous, &mut current);
     }
-    Ok(Value::Double(previous[right.len() - 1]))
+    Ok(Value::Double(row[right.len() - 1]))
 }
 
 fn line_interpolate(
@@ -1703,7 +1766,9 @@ fn line_interpolate(
     } else {
         argument * total
     };
-    if !step.is_finite()
+    if !argument.is_finite()
+        || argument < 0.0
+        || !step.is_finite()
         || step < 0.0
         || (!absolute_distance && argument > 1.0)
         || (absolute_distance && step > total)
@@ -1714,31 +1779,33 @@ fn line_interpolate(
         ));
     }
 
-    let point_at = |target: f64| {
-        let mut traversed = 0.0;
-        for segment in coords.windows(2) {
-            let length = coord_distance(segment[0], segment[1]);
-            if length == 0.0 {
-                continue;
+    // Targets are monotone. Reuse both the segment cursor and accumulated
+    // distance while preserving endpoint and repeated-vertex semantics.
+    let mut traversed = 0.0;
+    let mut segments = coords.windows(2).enumerate().peekable();
+    let mut point_at = |target: f64| -> Result<Coord, QueryError> {
+        while let Some(&(i, segment)) = segments.peek() {
+            if i % 4096 == 0 {
+                crate::engine::cancel::check_cancelled()?;
             }
-            if target <= traversed + length {
-                let ratio = if length == 0.0 {
-                    0.0
-                } else {
-                    ((target - traversed) / length).clamp(0.0, 1.0)
-                };
-                return Coord {
+            let length = coord_distance(segment[0], segment[1]);
+            if length > 0.0 && target <= traversed + length {
+                let ratio = ((target - traversed) / length).clamp(0., 1.);
+                return Ok(Coord {
                     x: segment[0].x + (segment[1].x - segment[0].x) * ratio,
                     y: segment[0].y + (segment[1].y - segment[0].y) * ratio,
-                };
+                });
             }
             traversed += length;
+            segments.next();
         }
-        *coords.last().unwrap()
+        Ok(*coords.last().unwrap())
     };
     if !repeated {
-        return geom_to_value(Geometry::new(geometry.srid, Geom::Point(point_at(step))));
+        return geom_to_value(Geometry::new(geometry.srid, Geom::Point(point_at(step)?)));
     }
+    // A valid positive fraction on a nonempty zero-length line has
+    // exactly one position. Preserve the repeated form's MultiPoint type.
     if total == 0.0 && argument > 0.0 {
         return geom_to_value(Geometry::new(
             geometry.srid,
@@ -1768,7 +1835,12 @@ fn line_interpolate(
             format!("Out of memory while evaluating {name}."),
         )
     })?;
-    points.extend((1..=count).map(|index| point_at((step * index as f64).min(total))));
+    for index in 1..=count {
+        if index % 1024 == 0 {
+            crate::engine::cancel::check_cancelled()?;
+        }
+        points.push(point_at((step * index as f64).min(total))?);
+    }
     geom_to_value(Geometry::new(geometry.srid, Geom::MultiPoint(points)))
 }
 
@@ -1814,6 +1886,9 @@ fn simplify_geometry(name: &str, values: &[Value]) -> Result<Value, QueryError> 
             let mut max_distance = 0.0;
             let mut split = start;
             for index in start + 1..end {
+                if index % 1024 == 0 {
+                    crate::engine::cancel::check_cancelled()?;
+                }
                 let distance = perpendicular_distance(points[index], points[start], points[end]);
                 if !distance.is_finite() {
                     return Err(geo_err(
@@ -1956,7 +2031,10 @@ fn mbr_pred_refs(name: &str, left: &Value, right: &Value, op: MbrOp) -> Result<V
     if a.srid != b.srid {
         return Err(srid_mismatch(name, a.srid, b.srid));
     }
-    if a.geom.dimension().is_some_and(|d| d > 0) || b.geom.dimension().is_some_and(|d| d > 0) {
+    if a.geom.is_empty() || b.geom.is_empty() {
+        return Ok(Value::Null);
+    }
+    if !matches!(a.geom, Geom::Point(_)) || !matches!(b.geom, Geom::Point(_)) {
         require_planar(name, &a)?;
     }
     Ok(mbr_predicate(op, &a.geom, &b.geom)
@@ -1969,6 +2047,45 @@ fn st_pred(name: &str, values: &[Value], op: StOp) -> Result<Value, QueryError> 
     st_pred_refs(name, &values[0], &values[1], op)
 }
 
+fn inapplicable(op: StOp, left_dimension: Option<i32>, right_dimension: Option<i32>) -> bool {
+    (matches!(op, StOp::Touches) && left_dimension == Some(0) && right_dimension == Some(0))
+        || (matches!(op, StOp::Crosses)
+            && (left_dimension == Some(2) || right_dimension == Some(0)))
+        || (matches!(op, StOp::Overlaps) && left_dimension != right_dimension)
+}
+
+/// Geographic access is restricted to POINT columns. Apply the same
+/// dimension rules as the residual before rejecting a non-planar probe.
+pub(crate) fn check_point_probe(
+    name: &str,
+    column_first: bool,
+    geometry: &Geometry,
+) -> Result<bool, QueryError> {
+    if geometry.geom.is_empty() {
+        return Ok(true);
+    }
+    let dimension = geometry.geom.dimension();
+    match SpatialPredicate::from_name(name) {
+        Some(SpatialPredicate::Topology(op)) => {
+            let (left, right) = if column_first {
+                (Some(0), dimension)
+            } else {
+                (dimension, Some(0))
+            };
+            if inapplicable(op, left, right) {
+                return Ok(false);
+            }
+            if dimension == Some(0) {
+                return Ok(true);
+            }
+        }
+        _ if matches!(geometry.geom, Geom::Point(_)) => return Ok(true),
+        _ => {}
+    }
+    require_planar(name, geometry)?;
+    Ok(true)
+}
+
 fn st_pred_refs(name: &str, left: &Value, right: &Value, op: StOp) -> Result<Value, QueryError> {
     let (a, b) = (geom_value(left, name)?, geom_value(right, name)?);
     if a.srid != b.srid {
@@ -1976,11 +2093,7 @@ fn st_pred_refs(name: &str, left: &Value, right: &Value, op: StOp) -> Result<Val
     }
     let left_dimension = a.geom.dimension();
     let right_dimension = b.geom.dimension();
-    if (matches!(op, StOp::Touches) && left_dimension == Some(0) && right_dimension == Some(0))
-        || (matches!(op, StOp::Crosses)
-            && (left_dimension == Some(2) || right_dimension == Some(0)))
-        || (matches!(op, StOp::Overlaps) && left_dimension != right_dimension)
-    {
+    if inapplicable(op, left_dimension, right_dimension) {
         return Ok(Value::Null);
     }
     if left_dimension.is_some_and(|dimension| dimension > 0)
@@ -2030,24 +2143,38 @@ fn is_valid(geom: &Geom) -> bool {
     }
 }
 
-fn is_simple(geom: &Geom) -> bool {
-    match geom {
+fn is_simple(geom: &Geom) -> Result<bool, QueryError> {
+    Ok(match geom {
         Geom::Point(_) => true,
         Geom::MultiPoint(ps) => {
-            // simple iff no two points coincide
-            for i in 0..ps.len() {
-                for j in (i + 1)..ps.len() {
-                    if ps[i] == ps[j] {
-                        return false;
-                    }
+            use crate::engine::executor::mem_budget::{
+                ControlledMemoryCategory, ControlledMemoryCharge,
+            };
+            let _charge = ControlledMemoryCharge::try_new(
+                ControlledMemoryCategory::Executor,
+                ps.len().saturating_mul(40),
+            )?;
+            let mut seen = std::collections::HashSet::new();
+            seen.try_reserve(ps.len()).map_err(|_| {
+                crate::error::catalog::ER_OUTOFMEMORY.error("point set allocation failed")
+            })?;
+            let key = |v: f64| if v == 0.0 { 0 } else { v.to_bits() };
+            for (i, c) in ps.iter().enumerate() {
+                if i % 1024 == 0 {
+                    crate::engine::cancel::check_cancelled()?;
+                }
+                if !seen.insert((key(c.x), key(c.y))) {
+                    return Ok(false);
                 }
             }
             true
         }
-        Geom::LineString(cs) => line_is_simple(cs),
+        Geom::LineString(cs) => line_is_simple(cs)?,
         Geom::MultiLineString(ls) => {
-            if !ls.iter().all(|line| line_is_simple(line)) {
-                return false;
+            for line in ls {
+                if !line_is_simple(line)? {
+                    return Ok(false);
+                }
             }
             use geo::{coordinate_position::CoordPos, dimensions::Dimensions, Relate};
             let lines: Vec<_> = ls
@@ -2056,6 +2183,7 @@ fn is_simple(geom: &Geom) -> bool {
                 .collect();
             for (i, a) in lines.iter().enumerate() {
                 for b in &lines[i + 1..] {
+                    crate::engine::cancel::check_cancelled()?;
                     let matrix = a.relate(b);
                     for (left, right) in [
                         (CoordPos::Inside, CoordPos::Inside),
@@ -2063,7 +2191,7 @@ fn is_simple(geom: &Geom) -> bool {
                         (CoordPos::OnBoundary, CoordPos::Inside),
                     ] {
                         if matrix.get(left, right) != Dimensions::Empty {
-                            return false;
+                            return Ok(false);
                         }
                     }
                 }
@@ -2071,8 +2199,10 @@ fn is_simple(geom: &Geom) -> bool {
             true
         }
         Geom::GeometryCollection(geometries) => {
-            if !geometries.iter().all(is_simple) {
-                return false;
+            for g in geometries {
+                if !is_simple(g)? {
+                    return Ok(false);
+                }
             }
             use geo::Relate;
             let geometries: Vec<_> = geometries
@@ -2081,9 +2211,10 @@ fn is_simple(geom: &Geom) -> bool {
                 .collect();
             for (i, a) in geometries.iter().enumerate() {
                 for b in &geometries[i + 1..] {
+                    crate::engine::cancel::check_cancelled()?;
                     let matrix = a.relate(b);
                     if !matrix.is_disjoint() && !matrix.is_touches() {
-                        return false;
+                        return Ok(false);
                     }
                 }
             }
@@ -2094,7 +2225,7 @@ fn is_simple(geom: &Geom) -> bool {
         Geom::MultiPolygon(polygons) => polygons
             .iter()
             .all(|rings| rings.iter().all(|ring| ring_is_simple(ring))),
-    }
+    })
 }
 
 fn ring_is_simple(ring: &[Coord]) -> bool {
@@ -2111,24 +2242,27 @@ fn ring_is_simple(ring: &[Coord]) -> bool {
 
 /// A line is simple if no pair of non-adjacent segments intersects (a closed
 /// ring is allowed to meet only at its shared endpoint).
-fn line_is_simple(cs: &[Coord]) -> bool {
+fn line_is_simple(cs: &[Coord]) -> Result<bool, QueryError> {
     if cs.len() >= 2 && cs.iter().all(|point| *point == cs[0]) {
-        return false;
+        return Ok(false);
     }
     if cs.len() < 3 {
-        return true;
+        return Ok(true);
     }
     let n = cs.len() - 1; // segment count
     let closed = cs[0] == cs[n];
     for i in 0..n {
         for j in (i + 1)..n {
+            if (j - i) % 1024 == 1 {
+                crate::engine::cancel::check_cancelled()?;
+            }
             if j == i + 1 {
                 if cs[i] != cs[j]
                     && cs[j] != cs[j + 1]
                     && (algo::on_segment(cs[i], cs[j], cs[j + 1])
                         || algo::on_segment(cs[j + 1], cs[i], cs[j]))
                 {
-                    return false;
+                    return Ok(false);
                 }
                 continue; // adjacent segments share a vertex
             }
@@ -2137,11 +2271,11 @@ fn line_is_simple(cs: &[Coord]) -> bool {
                 continue;
             }
             if algo::segments_intersect(cs[i], cs[i + 1], cs[j], cs[j + 1]) {
-                return false;
+                return Ok(false);
             }
         }
     }
-    true
+    Ok(true)
 }
 
 #[cfg(test)]

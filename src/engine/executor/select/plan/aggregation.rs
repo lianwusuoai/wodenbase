@@ -2,6 +2,51 @@
 
 use super::*;
 
+/// Fixed-scale approximate SUM/AVG must use the same row semantics in both
+/// aggregation routes. Only an unambiguous source column establishes scale.
+pub(in crate::engine::executor::select) fn requires_fixed_scale_row_aggregate<'a>(
+    input: &PhysicalPlan,
+    mut functions: impl Iterator<Item = (&'a str, &'a [Expr])>,
+) -> bool {
+    let mut fields = Vec::new();
+    collect_plan_fields(input, &mut fields);
+    functions.any(|(name, args)| {
+        if !name.eq_ignore_ascii_case("SUM") && !name.eq_ignore_ascii_case("AVG") {
+            return false;
+        }
+        let Some(arg) = args.first() else {
+            return false;
+        };
+        let (qualifier, column) = match arg {
+            Expr::Identifier(column) => (None, column.as_str()),
+            Expr::CompoundIdentifier(parts) if parts.len() >= 2 => (
+                Some(parts[parts.len() - 2].as_str()),
+                parts[parts.len() - 1].as_str(),
+            ),
+            _ => return false,
+        };
+        let mut matching = fields.iter().filter(|field| {
+            field.column.eq_ignore_ascii_case(column)
+                && qualifier.is_none_or(|qualifier| {
+                    field
+                        .alias
+                        .as_deref()
+                        .is_some_and(|alias| alias.eq_ignore_ascii_case(qualifier))
+                        || field.table.eq_ignore_ascii_case(qualifier)
+                })
+        });
+        let Some(field) = matching.next() else {
+            return false;
+        };
+        matching.next().is_none()
+            && matches!(field.column_type, ColumnType::Float | ColumnType::Double)
+            && field
+                .source
+                .decimals
+                .is_some_and(|decimals| decimals != 0x1f)
+    })
+}
+
 // A retry can only reopen the same snapshot and repeat deterministic work.
 // Inspect scan residuals as well as join keys. New sources must explicitly
 // opt in; a volatile expression anywhere in the chain is evaluated once.
@@ -95,7 +140,12 @@ pub(in crate::engine::executor::select) fn execute_hash_aggregate_keyed(
         db.data_dir(),
     );
 
-    if fixed_scale_approximate_aggregate_requires_row_oracle(input, &slots) {
+    if requires_fixed_scale_row_aggregate(
+        input,
+        slots
+            .iter()
+            .map(|slot| (slot.name.as_str(), slot.args.as_slice())),
+    ) {
         // Fast aggregate routes intentionally prune input descriptors, but a
         // fixed-scale FLOAT/DOUBLE SUM/AVG needs the declared scale for
         // HAVING and protocol finalization. Materialize the chosen physical

@@ -127,9 +127,18 @@ fn materialize_window_sources(
         let _rollup_topk_guard = derived_hint.map(|hint| {
             crate::engine::executor::select::plan::set_rollup_window_topk_hint(Some(hint))
         });
-        let inner = crate::engine::executor::cte::with_cte_materialization_active(true, || {
-            execute_subquery_response(db, txn, &derived, registry)
-        })?;
+        let mut inner =
+            crate::engine::executor::cte::with_cte_materialization_active(true, || {
+                execute_subquery_response(db, txn, &derived, registry)
+            })?;
+        if let Some(table) = stmt.from.first() {
+            crate::engine::executor::select::rename_derived_response(
+                table,
+                &derived,
+                &stmt.query_hints,
+                &mut inner,
+            )?;
+        }
         let alias = stmt
             .from
             .first()
@@ -152,10 +161,16 @@ fn materialize_window_sources(
     // JOIN-clause derived tables.
     for join in &mut stmt.joins {
         if let Some(derived) = join.derived.take() {
-            let inner =
+            let mut inner =
                 crate::engine::executor::cte::with_cte_materialization_active(true, || {
                     execute_subquery_response(db, txn, &derived, registry)
                 })?;
+            crate::engine::executor::select::rename_derived_response(
+                &join.table,
+                &derived,
+                &stmt.query_hints,
+                &mut inner,
+            )?;
             let alias = join
                 .table
                 .alias
@@ -1076,6 +1091,10 @@ fn prepare_window_execution(
         let descriptor = crate::engine::expr_type::infer_expr_type(win_expr, &window_type_context);
         let mut output_source = crate::types::ColumnSource::default();
         descriptor.apply_to_source(&mut output_source);
+        // PREPARE describes the COUNT expression. Execution publishes a
+        // field of the window result unless the limit skips that stage.
+        output_source.numeric_field = name.eq_ignore_ascii_case("COUNT")
+            && crate::planner::limit_usize(original_limit.as_ref()) != Some(0);
         if matches!(
             name.to_ascii_uppercase().as_str(),
             "BIT_AND" | "BIT_OR" | "BIT_XOR"
@@ -1206,6 +1225,7 @@ pub(in crate::engine::executor) fn execute_windowed_select(
                     .error("cannot establish row provenance for locking window query")
             });
     }
+    let shared_aliases = crate::planner::shared_alias::bind(db, &mut stmt)?;
     let mut ctes = materialize_window_sources(db, txn, &mut stmt, registry)?;
     // A FROM-less window query still has one logical input row in MySQL.
     // Feed that row through the same CTE-scan/window pipeline as every other
@@ -1259,13 +1279,24 @@ pub(in crate::engine::executor) fn execute_windowed_select(
             final_options,
         )
     };
-    crate::engine::executor::select::with_session_registry(registry.clone(), || {
-        if ctes.is_empty() {
-            run()
-        } else {
-            crate::engine::executor::cte::with_cte_registry_extended(ctes, run)
-        }
-    })
+    let mut response =
+        crate::engine::executor::select::with_session_registry(registry.clone(), || {
+            if ctes.is_empty() {
+                run()
+            } else {
+                crate::engine::executor::cte::with_cte_registry_extended(ctes, run)
+            }
+        })?;
+    if !shared_aliases.is_empty() {
+        let columns = match &mut response {
+            QueryResponse::ResultSet(r) => r.columns.as_mut_slice(),
+            QueryResponse::SharedResultSet(r) => Arc::make_mut(&mut r.columns),
+            QueryResponse::StreamingResultSet(r) => r.columns.as_mut_slice(),
+            _ => return Ok(response),
+        };
+        crate::planner::shared_alias::publish(columns, &shared_aliases);
+    }
+    Ok(response)
 }
 
 pub(in crate::engine::executor) fn execute_windowed_select_for_analyze(
@@ -3805,6 +3836,58 @@ fn evaluate_window_per_partition_inner(
         } else {
             compute_frame_ranges(partition, effective_frame, order_by, columns, rows)?
         };
+        if upper == "ST_COLLECT" {
+            use crate::engine::executor::mem_budget::ScopedCharge;
+            use crate::engine::executor::select::aggregate::{Accumulator, SpatialCollectAcc};
+            let [arg] = args.as_slice() else {
+                return Err(crate::error::catalog::ER_WRONG_ARGUMENTS
+                    .error("ST_Collect requires one argument"));
+            };
+            let mut input_charge = ScopedCharge::new(0);
+            input_charge
+                .add_non_spillable(partition.len().saturating_mul(std::mem::size_of::<Value>()))?;
+            let mut vals = Vec::with_capacity(partition.len());
+            for &i in partition {
+                if vals.len() % 256 == 0 {
+                    crate::engine::cancel::check_cancelled()?;
+                }
+                let value = eval_expr_against_columns(arg, columns, &rows[i])?;
+                input_charge.add_non_spillable(value.allocated_bytes())?;
+                vals.push(value);
+            }
+            let distinct = spec.modifier == Some(crate::parser::WindowModifier::Distinct);
+            let mut previous: Option<(usize, usize, usize)> = None;
+            for (pos, &row_idx) in partition.iter().enumerate() {
+                crate::engine::cancel::check_cancelled()?;
+                let range = frame_ranges[pos];
+                if let Some((start, end, index)) = previous {
+                    if start == range.start && end == range.end {
+                        value_payload_charge.add_non_spillable(result[index].allocated_bytes())?;
+                        result[row_idx] = result[index].clone();
+                        continue;
+                    }
+                }
+                let mut scratch = ScopedCharge::new(0);
+                let mut acc = Box::new(SpatialCollectAcc::new(distinct));
+                for i in range.start..=range.end {
+                    if i % 256 == 0 {
+                        crate::engine::cancel::check_cancelled()?;
+                    }
+                    if !frame_position_excluded(&range, i) {
+                        let before = acc.heap_bytes();
+                        acc.update_ref(&vals[i])?;
+                        scratch.add_non_spillable(acc.heap_bytes().saturating_sub(before))?;
+                    }
+                }
+                let value = acc.finalize()?;
+                value_payload_charge.add_non_spillable(value.allocated_bytes())?;
+                result[row_idx] = value;
+                if matches!(range.exclusion, WindowFrameExclusion::NoOthers) {
+                    previous = Some((range.start, range.end, row_idx));
+                }
+            }
+            continue;
+        }
         if spec.modifier.is_some() || cached {
             let input = PartitionInput {
                 partition,
@@ -4012,6 +4095,61 @@ fn evaluate_window_per_partition_inner(
                             cursor += 1;
                         }
                         result[idx] = finish(state)?;
+                    }
+                } else if !crate::engine::expr::windowing_use_high_precision()
+                    && aggregate::can_slide(&frame_ranges)
+                {
+                    // Reverse Welford for outgoing rows. Each input enters and
+                    // leaves at most once. Empty frames advance neither cursor.
+                    let mut state: Moments = (0, 0.0, 0.0);
+                    let (mut lo, mut next) = (0, 0);
+                    let mut last_value = 0.0;
+                    for (pos, (frame, &row)) in frame_ranges.iter().zip(partition).enumerate() {
+                        if pos % 256 == 0 {
+                            crate::engine::cancel::check_cancelled()?;
+                        }
+                        if frame.start > frame.end {
+                            result[row] = Value::Null;
+                            continue;
+                        }
+                        if frame.start >= next {
+                            state = (0, 0.0, 0.0);
+                            lo = frame.start;
+                            next = lo;
+                        }
+                        while lo < frame.start {
+                            if lo % 256 == 0 {
+                                crate::engine::cancel::check_cancelled()?;
+                            }
+                            if let Some(x) = vals[lo] {
+                                if state.0 <= 2 {
+                                    // Only the newest non-NULL value can remain.
+                                    // Recover it directly after large cancellations.
+                                    state = (
+                                        state.0 - 1,
+                                        if state.0 == 2 { last_value } else { 0.0 },
+                                        0.0,
+                                    );
+                                } else {
+                                    state.0 -= 1;
+                                    let delta = x - state.1;
+                                    state.1 -= delta / state.0 as f64;
+                                    state.2 = (-delta).mul_add(x - state.1, state.2);
+                                }
+                            }
+                            lo += 1;
+                        }
+                        while next <= frame.end {
+                            if next % 256 == 0 {
+                                crate::engine::cancel::check_cancelled()?;
+                            }
+                            if let Some(x) = vals[next] {
+                                last_value = x;
+                                step(&mut state, Some(x));
+                            }
+                            next += 1;
+                        }
+                        result[row] = finish(state)?;
                     }
                 } else if no_exclusion
                     && frame_ranges

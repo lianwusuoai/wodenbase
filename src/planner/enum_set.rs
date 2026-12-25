@@ -26,6 +26,25 @@ pub(crate) fn rewrite_enum_set_numeric_semantics(db: &Database, select: &mut Sel
             rewrite_enum_set_numeric_semantics(db, derived);
         }
     }
+    // Children still need their own rewrites. A projection of constants
+    // (including COUNT with a literal or parameter) cannot use a parent's
+    // column ordinals. Avoid describing a whole derived join for this scope.
+    if select.derived.is_some()
+        && select.joins.is_empty()
+        && select.selection.is_none()
+        && select.having.is_none()
+        && select.group_by.is_empty()
+        && select.order_by.is_empty()
+        && select.projection.iter().all(|item| match item {
+            SelectItem::Expr { expr, .. } => !crate::parser::visit::any_expr(expr, |node| {
+                matches!(node, Expr::Identifier(_) | Expr::CompoundIdentifier(_))
+                    || matches!(node, Expr::Function {name, ..} if name.eq_ignore_ascii_case("__COLLATED_CONST"))
+            }),
+            _ => true,
+        })
+    {
+        return;
+    }
     let mut columns = EnumSetColumns::default();
     // `select.table` mirrors `from[0]` on single-table selects — dedupe
     // so the same table doesn't mark its own columns ambiguous.

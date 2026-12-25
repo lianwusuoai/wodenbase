@@ -4,6 +4,7 @@ const UNIQUE_SCAN_ENTRIES_PER_KEY: usize = 4;
 
 fn duplicate_entry_error(table: &TableSchema, index: &IndexSchema, key: &IndexKey) -> QueryError {
     duplicate_entry_error_for_index(&index_diagnostic_name(table, index), key)
+        .with_table(&table.database, &table.name)
 }
 
 fn index_diagnostic_name(table: &TableSchema, index: &IndexSchema) -> String {
@@ -215,7 +216,8 @@ impl Database {
                 }
             }
             if !check_constraint_passes(table, check, values)? {
-                return Err(check_constraint_error(&check.name));
+                return Err(check_constraint_error(&check.name)
+                    .with_table(&table.database, &table.name));
             }
         }
         Ok(())
@@ -246,7 +248,8 @@ impl Database {
                 && !column.nullable
                 && matches!(values[idx], Value::Null)
             {
-                return Err(crate::error::messages::bad_null(&column.name));
+                return Err(crate::error::messages::bad_null(&column.name)
+                    .with_table(&table.database, &table.name));
             }
         }
         Ok(())
@@ -286,10 +289,12 @@ impl Database {
         if non_nullable.is_empty() {
             return Ok(());
         }
-        for row in rows {
+        for (ordinal, row) in rows.iter().enumerate() {
             for &idx in &non_nullable {
                 if matches!(row.get(idx), Some(Value::Null) | None) {
-                    return Err(crate::error::messages::bad_null(&table.columns[idx].name));
+                    return Err(crate::error::messages::bad_null(&table.columns[idx].name)
+                        .with_table(&table.database, &table.name)
+                        .with_input_row_number(ordinal + 1));
                 }
             }
         }
@@ -334,10 +339,12 @@ impl Database {
         if active.is_empty() {
             return Ok(());
         }
-        for row in rows {
+        for (ordinal, row) in rows.iter().enumerate() {
             for check in &active {
                 if !check_constraint_passes(table, check, row)? {
-                    return Err(check_constraint_error(&check.name));
+                    return Err(check_constraint_error(&check.name)
+                        .with_table(&table.database, &table.name)
+                        .with_input_row_number(ordinal + 1));
                 }
             }
         }
@@ -361,7 +368,8 @@ impl Database {
                 && !column.nullable
                 && matches!(values[idx], Value::Null)
             {
-                return Err(crate::error::messages::bad_null(&column.name));
+                return Err(crate::error::messages::bad_null(&column.name)
+                    .with_table(&table.database, &table.name));
             }
         }
         Ok(())

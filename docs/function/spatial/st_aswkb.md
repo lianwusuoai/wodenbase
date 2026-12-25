@@ -7,7 +7,7 @@ Serializes a geometry to WKB; an alias of `ST_ASBINARY`. This function shares th
 ## Syntax
 
 ```sql
-ST_ASWKB(geometry)
+ST_ASWKB(geometry [, options])
 ```
 
 ## Parameters and Return Value

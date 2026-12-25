@@ -708,3 +708,53 @@ async fn mcp_http2_cancel_has_transport_capacity_when_sql_slots_are_full() {
 
 #[path = "audit_tests.rs"]
 mod audit;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_sql_diagnostics_are_structured_and_bound_values_are_private() {
+    let h = Harness::new(McpConfig::default());
+    h.sql("CREATE TABLE mcp_diagnostic (v VARCHAR(1))").await;
+    let input = format!("\n{}", "private汉".repeat(120));
+    let result = h
+        .call(
+            "execute_sql",
+            json!({
+                "database":"test", "sql":"INSERT INTO mcp_diagnostic VALUES (?)", "params":[input]
+            }),
+        )
+        .await;
+    assert_eq!(result["isError"], true);
+    let error = &result["structuredContent"]["error"];
+    assert_eq!(error["mysql_errno"], 1406, "{result}");
+    assert_eq!(error["sqlstate"], "22001");
+    assert_eq!(error["details"]["column"], "v");
+    assert_eq!(error["details"]["row_number"], 1);
+    assert!(error["details"].get("value_preview").is_none());
+    assert!(!result.to_string().contains("private"));
+
+    h.sql("CREATE TABLE private_keys (v VARCHAR(64) PRIMARY KEY)")
+        .await;
+    h.sql("INSERT INTO private_keys VALUES ('hiddenKey42')")
+        .await;
+    let duplicate = h.call("execute_sql", json!({
+        "database":"test", "sql":"INSERT INTO private_keys VALUES (?)", "params":["hiddenKey42"]
+    })).await;
+    let error = &duplicate["structuredContent"]["error"];
+    assert_eq!(error["mysql_errno"], 1062, "{duplicate}");
+    assert!(!duplicate.to_string().contains("hiddenKey42"));
+
+    let sql = "SELECT '汉字' +";
+    for tool in ["execute_sql", "explain_sql"] {
+        let result = h.call(tool, json!({"database":"test", "sql":sql})).await;
+        let error = &result["structuredContent"]["error"];
+        assert_eq!(error["mysql_errno"], 1064, "{result}");
+        assert_eq!(
+            error["details"]["position"],
+            json!({
+                "line": 1, "column": sql.chars().count() + 1,
+                "byte_start": sql.len(), "byte_end": sql.len()
+            }),
+            "{tool}"
+        );
+    }
+    h.close().await;
+}

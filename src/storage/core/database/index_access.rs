@@ -54,6 +54,15 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+#[cfg(test)]
+fn after_index_probe() {
+    if let Some(hook) = crate::storage::txn::index_repair_cleanup_test_hook::AFTER_POINT_PROBE
+        .with(|hook| hook.borrow_mut().take())
+    {
+        hook();
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct FulltextDiagnosticPosting {
     pub word: String,
@@ -375,22 +384,49 @@ impl Database {
         index: &IndexSchema,
         query: crate::engine::geo::Mbr,
         txn: TxnView,
-    ) -> Result<Vec<RowId>, QueryError> {
+    ) -> Result<SpatialCandidates, QueryError> {
+        let mut rows = SpatialCandidates::empty()?;
+        self.append_spatial_repairs(table, index, query, txn, &mut rows)?;
+        Ok(rows)
+    }
+
+    /// Spatial entries are candidates, not an MVCC result. Keep captured
+    /// rows even if their writer rolls back after the snapshot: the physical
+    /// probe may have missed its restored key. Heap visibility and the exact
+    /// spatial SQL predicate remain authoritative for every returned row.
+    fn append_spatial_repairs(
+        &self,
+        table: &TableSchema,
+        index: &IndexSchema,
+        query: crate::engine::geo::Mbr,
+        txn: TxnView,
+        rows: &mut SpatialCandidates,
+    ) -> Result<(), QueryError> {
+        // The visitors hold registry read guards. Admission may reject
+        // the query here, but may not reenter storage for reclamation.
+        let _admission = crate::engine::executor::mem_budget::StorageLatchAdmissionScope::enter();
+        let previous_len = rows.len();
         let key_matches =
             |key: &IndexKey| decode_mbr_key(key).is_some_and(|mbr| mbr.intersects(&query));
-        let candidates =
-            self.index_repair_state
-                .candidates(table.id, &index.name, None, None, key_matches);
-        let mut rows = Self::spatial_repair_row_ids(candidates);
+        self.index_repair_state
+            .visit_retired_rows(table.id, &index.name, key_matches, |row| {
+                rows.extend_checked([row])
+            })?;
         if txn.historical {
-            rows.extend(
-                self.temporal_history
-                    .history_index_entries(txn, table.id, &index.name, key_matches)
-                    .into_iter()
-                    .map(|(_, row)| row),
-            );
+            self.record_temporal_history_index_hit();
+            self.temporal_history.visit_history_entries(
+                txn,
+                table.id,
+                &index.name,
+                key_matches,
+                |_, row| rows.extend_checked([row]),
+            )?;
         }
-        Ok(rows)
+        if rows.len() != previous_len {
+            rows.sort_unstable();
+            rows.dedup();
+        }
+        Ok(())
     }
 
     /// Merge a post-probe retirement snapshot without pinning directory
@@ -414,7 +450,7 @@ impl Database {
         // A post-probe snapshot captures every retirement that could have
         // hidden an old physical key. Retry if rollback removed a repair in
         // between; purge cannot discard history required by this read view.
-        let (mut ids, candidates) = self.retry_if_rollback_overlapped(table, index, || {
+        self.retry_if_rollback_overlapped(table, index, || {
             #[cfg(test)]
             if let Some(hook) =
                 crate::storage::txn::index_repair_cleanup_test_hook::BEFORE_SPATIAL_PROBE
@@ -422,17 +458,14 @@ impl Database {
             {
                 hook();
             }
-            let ids = self.spatial_search(table.id, &index.name, query)?;
+            let mut ids = self.spatial_search(table.id, &index.name, query)?;
             #[cfg(test)]
             if let Some(hook) = crate::storage::txn::index_repair_cleanup_test_hook::AFTER_SPATIAL_PROBE
                 .with(|hook| hook.borrow_mut().take())
             {
                 hook();
             }
-            let candidates = self.index_repair_state.candidates(
-                table.id, &index.name, None, None,
-                |key| decode_mbr_key(key).is_some_and(|mbr| mbr.intersects(&query)),
-            );
+            self.append_spatial_repairs(table, index, query, txn, &mut ids)?;
             #[cfg(test)]
             if let Some(hook) =
                 crate::storage::txn::index_repair_cleanup_test_hook::AFTER_SPATIAL_SNAPSHOT
@@ -440,26 +473,8 @@ impl Database {
             {
                 hook();
             }
-            Ok((ids, candidates))
-        })?;
-        let previous_len = ids.len();
-        ids.extend_checked(Self::spatial_repair_row_ids(candidates))?;
-        if txn.historical {
-            self.record_temporal_history_index_hit();
-            ids.extend_checked(
-                self.temporal_history
-                    .history_index_entries(txn, table.id, &index.name, |key| {
-                        decode_mbr_key(key).is_some_and(|mbr| mbr.intersects(&query))
-                    })
-                    .into_iter()
-                    .map(|(_, row)| row),
-            )?;
-        }
-        if ids.len() != previous_len {
-            ids.sort_unstable();
-            ids.dedup();
-        }
-        Ok(ids)
+            Ok(ids)
+        })
     }
 
     /// Whether any pending index-visibility-repair entries exist that
@@ -588,25 +603,6 @@ impl Database {
             .txns_read()?
             .slot(writer)
             .map(|slot| (slot.status, slot.commit_scn)))
-    }
-
-    /// Spatial entries are candidates, not an MVCC result. Keep captured
-    /// rows even if their writer rolls back after the snapshot: the physical
-    /// probe may have missed its restored key. Heap visibility and the exact
-    /// spatial SQL predicate remain authoritative for every returned row.
-    fn spatial_repair_row_ids(
-        candidates: Vec<crate::storage::txn::IndexRepairCandidate>,
-    ) -> Vec<RowId> {
-        let mut rows: Vec<_> = candidates
-            .into_iter()
-            .map(|candidate| candidate.row_id)
-            .collect();
-        rows.sort_unstable();
-        rows.dedup();
-        if rows.capacity() > rows.len().saturating_mul(2) {
-            rows.shrink_to_fit();
-        }
-        rows
     }
 
     /// Keep the repair candidates whose retired keys `txn` must still see.
@@ -887,12 +883,7 @@ impl Database {
         let ids = self.retry_if_rollback_overlapped(table, index, || {
             let mut ids = self.lookup_index_resolved(table, index, &key)?;
             #[cfg(test)]
-            if let Some(hook) =
-                crate::storage::txn::index_repair_cleanup_test_hook::AFTER_POINT_PROBE
-                    .with(|hook| hook.borrow_mut().take())
-            {
-                hook();
-            }
+            after_index_probe();
             let before = ids.len();
             self.add_exact_index_visibility_repair_ids(table, index, txn, &key, &mut ids)?;
             if ids.len() != before {
@@ -1604,24 +1595,79 @@ impl Database {
             .next()
     }
 
-    /// Hot-path counterpart that reuses a pre-cached index handle.
-    /// Skips the per-call `index_cache` HashMap + name normalize path
-    /// that `with_index_read` would otherwise pay. Used by INLJ to
-    /// amortise handle resolution across the entire outer loop.
-    pub(crate) fn range_index_bounds_with_handle(
+    /// Physical keys alone are sufficient for candidate discovery only
+    /// when no key was retired before or during the read. An unchanged
+    /// generation also excludes a register/rollback cycle during the walk.
+    /// Historical reads use a separate history index.
+    pub(crate) fn try_physical_index_probe<T>(
+        &self,
+        table: &TableSchema,
+        index: &IndexSchema,
+        txn: TxnView,
+        probe: impl FnOnce() -> Result<T, QueryError>,
+    ) -> Result<Option<T>, QueryError> {
+        self.check_index_read_view(table, index, txn)?;
+        let epoch = self.index_repair_epochs.version(table.id, &index.name);
+        let version = epoch.load(Ordering::Acquire);
+        if txn.historical
+            || version & 1 != 0
+            || self.retained_index_deletes.load(Ordering::Acquire) != 0
+        {
+            return Ok(None);
+        }
+        let result = probe()?;
+        std::sync::atomic::fence(Ordering::Acquire);
+        Ok((epoch.load(Ordering::Acquire) == version
+            && self.retained_index_deletes.load(Ordering::Acquire) == 0)
+            .then_some(result))
+    }
+
+    /// The non-covering join checks heap visibility but does not reapply
+    /// its index condition. Resolve ownership before caching the row IDs.
+    pub(crate) fn join_index_row_ids_with_handle(
         &self,
         index_handle: &IndexHandle,
+        table: &TableSchema,
         index: &IndexSchema,
         low: Option<IndexBound>,
         high: Option<IndexBound>,
+        txn: TxnView,
     ) -> Result<Vec<RowId>, QueryError> {
         let (low, low_unsat) = resolve_index_bound(index, low)?;
         let (high, high_unsat) = resolve_index_bound(index, high)?;
         if low_unsat || high_unsat {
             return Ok(Vec::new());
         }
-        let index_file = index_handle.read();
-        index_file.range(low.as_ref(), high.as_ref(), !index.unique)
+        if let Some(ids) = self.try_physical_index_probe(table, index, txn, || {
+            let index_file = index_handle.read();
+            // A full inclusive equality can use the packed point reader.
+            // Partial keys (including INCLUDE payloads) still need a prefix
+            // range. The caller still checks heap visibility.
+            if let (Some(lo), Some(hi)) = (&low, &high) {
+                if lo.inclusive
+                    && hi.inclusive
+                    && lo.key.0.len() == index.columns.len()
+                    && index.included_columns.is_empty()
+                    && !index.has_multi_valued_parts()
+                    && !index.is_spatial()
+                    && lo.key == hi.key
+                {
+                    return index_file.get(&lo.key, !index.unique);
+                }
+            }
+            index_file.range(low.as_ref(), high.as_ref(), !index.unique)
+        })? {
+            return Ok(ids);
+        }
+        let entries = self.range_index_bounds_entries_visible_with_handle(
+            index_handle,
+            table,
+            index,
+            low,
+            high,
+            txn,
+        )?;
+        Ok(entries.into_iter().map(|(_, id)| id).collect())
     }
 
     pub fn range_index_bounds_visible(
@@ -1709,6 +1755,37 @@ impl Database {
         Ok(())
     }
 
+    /// A probe can return only the new physical key while a *different*
+    /// probe owns the retired key for this same row. Check ownership before
+    /// consumers deduplicate by RowId, even if this probe appended nothing.
+    /// Keep the original index order when no merge was necessary.
+    fn finish_index_probe(
+        &self,
+        table: &TableSchema,
+        index: &IndexSchema,
+        txn: TxnView,
+        entries: &mut Vec<(IndexKey, RowId)>,
+        physical_count: usize,
+    ) -> Result<(), QueryError> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let pending = txn.historical || self.has_pending_index_repairs_for(table.id, &index.name);
+        if entries.len() != physical_count
+            || (pending && (index.predicate.is_some() || index.has_multi_valued_parts()))
+        {
+            return self.filter_and_dedup_repaired_index_entries(table, index, txn, entries);
+        }
+        if pending {
+            // For large prefixes, retain header-only checks for unaffected rows.
+            let mut visible = self
+                .filter_visible_index_entries_mask(table, index, entries, txn)?
+                .into_iter();
+            entries.retain(|_| visible.next().expect("one visibility result per entry"));
+        }
+        Ok(())
+    }
+
     fn visible_key_index_entries_with_bound<const PREFIX: bool>(
         &self,
         table: &TableSchema,
@@ -1721,31 +1798,37 @@ impl Database {
         if unsatisfiable {
             return Ok((Vec::new(), Some(0)));
         }
-        let repairs_before = self.has_pending_index_repairs();
-        let (mut entries, page_max_trx_id) =
-            self.key_index_entries_with_bound::<PREFIX>(table, index, key.clone())?;
-        let before = entries.len();
-        if PREFIX {
-            self.add_index_visibility_repair_entries(
-                table,
-                index,
-                txn,
-                &mut entries,
-                |candidate| index_key_starts_with(candidate, &key),
-            )?;
-        } else {
-            self.add_exact_index_visibility_repair_entries(table, index, txn, &key, &mut entries)?;
-        }
-        let repairs_after = self.has_pending_index_repairs();
-        if entries.len() != before
-            || ((repairs_before || repairs_after)
-                && (index.predicate.is_some() || index.has_multi_valued_parts()))
-        {
-            self.filter_and_dedup_repaired_index_entries(table, index, txn, &mut entries)?;
-        }
-        let bound = (!repairs_before && !repairs_after && entries.len() == before)
-            .then_some(page_max_trx_id);
-        Ok((entries, bound))
+        self.retry_if_rollback_overlapped(table, index, || {
+            let repairs_before = self.has_pending_index_repairs();
+            let (mut entries, page_max_trx_id) =
+                self.key_index_entries_with_bound::<PREFIX>(table, index, key.clone())?;
+            #[cfg(test)]
+            after_index_probe();
+            let before = entries.len();
+            if PREFIX {
+                self.add_index_visibility_repair_entries(
+                    table,
+                    index,
+                    txn,
+                    &mut entries,
+                    |candidate| index_key_starts_with(candidate, &key),
+                )?;
+            } else {
+                self.add_exact_index_visibility_repair_entries(
+                    table,
+                    index,
+                    txn,
+                    &key,
+                    &mut entries,
+                )?;
+            }
+            let repairs_after = self.has_pending_index_repairs();
+            let bound =
+                (!repairs_before && !repairs_after && entries.len() == before && !txn.historical)
+                    .then_some(page_max_trx_id);
+            self.finish_index_probe(table, index, txn, &mut entries, before)?;
+            Ok((entries, bound))
+        })
     }
 
     pub fn lookup_index_entries_visible(
@@ -1892,13 +1975,8 @@ impl Database {
         Ok(entries)
     }
 
-    /// Hot-path variant of `range_index_bounds_entries_visible` that
-    /// reuses a pre-cached index handle. The visibility-repair branch
-    /// is rare (only set during in-flight DDL/DML index repair) and
-    /// still falls back to the `txns_read()` lock via
-    /// `add_index_visibility_repair_entries`. The common case — no
-    /// repairs pending — is now a single `index_handle.read()` per
-    /// outer row.
+    /// Cache only visible join entries. Keep the physical read, repair
+    /// merge and visibility mask in the same rollback retry window.
     pub(crate) fn range_index_bounds_entries_visible_with_handle(
         &self,
         index_handle: &IndexHandle,
@@ -1917,7 +1995,15 @@ impl Database {
         self.retry_if_rollback_overlapped(table, index, || {
             let mut entries = {
                 let index_file = index_handle.read();
-                index_file.range_entries(low.as_ref(), high.as_ref(), !index.unique)?
+                // Equal inclusive bounds describe a prefix even when the
+                // join binds only part of a composite key. Seek directly
+                // and decode matching entries instead of the whole leaf.
+                match (&low, &high) {
+                    (Some(lo), Some(hi)) if lo.inclusive && hi.inclusive && lo.key == hi.key => {
+                        index_file.prefix_entries(&lo.key, !index.unique)?
+                    }
+                    _ => index_file.range_entries(low.as_ref(), high.as_ref(), !index.unique)?,
+                }
             };
             let before = entries.len();
             self.add_bounded_index_visibility_repair_entries(
@@ -1930,6 +2016,14 @@ impl Database {
             )?;
             if entries.len() != before {
                 self.filter_and_dedup_repaired_index_entries(table, index, txn, &mut entries)?;
+            } else if !entries.is_empty() {
+                let heap = self.cached_heap_handle(table.id)?;
+                let mut visible = self
+                    .filter_visible_index_entries_mask_with_handle(
+                        &heap, table, index, &entries, txn,
+                    )?
+                    .into_iter();
+                entries.retain(|_| visible.next().expect("one visibility result per entry"));
             }
             Ok(entries)
         })
@@ -1965,32 +2059,34 @@ impl Database {
         let exact = keys
             .first()
             .is_some_and(|key| key.0.len() >= index.columns.len());
-        let mut entries = {
-            let index_file = index_handle.read();
-            index_file.lookup_entries_many_sorted(&keys, exact, !index.unique)?
-        };
-        let before = entries.len();
-        if self.has_pending_index_repairs() {
-            self.add_index_visibility_repair_entries(
-                table,
-                index,
-                txn,
-                &mut entries,
-                |candidate| {
-                    keys.iter().any(|key| {
-                        if exact {
-                            candidate == key
-                        } else {
-                            index_key_starts_with(candidate, key)
-                        }
-                    })
-                },
-            )?;
-        }
-        if entries.len() != before {
-            self.filter_and_dedup_repaired_index_entries(table, index, txn, &mut entries)?;
-        }
-        Ok(entries)
+        self.retry_if_rollback_overlapped(table, index, || {
+            let mut entries = {
+                let index_file = index_handle.read();
+                index_file.lookup_entries_many_sorted(&keys, exact, !index.unique)?
+            };
+            #[cfg(test)]
+            after_index_probe();
+            let before = entries.len();
+            if txn.historical || self.has_pending_index_repairs_for(table.id, &index.name) {
+                self.add_index_visibility_repair_entries(
+                    table,
+                    index,
+                    txn,
+                    &mut entries,
+                    |candidate| {
+                        keys.iter().any(|key| {
+                            if exact {
+                                candidate == key
+                            } else {
+                                index_key_starts_with(candidate, key)
+                            }
+                        })
+                    },
+                )?;
+            }
+            self.finish_index_probe(table, index, txn, &mut entries, before)?;
+            Ok(entries)
+        })
     }
 
     /// Anti/Semi short-circuit batched probe for callers that already own
@@ -2010,70 +2106,67 @@ impl Database {
         keys: &[IndexKey],
         txn: TxnView,
     ) -> Result<Vec<bool>, QueryError> {
-        self.check_index_read_view(table, index, txn)?;
         if keys.is_empty() {
+            self.check_index_read_view(table, index, txn)?;
             return Ok(Vec::new());
         }
         debug_assert!(keys.windows(2).all(|pair| pair[0] < pair[1]));
         let exact = keys
             .first()
             .is_some_and(|key| key.0.len() >= index.columns.len());
-        // Pending-index-repair fallback: degraded path. Reuse the full
-        // materialised lookup (which already merges repair entries in)
-        // and reduce to "key has any visible row" by row-id presence.
-        if self.has_pending_index_repairs() {
-            let entries = self.lookup_index_entries_many_visible_with_handle(
-                index_handle,
-                table,
-                index,
-                &keys,
-                txn,
-            )?;
+        if let Some(matched) = self.try_physical_index_probe(table, index, txn, || {
+            // Prefer the leaf-level PAGE_MAX_TRX_ID proof before consulting a
+            // RowId.  Static/read-mostly indexes then answer existence entirely
+            // from their B-tree leaves; pages above the retained watermark keep
+            // using the exact heap/undo visibility oracle below.
             let heap = self.cached_heap_handle(table.id)?;
-            let mask = self.filter_visible_index_entries_mask_with_handle(
-                &heap, table, index, &entries, txn,
-            )?;
-            let mut matched = vec![false; keys.len()];
-            let prefix_len = keys.first().map(|k| k.0.len()).unwrap_or(0);
-            for ((entry_key, _row_id), is_visible) in entries.iter().zip(mask.iter()) {
-                if !*is_visible {
-                    continue;
-                }
-                if entry_key.0.len() < prefix_len {
-                    continue;
-                }
-                if let Ok(idx) =
-                    keys.binary_search_by(|key| key.0.as_slice().cmp(&entry_key.0[..prefix_len]))
+            let mut page_all_visible = |page_max_trx_id: u64| -> bool {
+                self.index_page_all_visible(page_max_trx_id, txn)
+            };
+            let mut accept = |key: &IndexKey, row_id: RowId| -> Result<bool, QueryError> {
+                if let Some(visible) =
+                    self.is_row_id_visible_buffered_in_heap(&heap.read(), row_id, txn)?
                 {
-                    matched[idx] = true;
+                    return Ok(visible);
                 }
-            }
+                self.is_index_entry_version_visible(table, index, key, row_id, txn)
+            };
+            let index_file = index_handle.read();
+            index_file.keys_with_visible_match_routed(
+                keys,
+                exact,
+                &mut page_all_visible,
+                &mut accept,
+            )
+        })? {
             return Ok(matched);
         }
-        // Prefer the leaf-level PAGE_MAX_TRX_ID proof before consulting a
-        // RowId.  Static/read-mostly indexes then answer existence entirely
-        // from their B-tree leaves; pages above the retained watermark keep
-        // using the exact heap/undo visibility oracle below.
-        let heap = self.cached_heap_handle(table.id)?;
-        let table_ref = table;
-        let mut page_all_visible =
-            |page_max_trx_id: u64| -> bool { self.index_page_all_visible(page_max_trx_id, txn) };
-        let mut accept = |key: &IndexKey, row_id: RowId| -> Result<bool, QueryError> {
-            if let Some(visible) =
-                self.is_row_id_visible_buffered_in_heap(&heap.read(), row_id, txn)?
-            {
-                return Ok(visible);
-            }
-            self.is_index_entry_version_visible(table_ref, index, key, row_id, txn)
-        };
-        let index_file = index_handle.read();
-        let matched = index_file.keys_with_visible_match_routed(
-            &keys,
-            exact,
-            &mut page_all_visible,
-            &mut accept,
+        // The leaf walk may have missed a key retired as it advanced.
+        let entries = self.lookup_index_entries_many_visible_with_handle(
+            index_handle,
+            table,
+            index,
+            keys,
+            txn,
         )?;
-        drop(index_file);
+        let heap = self.cached_heap_handle(table.id)?;
+        let mask =
+            self.filter_visible_index_entries_mask_with_handle(&heap, table, index, &entries, txn)?;
+        let mut matched = vec![false; keys.len()];
+        let prefix_len = keys.first().map(|k| k.0.len()).unwrap_or(0);
+        for ((entry_key, _row_id), is_visible) in entries.iter().zip(mask.iter()) {
+            if !*is_visible {
+                continue;
+            }
+            if entry_key.0.len() < prefix_len {
+                continue;
+            }
+            if let Ok(idx) =
+                keys.binary_search_by(|key| key.0.as_slice().cmp(&entry_key.0[..prefix_len]))
+            {
+                matched[idx] = true;
+            }
+        }
         Ok(matched)
     }
 
@@ -2116,14 +2209,20 @@ impl Database {
         if keys.is_empty() {
             return Ok(Vec::new());
         }
-        // Resolving deferred params is a positional, order-preserving map
-        // (and a no-op for the concrete keys the batched INLJ builds), so
-        // resolved key positions stay aligned with the caller's array.
-        let resolved = keys
-            .iter()
-            .cloned()
-            .map(|key| resolve_index_key(index, key).map(|(k, _)| k))
-            .collect::<Result<Vec<_>, _>>()?;
+        // Batched joins have already formed concrete keys. Keep the
+        // caller's sorted slice and avoid cloning its string/key payloads.
+        // Deferred parts still require the normal prefix-aware resolution.
+        let bound;
+        let resolved = if keys.iter().any(IndexKey::contains_param) {
+            bound = keys
+                .iter()
+                .cloned()
+                .map(|key| resolve_index_key(index, key).map(|(k, _)| k))
+                .collect::<Result<Vec<_>, _>>()?;
+            bound.as_slice()
+        } else {
+            keys
+        };
         let exact = resolved
             .first()
             .is_some_and(|key| key.0.len() >= index.columns.len());
@@ -2135,13 +2234,13 @@ impl Database {
                 index_handle,
                 table,
                 index,
-                &resolved,
+                resolved,
                 txn,
             )?;
             let mask = self.filter_visible_index_entries_mask_exact(table, index, &entries, txn)?;
             let mut visible = mask.into_iter();
             entries.retain(|_| visible.next().unwrap_or(false));
-            Ok(map_index_entries_to_key_indices(&resolved, &entries))
+            Ok(map_index_entries_to_key_indices(resolved, &entries))
         };
         let repair_version = self.index_repair_version();
         if self.has_pending_index_repairs()
@@ -2153,8 +2252,11 @@ impl Database {
             return validate();
         }
         let index_file = index_handle.read();
-        let entries =
-            index_file.lookup_entries_many_sorted_keyed(&resolved, exact, !index.unique)?;
+        let entries = if exact && index.unique {
+            index_file.exact_batch_probes(resolved)?
+        } else {
+            index_file.lookup_entries_many_sorted_keyed(resolved, exact, !index.unique)?
+        };
         drop(index_file);
         if self.index_repair_version() != repair_version || txn.snapshot_scn < self.visible_scn() {
             return validate();

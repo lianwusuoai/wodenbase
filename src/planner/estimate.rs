@@ -1033,14 +1033,16 @@ pub(super) fn estimate_eq_rows(
     let collation = column_schema
         .and_then(|column| column.collation.as_deref())
         .map(crate::charset::collation_id);
-    let matching_top_count = crate::engine::expr::with_compare_collation(collation, || {
-        stats
-            .top_values
-            .iter()
-            .filter(|freq| stats_values_equal(&freq.value, value))
-            .map(|freq| freq.count)
-            .sum::<u64>()
-    });
+    let (matching_top_count, matches) =
+        crate::engine::expr::with_compare_collation(collation, || {
+            stats
+                .top_values
+                .iter()
+                .filter(|freq| stats_values_equal(&freq.value, value))
+                .fold((0u64, 0usize), |(count, matches), freq| {
+                    (count + freq.count, matches + 1)
+                })
+        });
     if matching_top_count > 0 {
         let non_null = (table.stats.row_count.saturating_sub(stats.null_count)) as f64 * scale;
         let uniform = if stats.distinct_count > 0 {
@@ -1058,16 +1060,7 @@ pub(super) fn estimate_eq_rows(
         let upper = stats
             .frequency
             .count_error
-            .map(|error| {
-                let matches = crate::engine::expr::with_compare_collation(collation, || {
-                    stats
-                        .top_values
-                        .iter()
-                        .filter(|f| stats_values_equal(&f.value, value))
-                        .count()
-                });
-                count + error as f64 * matches as f64 * scale
-            })
+            .map(|error| count + error as f64 * matches as f64 * scale)
             .unwrap_or(total_rows);
         return count.max(uniform.min(upper)).clamp(0.0, total_rows);
     }
@@ -2336,10 +2329,11 @@ pub(super) fn estimate_index_nlj_probe_keys(
         return left_rows.max(1.0);
     };
     let conjuncts = expr_conjuncts(condition);
+    let types = PhysicalExprTypes::new(left);
     let mut outer_keys = Vec::with_capacity(eq_prefix_len);
     for pos in 0..eq_prefix_len {
         let Some(key) = conjuncts.iter().find_map(|expr| {
-            equality_between_index_part_and_left_plan(expr, right_table, right_index, pos, left)
+            equality_between_index_part_and_left_plan(expr, right_table, right_index, pos, &types)
         }) else {
             return left_rows.max(1.0);
         };
@@ -2591,13 +2585,14 @@ pub(super) fn estimate_index_nlj_operator_cost(
                 probe_key_locality: if eq_prefix_len == 1 {
                     condition
                         .and_then(|condition| {
+                            let types = PhysicalExprTypes::new(left);
                             expr_conjuncts(condition).into_iter().find_map(|expr| {
                                 equality_between_index_part_and_left_plan(
                                     expr,
                                     right_table,
                                     right_index,
                                     0,
-                                    left,
+                                    &types,
                                 )
                             })
                         })

@@ -1,30 +1,29 @@
 # wodenbase Product Feature Overview
 
-This document summarizes wodenbase's product capabilities in the default build. It describes what wodenbase supports, while [MySQL Compatibility](mysql80-compatibility.md) explains the differences from MySQL 8.0.46.
+wodenbase combines **MySQL compatibility, high-performance HTAP and native AI
+retrieval** in one Rust database. A single instance can serve application
+transactions, run analytical SQL and search vectors, documents and graphs.
+A native standby can follow the primary through WAL replication.
 
-wodenbase is a single-node general-purpose relational database designed for HTAP
-(hybrid transactional/analytical processing) mixed workloads, with native AI
-retrieval and MySQL-compatible access. Transactional reads and writes and
-analytical queries share the same engine and business data.
-
-Check [physical format compatibility](changing-versions.md) before reusing
-data across versions. See [MySQL Compatibility](mysql80-compatibility.md) for
-supported SQL and protocols and their differences from MySQL.
+[Try a stock-aware recommendation](why-wodenbase.md#try-a-stock-aware-recommendation)
+to see how a transaction changes search results. For existing MySQL
+applications, start with [driver examples](../examples/README.md) and the
+[MySQL 8.0.46 compatibility guide](mysql80-compatibility.md).
 
 ## 1. Capability Map
 
-This page describes the current source checkout. See [current source changes](current-source.md)
-for current behavior and physical compatibility requirements.
-
-| Area | Current implementation |
+| Area | Capabilities in the default build |
 | --- | --- |
 | Client access | MySQL protocol v10, TLS/mTLS, three MySQL authentication plugins, text/binary result sets, prepared statements, read-only server-side cursors, multi-statements |
 | SQL | Common DDL/DML, complex SELECT, CTE/recursive CTE, set operations, subqueries, window functions, ROLLUP/CUBE/GROUPING SETS, views, routines, triggers, events |
 | Data and indexes | Mainstream MySQL scalar types, JSONB, GIS, `VECTOR(n)`; B-tree, FULLTEXT, SPATIAL, HNSW, IVF |
-| Query execution | CBO, statistics/histograms, join order selection, Hash Join/INLJ/Adaptive Join, parallel execution, row-wise and vectorized execution, spill |
+| [Search and retrieval](hybrid-search.md) | Exact vector search, HNSW, IVF, BM25/BM25F, [property graphs](graph-rag.md) and weighted reciprocal rank fusion |
+| [AI applications](ai.md) | Text generation and embeddings through external models, model-level permissions, optional [REST SQL](rest-api.md) and [MCP](mcp.md) endpoints |
+| [Query execution](optimizer-and-operators.md) | Cost-based optimization, statistics and histograms, hash and index nested-loop joins, optional adaptive joins, parallel and vectorized execution, disk spill |
 | Transactions and storage | MVCC, WAL/redo, undo, checkpoint, buffer pool, row locks/deadlock detection, SAVEPOINT, XA 2PC, crash recovery, table-level time travel |
 | Security and administration | Accounts, roles, static/dynamic privileges, column-level privileges, password policies, system variable persistence, system schemas, logging, diagnostics, and graceful restart |
-| Replication | wodenbase as a MySQL ROW/FULL binlog source; MySQL→wodenbase replica receiver included in every build; a separate wodenbase→wodenbase physical replication path |
+| [Data protection](backup-and-recovery.md) | Online backups, read-only backup queries, WAL archiving, point-in-time recovery and a [recycle bin](recycle-bin.md) |
+| Replication | MySQL ROW/FULL binlog source and receiver with [parallel apply](configuration.md#parallel-mysql-replication), plus [native WAL replication](native-replication.md) between wodenbase instances |
 
 ## 2. SQL and Database Objects
 
@@ -106,7 +105,7 @@ a conservative proof that the query implies the predicate; hints cannot bypass i
 - [Prime functions](prime-functions.md) provide three wodenbase extensions: `IS_PRIME`, `PRIME`, and `PRIME_FACTORS`, with arbitrary-precision integer inputs, explicit probable-prime results, generation modes, and interruptible factorization including native SIQS and GNFS.
 - GIS uses `SRID + WKB`, supporting Geometry subtypes, column-level SRIDs, construction/access/measurement/MBR and exact predicates, GeoJSON/Geohash, spatial indexes, and `ST_COLLECT`. Projection transforms support EPSG:4326 to/from EPSG:3857 and identity transforms. Geographic `ST_AREA`/`ST_LENGTH`/`ST_DISTANCE`, buffering, and polygon set operations are outside the supported scope and return explicit errors; see the [spatial function reference](function/spatial/README.md).
 - `VECTOR(n, datatype)` supports FLOAT32, FLOAT16, BFLOAT16, INT8, and BINARY. Numeric vectors support L2/COSINE/DOT; BINARY supports HAMMING/JACCARD with `quantization=none`. Numeric index quantization is explicit and defaults to `none`; PQ indexes without enough training rows execute exact scans. See [vector datatypes and indexes](vector-indexes.md).
-- Vector supports exact brute-force KNN plus HNSW/IVF ANN. The planner recognizes `ORDER BY distance LIMIT k` and supports prepared parameters, partitioning, transaction deltas, visible native heap re-ranking, and the `NO_VECTOR_INDEX` differential oracle. `EXPLAIN ANALYZE` reports actual work. `information_schema.WB_VECTOR_INDEXES` exposes training, list occupancy, and query counters. [Targeted rebuild](vector-indexes.md#rebuilding-a-vector-index) replaces an index or one physical leaf.
+- Vector supports exact brute-force KNN plus HNSW/IVF ANN. The planner recognizes `ORDER BY distance LIMIT k` and supports prepared parameters, partitioning, transaction deltas, visible native heap re-ranking, and the `NO_VECTOR_INDEX` hint for comparing approximate results with exact scans. `EXPLAIN ANALYZE` reports actual work. `information_schema.WB_VECTOR_INDEXES` exposes training, list occupancy, and query counters. [Targeted rebuild](vector-indexes.md#rebuilding-a-vector-index) replaces an index or one physical leaf.
 - [Hybrid search](hybrid-search.md) supports SQL RRF and weighted RRF for two to eight independently ordered inputs, with typed composite identities, relational output, prepared parameters, and per-branch score explanations. The guide includes Python examples for retrieval, reranking, and evidence lookup.
 
 ## 4. Query Optimization and Execution
@@ -119,7 +118,7 @@ a conservative proof that the query implies the predicate; hints cannot bypass i
 - Eligible integer equality joins in multi-table UPDATE and DELETE use a bounded, statement-local lookup over visible rows. The executor preserves source order, rechecks ON and WHERE, and retains target deduplication and locking.
 - Repeated small index ranges can reuse visible inner rows within a statement. Each outer row still evaluates its residual predicates. Uncorrelated single-column integer `NOT IN` can use a compact membership set in Apply, preserving empty-set and NULL semantics.
 - Sort, Top-N, Hash Aggregate, Hash Join, DISTINCT, window, and CTE operators support budget-bounded in-memory execution with disk spill.
-- `WB_VECTORIZED=off|on|auto` selects scalar or typed/vector kernels inside the same batch operator graph; `off` does not force the legacy row executor. The row-wise evaluator remains the semantic oracle, and expressions unsupported by compiled kernels use the scalar lane before consuming input.
+- `WB_VECTORIZED=off|on|auto` selects scalar or typed/vector kernels inside the same batch operator graph; `off` does not force the legacy row executor. Expressions without a compiled kernel use scalar evaluation.
 - Parallel scan, join, aggregation, window, and sort operators use a unified statement context to propagate parameters, session semantics, cancellation, timeouts, memory budgets, and EXPLAIN ANALYZE metrics.
 - Auto-parameterization, prepared plans, the plan cache, the statement cache, and CTE/view/routine caches all carry schema/session invalidation conditions. Compiled single-table and unique-lookup operators reuse column decode plans, projection/filter programs, and the prepared-text cache; range aggregation can accumulate directly inside the batched index-read visitor, falling back to the general physical plan when a proven shape does not hold. Physical plans never take live RSS, cache hit rates, or concurrent load as input, guaranteeing stable plans for identical semantic inputs.
 - MySQL table-level index hints and `/*+ ... */` hints for scans, joins, parallelism, timeouts, SELECT INTO, and HNSW/IVF are supported; see [`hints.md`](hints.md) for details.
@@ -127,7 +126,7 @@ a conservative proof that the query implies the predicate; hints cannot bypass i
 ## 5. Transactions, Storage, and Memory
 
 - The default isolation level is READ COMMITTED; REPEATABLE READ implements snapshot isolation, and READ UNCOMMITTED and SERIALIZABLE are also available.
-- Row versions are managed by the heap MVCC header. Index-only scans look back at the heap header, and a B-tree leaf's `page_max_trx_id` can short-circuit visibility checks when safe; the project no longer has visibility-map files.
+- Row versions are managed by the heap MVCC header. Index-only scans look back at the heap header, and a B-tree leaf's `page_max_trx_id` can short-circuit visibility checks when safe.
 - WAL, group commit, checkpoints, dirty page flushing, redo crash recovery, segmented undo, SAVEPOINT, row locks, and deadlock detection form the transaction durability pipeline.
 - SERIALIZABLE uses table-level shared locks to provide range no-insert semantics; RR intentionally uses MVCC snapshots and heap-row/unique-key locks instead of InnoDB gap/next-key locks to avoid range-lock contention, insert blocking, and the associated deadlock patterns. See [MVCC and locking](mvcc-and-locking.md#snapshot-lifecycle-and-isolation-levels) for the design and semantic boundaries.
 - XA supports START/END/PREPARE/COMMIT/ROLLBACK/RECOVER with crash recovery; JOIN/RESUME/SUSPEND are not supported.
@@ -144,12 +143,13 @@ Memory diagnostics entry points are `SHOW WB MEMORY`, `SHOW WB MEMORY SESSIONS`,
 - `caching_sha2_password`, `mysql_native_password`, and `sha256_password` are supported. TLS is advertised by default; temporary self-signed certificates, explicit certificates, or mTLS account constraints can be used.
 - TLS 1.3 supports hybrid post-quantum `X25519MLKEM768` key exchange with capable clients, including Connector/J on a supporting JSSE runtime. Classical TLS 1.2/1.3 clients remain compatible; certificate signatures remain a separate capability. See [TLS configuration](configuration.md#tls).
 - Prepared statements support parameter metadata, binary values, read-only server-side cursors, and optional result-set metadata; SQL-level PREPARE/EXECUTE is also available.
-- `init_connect` runs after successful authentication on every new connection: multiple statements execute in order, session side effects are preserved, and result sets are discarded; `CONNECTION_ADMIN`, `SUPER`, and password-expired accounts skip it. See [startup configuration](configuration.md).
+- `init_connect` runs after authentication for eligible connections. Multiple statements execute in order, session side effects are preserved, and result sets are discarded; `CONNECTION_ADMIN`, `SUPER`, and password-expired accounts skip it. See [startup configuration](configuration.md).
 - Account management covers CREATE/ALTER/DROP/RENAME USER, password rotation and history, failed-login policies, `max_user_connections`, and the validate_password component. Forgotten root credentials can be replaced with the [offline recovery command](password-recovery.md), subject to local ownership and replication admission checks.
 - The privilege model covers static/dynamic privileges, roles and role closures, default/mandatory roles, column-level grants, DEFINER/INVOKER security contexts, and INFORMATION_SCHEMA row-level filtering.
-- `SET GLOBAL|SESSION|PERSIST|PERSIST_ONLY`, `RESET PERSIST`, and `mysqld-auto.cnf` are wired up; session bits relevant to semantics or plans are folded into the corresponding cache keys.
+- Use `SET GLOBAL` or `SET SESSION` for runtime changes and `SET PERSIST`, `SET PERSIST_ONLY` or `RESET PERSIST` to manage settings in `mysqld-auto.cnf`. See [configuration precedence](configuration.md#precedence-and-when-settings-take-effect).
 - information_schema, performance_schema, mysql, and sys provide the table surfaces that clients and ORMs commonly use. Tables with runtime data sources return measured data; compatibility tables for unavailable subsystems return empty sets. See [Performance Schema](performance-schema.md) for data sources and field coverage.
 - General/slow/error logs, FILE/TABLE output, SHOW/KILL, SHUTDOWN, RESTART, COM_SHUTDOWN, and a graceful shutdown flow shared with SIGINT/SIGTERM are supported.
+- [Row-level security](row-level-security.md) applies policies to eligible table operations. [REST SQL](rest-api.md) and [MCP](mcp.md) use API keys tied to SQL accounts and their privileges.
 - The MySQL X Protocol, the Document Store API, and the X DevAPI path of MySQL Shell are not supported.
 
 ## 7. Replication
@@ -175,9 +175,9 @@ wodenbase provides online physical backup independent of the replication topolog
 The default features are `tls`, `fast-alloc`, and `zstd-compression`: `fast-alloc` uses the mimalloc global memory allocator, and `zstd-compression` enables zstd protocol compression. The MySQL replica receiver and its client dependencies are included in every build; `tools` adds tool binaries and must be enabled explicitly. To disable `fast-alloc` while keeping TLS and zstd protocol compression, use `--no-default-features --features tls,zstd-compression`.
 
 ```bash
-cargo build
-cargo build --features tools
-cargo build --release
+cargo build --locked
+cargo build --locked --features tools
+cargo build --locked --release
 ```
 
 Deployment planning:

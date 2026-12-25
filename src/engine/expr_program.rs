@@ -1,5 +1,6 @@
 mod borrowed_compare;
 mod column_batch;
+mod concat;
 mod native_arithmetic;
 mod signed_predicate;
 mod unicode_like;
@@ -3757,6 +3758,7 @@ enum IntegerKernel {
 
 #[derive(Debug, Clone, Default)]
 struct BinarySemantics {
+    string_operands: [bool; 2],
     temporal_fsp: [u8; 2],
     left_boolean: bool,
     right_boolean: bool,
@@ -5368,7 +5370,19 @@ fn compile_string_node(expr: &Expr, schema: &InputSchema) -> Result<ExprNode, Co
     if matches!(&node, ExprNode::Column(index) if schema.stored_decimal_columns.contains(index)) {
         return Ok(node);
     }
-    match input_expr_type(expr, schema).kind {
+    let descriptor = input_expr_type(expr, schema);
+    match descriptor.kind {
+        crate::engine::expr_type::ExprTypeKind::String { .. }
+            if descriptor.temporal_string_fsp.is_some() =>
+        {
+            Ok(ExprNode::Function {
+                kernel: FunctionKernel::TemporalString(descriptor.temporal_string_fsp.unwrap()),
+                args: vec![node],
+                collation_id: None,
+                suppress_string_truncation: false,
+                result_coercion: None,
+            })
+        }
         crate::engine::expr_type::ExprTypeKind::Decimal { scale, .. } => Ok(ExprNode::Function {
             kernel: FunctionKernel::DecimalString(scale),
             args: vec![node],
@@ -6607,6 +6621,12 @@ fn compile_node_inner(expr: &Expr, schema: &InputSchema) -> Result<ExprNode, Com
                 op: *op,
                 right: Box::new(rnode),
                 semantics: BinarySemantics {
+                    string_operands: [left.as_ref(), right.as_ref()].map(|operand| {
+                        matches!(
+                            input_expr_type(operand, schema).kind,
+                            crate::engine::expr_type::ExprTypeKind::String { .. }
+                        )
+                    }),
                     temporal_fsp: [left.as_ref(), right.as_ref()].map(|operand| {
                         match input_expr_type(operand, schema).kind {
                             crate::engine::expr_type::ExprTypeKind::Temporal { fsp, .. } => fsp,
@@ -7383,6 +7403,15 @@ fn compile_node_inner(expr: &Expr, schema: &InputSchema) -> Result<ExprNode, Com
             else {
                 return Err(CompileError::Unsupported);
             };
+            // Unbounded CHAR preserves canonical JSON octets. Width,
+            // charset conversion and computed sources keep their existing
+            // evaluators and diagnostics.
+            if name.eq_ignore_ascii_case("CAST")
+                && matches!(args.as_slice(), [Expr::Identifier(_) | Expr::CompoundIdentifier(_), Expr::Literal(Literal::String(target))] if target.eq_ignore_ascii_case("CHAR"))
+                && input_expr_result_type(&args[0], schema) == ColumnType::Json
+            {
+                kernel = FunctionKernel::JsonCharCast;
+            }
             if matches!(kernel, FunctionKernel::Ord) {
                 let charset = args.first().and_then(|arg| {
                     let explicit = match arg {
@@ -8580,14 +8609,18 @@ fn eval_binary_node(
             match op {
                 BinaryOp::Xor => crate::engine::expr::eval_logical_xor(l.as_value(), r.as_value()),
                 BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => {
-                    let left_temporal = crate::engine::expr::temporal_arithmetic_operand(
-                        l.as_value(),
-                        semantics.temporal_fsp[0],
-                    );
-                    let right_temporal = crate::engine::expr::temporal_arithmetic_operand(
-                        r.as_value(),
-                        semantics.temporal_fsp[1],
-                    );
+                    let temporal = |value: &Value, index: usize| {
+                        if semantics.string_operands[index] {
+                            crate::engine::expr::temporal_string_arithmetic_operand(value)
+                        } else {
+                            crate::engine::expr::temporal_arithmetic_operand(
+                                value,
+                                semantics.temporal_fsp[index],
+                            )
+                        }
+                    };
+                    let left_temporal = temporal(l.as_value(), 0);
+                    let right_temporal = temporal(r.as_value(), 1);
                     let left_value = left_temporal.as_ref().unwrap_or(l.as_value());
                     let right_value = right_temporal.as_ref().unwrap_or(r.as_value());
                     let field_operand = |node: &ExprNode, value: &Value| {
@@ -9580,12 +9613,27 @@ impl FunctionKernel {
             FunctionKernel::Substring => eval_substring_kernel(args, row, scratch),
             FunctionKernel::Left => eval_left_kernel(args, row, scratch),
             FunctionKernel::Right => eval_right_kernel(args, row, scratch),
-            FunctionKernel::Concat => eval_concat_kernel(args, row, scratch),
-            FunctionKernel::ConcatWs => eval_concat_ws_kernel(args, row, scratch),
+            FunctionKernel::JsonCharCast => {
+                let input = args[0].eval_ref(row, scratch)?;
+                match input.as_value() {
+                    Value::Null => Ok(Value::Null),
+                    Value::Json(bytes) => {
+                        let text = crate::engine::json::to_text(bytes);
+                        if crate::engine::expr::connection_charset() == "binary" {
+                            Ok(Value::Bytes(text.into_bytes()))
+                        } else {
+                            Ok(Value::String(text))
+                        }
+                    }
+                    _ => eval_legacy_by_name("CAST", args, row, scratch, None),
+                }
+            }
+            FunctionKernel::Concat | FunctionKernel::ConcatWs => {
+                concat::materialize(self, args, row, scratch)
+            }
             FunctionKernel::Crc32 => {
                 expect_len("CRC32", args, 1)?;
-                let value = args[0].eval_ref(row, scratch)?;
-                Ok(crate::engine::expr::crc32_value(value.as_value()))
+                concat::crc32(&args[0], row, scratch)
             }
             FunctionKernel::Hex => {
                 expect_len("HEX", args, 1)?;
@@ -9950,92 +9998,6 @@ fn optional_fsp_arg(
     }
 }
 
-fn eval_concat_kernel(
-    args: &[ExprNode],
-    row: &dyn RowSource,
-    scratch: &mut EvalScratch,
-) -> Result<Value, QueryError> {
-    if args.is_empty() {
-        return Err(error(
-            crate::error::catalog::ER_WRONG_PARAMCOUNT_TO_NATIVE_FCT,
-            "Incorrect parameter count in the call to native function 'CONCAT'",
-        ));
-    }
-    let mut out = Vec::new();
-    let mut binary_result = false;
-    for arg in args {
-        let value = arg.eval_ref(row, scratch)?;
-        let value = value.as_value();
-        if matches!(value, Value::Null) {
-            return Ok(Value::Null);
-        }
-        binary_result |= matches!(value, Value::Bytes(_) | Value::Geometry(_));
-        let part = crate::engine::expr::value_bytes_ref(value);
-        if crate::engine::expr::string_result_exceeds_packet(
-            "concat",
-            (out.len() + part.len()) as u64,
-        ) {
-            return Ok(Value::Null);
-        }
-        out.extend_from_slice(&part);
-    }
-    if binary_result {
-        Ok(Value::Bytes(out))
-    } else {
-        Ok(concat_utf8_value(out))
-    }
-}
-
-fn eval_concat_ws_kernel(
-    args: &[ExprNode],
-    row: &dyn RowSource,
-    scratch: &mut EvalScratch,
-) -> Result<Value, QueryError> {
-    if args.len() < 2 {
-        return Err(error(
-            crate::error::catalog::ER_WRONG_PARAMCOUNT_TO_NATIVE_FCT,
-            "Incorrect parameter count in the call to native function 'CONCAT_WS'",
-        ));
-    }
-    let sep = args[0].eval_ref(row, scratch)?;
-    let sep = sep.as_value();
-    if matches!(sep, Value::Null) {
-        return Ok(Value::Null);
-    }
-    // Borrow source values and their octets; only formatted values and the
-    // final concatenation need owned storage.
-    let mut binary_result = matches!(sep, Value::Bytes(_) | Value::Geometry(_));
-    let sep = crate::engine::expr::value_bytes_ref(sep);
-    let mut out = Vec::new();
-    let mut first = true;
-    for arg in &args[1..] {
-        let value = arg.eval_ref(row, scratch)?;
-        let value = value.as_value();
-        if matches!(value, Value::Null) {
-            continue;
-        }
-        binary_result |= matches!(value, Value::Bytes(_) | Value::Geometry(_));
-        let part = crate::engine::expr::value_bytes_ref(value);
-        let added = part.len() + if first { 0 } else { sep.len() };
-        if crate::engine::expr::string_result_exceeds_packet(
-            "concat_ws",
-            (out.len() + added) as u64,
-        ) {
-            return Ok(Value::Null);
-        }
-        if !first {
-            out.extend_from_slice(&sep);
-        }
-        out.extend_from_slice(&part);
-        first = false;
-    }
-    if binary_result {
-        Ok(Value::Bytes(out))
-    } else {
-        Ok(concat_utf8_value(out))
-    }
-}
-
 fn concat_utf8_value(bytes: Vec<u8>) -> Value {
     match String::from_utf8(bytes) {
         Ok(text) => Value::String(text),
@@ -10168,7 +10130,33 @@ fn eval_json_extract(
         ));
     }
     let mut values = smallvec::SmallVec::<[ValueRef<'_>; 4]>::with_capacity(args.len());
-    for arg in args {
+    // Keep the original eager argument order. Evaluate the child exactly
+    // once, even when its value requires the ordinary text round trip.
+    let document = match &args[0] {
+        ExprNode::Function {
+            kernel: FunctionKernel::JsonUnquote,
+            args: inner,
+            collation_id,
+            suppress_string_truncation: false,
+            result_coercion: None,
+        } if inner.len() == 1 => {
+            let value = crate::engine::expr::with_compare_collation(*collation_id, || {
+                inner[0].eval_ref(row, scratch)
+            })?;
+            match value.as_value() {
+                Value::Json(bytes)
+                    if crate::engine::json::JsonbRef::new(bytes)
+                        .is_ok_and(|node| node.survives_unquote_and_parse()) =>
+                {
+                    value
+                }
+                other => ValueRef::Owned(crate::engine::expr::json_unquote_value(other)?),
+            }
+        }
+        other => other.eval_ref(row, scratch)?,
+    };
+    values.push(document);
+    for arg in &args[1..] {
         values.push(arg.eval_ref(row, scratch)?);
     }
     let paths = values[1..]
@@ -10191,6 +10179,32 @@ fn eval_legacy_by_name(
     scratch: &mut EvalScratch,
     source_collation: Option<u16>,
 ) -> Result<Value, QueryError> {
+    // A constant or parameter and a direct text field have no argument
+    // side effects. Borrow their bytes and use the already bound collation.
+    // Binary inputs and non-text coercions retain the scalar implementation.
+    if name == "FIND_IN_SET" && source_collation.is_none() {
+        if let [needle @ (ExprNode::Const(_) | ExprNode::Placeholder(_)), list @ ExprNode::Column(_)] =
+            args
+        {
+            let needle = needle.eval_ref(row, scratch)?;
+            let list = list.eval_ref(row, scratch)?;
+            if let Some(text) = crate::types::value_str(list.as_value()) {
+                let mut buffer = itoa::Buffer::new();
+                let needle = match needle.as_value() {
+                    Value::Int(n) => Some(buffer.format(*n) as &str),
+                    Value::UInt(n) => Some(buffer.format(*n) as &str),
+                    value => crate::types::value_str(value),
+                };
+                if let Some(needle) = needle {
+                    return Ok(Value::Int(crate::engine::expr::find_in_set_text(
+                        needle,
+                        text,
+                        crate::engine::expr::current_compare_collation_id(),
+                    ) as i64));
+                }
+            }
+        }
+    }
     // These kernels consume a single value and never inspect argument syntax.
     // Keep arity errors and collation wrappers on the original path.
     if let ([arg], None) = (args, source_collation) {
@@ -12394,6 +12408,68 @@ mod legacy_escape_tests {
     }
 
     #[test]
+    fn crc32_streams_canonical_json_and_mixed_octets() {
+        let columns = [
+            ("sep", ColumnType::Blob),
+            ("a", ColumnType::VarString),
+            ("b", ColumnType::Blob),
+            ("doc", ColumnType::Json),
+        ];
+        let large = serde_json::json!({
+            "x": "a".repeat(16385),
+            "中": "🙂\n\u{0}\\\"".repeat(2049),
+            "arr": [null, true, -123, 2.25, u64::MAX],
+        });
+        let json = Value::Json(crate::engine::json::from_serde(&large));
+        for sql in [
+            "CAST(doc AS CHAR)",
+            "CRC32(doc)",
+            "CRC32(CAST(doc AS CHAR))",
+            "CRC32(CAST(doc AS CHAR(3)))",
+            "CRC32(CONCAT(a, doc, b, CAST(doc AS CHAR)))",
+            "CRC32(CONCAT_WS(sep, a, NULL, CAST(doc AS CHAR), b, doc))",
+            "CRC32(CONCAT_WS(sep, NULL, a, NULL))",
+            "CRC32(CONCAT_WS(sep, a, CAST(doc AS CHAR(3)), b))",
+        ] {
+            let expr = crate::parser::parse_expr_fragment(sql).unwrap();
+            for sep in [
+                Value::Null,
+                Value::Bytes(vec![]),
+                Value::Bytes(vec![0xff, 0]),
+            ] {
+                for a in [
+                    Value::Null,
+                    Value::String(String::new()),
+                    Value::String("🌳".into()),
+                ] {
+                    for doc in [Value::Null, json.clone()] {
+                        let program = assert_parity(
+                            &expr,
+                            &columns,
+                            vec![
+                                sep.clone(),
+                                a.clone(),
+                                Value::Bytes(vec![0, 0xc3, 0xff]),
+                                doc,
+                            ],
+                        );
+                        assert!(!program.capability().legacy_escape);
+                        if sql == "CAST(doc AS CHAR)" {
+                            assert!(matches!(
+                                program.root,
+                                ExprNode::Function {
+                                    kernel: FunctionKernel::JsonCharCast,
+                                    ..
+                                }
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn crc32_compiles_value_operands_and_matches_legacy() {
         for (ty, values) in [
             (
@@ -13316,6 +13392,47 @@ mod legacy_escape_tests {
             name: name.into(),
             args,
             distinct: false,
+        }
+    }
+
+    #[test]
+    fn json_extract_after_unquote_preserves_text_parse_semantics() {
+        use crate::engine::json;
+        let mut docs = vec![Value::Null, Value::Bytes(vec![0xff])];
+        for text in [
+            r#"[{"a":-0.0,"b":10.25,"v":"\u4e2d"},null,true,4294967296]"#,
+            "[]",
+            "{}",
+            "null",
+            r#""[1,2]""#,
+            r#""bad""#,
+            r#"{"items":[]}"#,
+        ] {
+            docs.push(Value::Json(json::parse_text(text, 1, "test").unwrap()));
+        }
+        for scalar in [
+            Value::Int(i64::MAX),
+            Value::UInt(1),
+            Value::UInt(u64::MAX),
+            Value::DecimalCompact(125, 2),
+            Value::Time(1234567),
+            Value::Double(0.1),
+        ] {
+            docs.push(Value::Json(json::build_array(&[json::scalar_from_value(
+                &scalar,
+            )])));
+        }
+        for path in ["$", "$[*]", "$[0]", "$.items", "$.bad["] {
+            let expr = func(
+                "JSON_EXTRACT",
+                vec![
+                    func("JSON_UNQUOTE", vec![Expr::Identifier("doc".into())]),
+                    Expr::Literal(Literal::String(path.into())),
+                ],
+            );
+            for doc in &docs {
+                assert_parity(&expr, &[("doc", ColumnType::Json)], vec![doc.clone()]);
+            }
         }
     }
 

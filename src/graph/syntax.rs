@@ -125,23 +125,15 @@ pub(crate) fn valid_seed_select(query: &crate::parser::Select) -> bool {
 }
 
 fn parse_error(sql: &str, offset: usize, message: impl Into<String>) -> ParseError {
-    let before = &sql[..offset];
-    ParseError {
-        message: message.into(),
-        span: crate::parser::Span {
+    ParseError::new(
+        sql,
+        crate::parser::Span {
             start: offset,
             end: offset,
         },
-        line: before.bytes().filter(|c| *c == b'\n').count() + 1,
-        column: before
-            .rsplit('\n')
-            .next()
-            .unwrap_or_default()
-            .chars()
-            .count()
-            + 1,
-        ..ParseError::at_zero("")
-    }
+        message,
+        Vec::new(),
+    )
 }
 
 fn lex(sql: &str) -> Result<Vec<(usize, Token)>> {

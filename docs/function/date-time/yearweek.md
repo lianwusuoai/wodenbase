@@ -35,6 +35,10 @@ Result:
 
 ## Notes
 
+- Year zero uses MySQL's calendar day numbering: `YEARWEEK('0000-01-01')`
+  returns 1. As in MySQL, a mode that carries this date into year -1 exposes
+  the unsigned 32-bit encoding (mode 1 returns 4294967248).
+
 - See [temporal inputs and precision](README.md#temporal-inputs-and-precision) for SQL mode, input conversion, fractional seconds, and range diagnostics.
 
 - See [week modes](README.md#week-modes) for the first-day/first-week rules and cross-year behavior.

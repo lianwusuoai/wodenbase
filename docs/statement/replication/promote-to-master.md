@@ -18,16 +18,18 @@ Promotes a standalone node, or a native replica that has caught up and is safely
 ## Behavior, Prerequisites, and Limitations
 
 - A standalone node accepts only a bare PROMOTE; a replica must provide planned-switch parameters or an explicit FORCE FENCED.
-- Planned mode is the lossless path: it validates that the source is frozen, the token, timeline freshness, the durable applied LSN, and pending undo; WAIT ranges over 1..3600.
-- FORCE FENCED is the last-resort path for an isolated old master; it may lose data beyond durable_applied_lsn and is intended only when the old master's isolation has been externally confirmed.
-- Active snapshots or pending replication transactions block the role switch.
+- Planned mode checks the replica's cached source freeze flag, token hash, fence LSN, progress timestamp and durable-applied position. WAIT accepts 1 through 3600 seconds. Coordinate one candidate externally. The token does not grant exclusive ownership.
+- After a new base backup, verify incremental replay before either form of replica promotion. See the [switchover checks](../../native-replication.md#planned-switchover).
+- Use `FORCE FENCED` only after externally isolating the old master. Unreplicated changes can be lost.
+- Active read snapshots block promotion. The engine stops the receiver, applies the remaining local WAL and rolls back unfinished source transactions while preserving prepared XA branches. Apply or rollback errors can block promotion.
+- A failed promotion can leave the receiver stopped, including when the sequence epoch check fails. Inspect `Role`, `Receiver_Running` and `Last_Status` before retrying.
 - The epoch suffix must be the final token, written `SEQUENCE_SYNC_EPOCH=N` without spaces around `=`.
 - When sequence synchronization uses `remote_apply`, append the operator-confirmed current `SEQUENCE_SYNC_EPOCH=N` after the other parameters. Missing or mismatched epochs return 50030 (`WB_ER_ROLE_CHANGE_BLOCKED`). The supplied epoch must be a positive integer and match the persisted configuration even if the local policy does not require remote_apply.
 - A promoted replica may have no eligible remote candidate left; new strict reservation windows then fail until a replacement candidate is configured and caught up. External fencing and retained configuration epochs remain operational requirements. See [CHANGE WB SEQUENCE SYNC TO](change-wb-sequence-sync.md).
 
 ## Privileges, Results, and Operational Details
 
-Requires SYSTEM_VARIABLES_ADMIN. Planned inputs come from STOP MASTER WRITES on the old master: use its returned Fence_LSN, Timeline_ID and Fence_Token, wait for the replica's Durable_Applied_LSN, and use the fresh token before its source-frozen proof expires. A requested WAIT is 1..3600 seconds. Role transition failure must be inspected before reopening writes; a partially pending promotion cannot be bypassed by endpoint changes.
+Requires SYSTEM_VARIABLES_ADMIN. Record the timeline and use the fence LSN and token from the same successful STOP. Wait for `Durable_Applied_LSN` to reach that LSN. Discard the token if the old master resumes writes. A pending promotion must finish before changing endpoints.
 
 FORCE FENCED asserts external isolation and can lose unreplicated data. It provides neither consensus election nor MySQL downstream GTID/file continuity. The optional sequence epoch is the retained reservation-config epoch, not Role Epoch. See [full planned procedure](../../native-replication.md#planned-switchover).
 

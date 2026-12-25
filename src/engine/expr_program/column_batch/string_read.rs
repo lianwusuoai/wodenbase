@@ -6,6 +6,7 @@ use super::*;
 pub(super) enum Text<'a> {
     Literal(&'a str),
     Parameter(usize),
+    SetInteger(i128),
 }
 impl<'a> Text<'a> {
     fn value(value: &'a Value) -> Option<Self> {
@@ -37,6 +38,7 @@ impl<'a> Text<'a> {
     pub(super) fn with<T>(&self, f: impl FnOnce(&str) -> Option<T>) -> Option<T> {
         match self {
             Self::Literal(s) => f(s),
+            Self::SetInteger(n) => f(&n.to_string()),
             Self::Parameter(i) => crate::engine::params::with_current_param(*i, |v| match v? {
                 Value::String(s) => f(s),
                 Value::SmallString(s) => f(std::str::from_utf8(s).ok()?),
@@ -391,7 +393,21 @@ impl<'a> StringRead<'a> {
         {
             return Some(Self::FindSet {
                 input: &args[1],
-                needle: Text::node(&args[0])?,
+                // FIND_IN_SET compares the decimal text of an integer
+                // needle. Convert it once per batch and borrow every list.
+                needle: match &args[0] {
+                    ExprNode::Const(Value::Int(n)) => Text::SetInteger(i128::from(*n)),
+                    ExprNode::Const(Value::UInt(n)) => Text::SetInteger(i128::from(*n)),
+                    ExprNode::Placeholder(i) => {
+                        crate::engine::params::with_current_param(*i, |v| match v {
+                            Some(Value::Int(n)) => Some(Text::SetInteger(i128::from(*n))),
+                            Some(Value::UInt(n)) => Some(Text::SetInteger(i128::from(*n))),
+                            _ => None,
+                        })
+                        .or_else(|| Text::node(&args[0]))?
+                    }
+                    other => Text::node(other)?,
+                },
                 collation: match &args[1] {
                     ExprNode::Column(i) => schema.fields().get(*i)?.source.collation_id,
                     _ => None,

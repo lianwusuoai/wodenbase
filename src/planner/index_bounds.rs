@@ -43,6 +43,45 @@ pub(crate) fn equality_fixes_order_value(
     }
     super::index_in_lookup_preserves_comparison(target, std::slice::from_ref(value))
 }
+
+/// Match the remaining index order after removing columns fixed by equality.
+/// Callers resolve ORDER BY expressions and filter constants in their own scope.
+pub(crate) fn covers_order_by<'a>(
+    table: &TableSchema,
+    index: &IndexSchema,
+    mut equalities: HashMap<String, ConstraintValue>,
+    order_columns: impl Iterator<Item = Option<&'a str>>,
+) -> bool {
+    equalities.retain(|column, value| equality_fixes_order_value(table, column, value));
+    let mut remaining = index
+        .columns
+        .iter()
+        .enumerate()
+        .filter(|(_, name)| !equalities.contains_key(&normalize_expr_column(name)));
+    for column in order_columns {
+        let Some(column) = column else {
+            return false;
+        };
+        let column = normalize_expr_column(column);
+        if equalities.contains_key(&column) {
+            continue;
+        }
+        let Some((pos, name)) = remaining.next() else {
+            return false;
+        };
+        if !name.eq_ignore_ascii_case(&column)
+            || index.column_prefix_len(pos).is_some()
+            || !table
+                .columns
+                .iter()
+                .any(|c| c.name.eq_ignore_ascii_case(&column))
+        {
+            return false;
+        }
+    }
+    true
+}
+
 /// Whether a known operand stays in DECIMAL's exact comparison domain.
 /// None denotes an unbound template parameter, not proof of a safe key.
 pub(super) fn exact_decimal_comparison(
@@ -622,7 +661,7 @@ impl CalendarDayBounds<'_> {
     /// The index orders tagged and zero values below the calendar lane.
     /// Return disjoint inputs for Index Merge so both lanes reach the
     /// residual, including values that may produce warnings.
-    pub(super) fn btree_split(self) -> Option<(Expr, Expr)> {
+    pub(crate) fn btree_split(self) -> Option<(Expr, Expr)> {
         let (low, inclusive) = self.low?;
         let min_calendar = match &low {
             Value::Date(_) => Value::Date(MIN_CALENDAR_DAY),
@@ -661,6 +700,41 @@ impl CalendarDayBounds<'_> {
     }
 }
 
+// Formatting to seconds truncates, including before the Unix epoch.
+// Only typed, whole-second constants can define this exact bucket without
+// depending on a lexical collation or capturing a prepared parameter.
+pub(super) fn typed_calendar_second(expr: &Expr) -> Option<i64> {
+    use crate::parser::Literal;
+    let micros = match expr {
+        Expr::BoundValue(Value::DateTime(us)) => *us,
+        Expr::Function {
+            name,
+            args,
+            distinct: false,
+        } if name.eq_ignore_ascii_case("STR_TO_DATE") => {
+            let [Expr::Literal(Literal::String(text)), Expr::Literal(Literal::String(fmt))] =
+                args.as_slice()
+            else {
+                return None;
+            };
+            if fmt != "%Y-%m-%d %H:%i:%s" || text.len() != 19 {
+                return None;
+            }
+            let dt = crate::engine::expr::parse_datetime_text_fast(text)?;
+            let micros = dt.and_utc().timestamp_micros();
+            if crate::engine::expr::str_to_date_native(text, fmt)? != Value::DateTime(micros) {
+                return None;
+            }
+            micros
+        }
+        _ => return None,
+    };
+    (micros % 1_000_000 == 0
+        && (crate::types::MIN_DATETIME_MICROS..=crate::types::MAX_DATETIME_MICROS)
+            .contains(&micros))
+    .then_some(micros)
+}
+
 /// Produce necessary bounds for the valid calendar lane. The caller must
 /// retain the original predicate and allow special temporal values through.
 pub(crate) fn calendar_day_bounds<'a>(
@@ -687,12 +761,17 @@ pub(crate) fn calendar_day_bounds<'a>(
         else {
             return None;
         };
-        let (column, formatted) = match args.as_slice() {
-            [column] if name.eq_ignore_ascii_case("DATE") => (column, false),
+        let (column, formatted, second) = match args.as_slice() {
+            [column] if name.eq_ignore_ascii_case("DATE") => (column, false, false),
             [column, Expr::Literal(Literal::String(format))]
                 if name.eq_ignore_ascii_case("DATE_FORMAT") && format == "%Y-%m-%d" =>
             {
-                (column, true)
+                (column, true, false)
+            }
+            [column, Expr::Literal(Literal::String(format))]
+                if name.eq_ignore_ascii_case("DATE_FORMAT") && format == "%Y-%m-%d %H:%i:%s" =>
+            {
+                (column, true, true)
             }
             _ => return None,
         };
@@ -700,39 +779,51 @@ pub(crate) fn calendar_day_bounds<'a>(
         // in that scan's schema; synthetic relations do not enumerate these
         // storage access paths.
         let column = &table.columns[table.column_index(expr_column_name(column)?).ok()?];
-        let day = typed_calendar_day(bound).or_else(|| {
-            let Expr::Literal(Literal::String(text)) = bound else {
+        let (first, last, zero) = if second {
+            if !matches!(column.data_type, DataTypeKind::DateTime { .. }) {
                 return None;
-            };
-            if formatted {
-                let collation = crate::engine::expr::aggregate_expr_collations(
-                    [function, bound].into_iter(),
-                    table,
-                    "comparison",
-                )
-                .ok()?
-                .unwrap_or_else(crate::engine::expr::connection_collation_id);
-                if !crate::charset::resolve_collation_id(collation)?.binary {
+            }
+            let start = typed_calendar_second(bound)?;
+            (
+                Value::DateTime(start),
+                Value::DateTime(start + 999_999),
+                Value::DateTime(crate::types::ZERO_DATETIME),
+            )
+        } else {
+            let day = typed_calendar_day(bound).or_else(|| {
+                let Expr::Literal(Literal::String(text)) = bound else {
                     return None;
+                };
+                if formatted {
+                    let collation = crate::engine::expr::aggregate_expr_collations(
+                        [function, bound].into_iter(),
+                        table,
+                        "comparison",
+                    )
+                    .ok()?
+                    .unwrap_or_else(crate::engine::expr::connection_collation_id);
+                    if !crate::charset::resolve_collation_id(collation)?.binary {
+                        return None;
+                    }
                 }
+                canonical_calendar_day(text)
+            })?;
+            match column.data_type {
+                DataTypeKind::Date => (
+                    Value::Date(day),
+                    Value::Date(day),
+                    Value::Date(crate::types::ZERO_DATE),
+                ),
+                DataTypeKind::DateTime { .. } => {
+                    let first = i64::from(day) * MICROS_PER_DAY;
+                    (
+                        Value::DateTime(first),
+                        Value::DateTime(first + MICROS_PER_DAY - 1),
+                        Value::DateTime(crate::types::ZERO_DATETIME),
+                    )
+                }
+                _ => return None,
             }
-            canonical_calendar_day(text)
-        })?;
-        let (first, last, zero) = match column.data_type {
-            DataTypeKind::Date => (
-                Value::Date(day),
-                Value::Date(day),
-                Value::Date(crate::types::ZERO_DATE),
-            ),
-            DataTypeKind::DateTime { .. } => {
-                let first = i64::from(day) * MICROS_PER_DAY;
-                (
-                    Value::DateTime(first),
-                    Value::DateTime(first + MICROS_PER_DAY - 1),
-                    Value::DateTime(crate::types::ZERO_DATETIME),
-                )
-            }
-            _ => return None,
         };
         let (low, high) = match op {
             BinaryOp::Eq => (Some((first, true)), Some((last, true))),

@@ -212,7 +212,8 @@ fn explicit_lob_default(
     if insert_strict_mode() {
         return Err(err);
     }
-    crate::engine::api::push_statement_condition(crate::error::ConditionLevel::Warning, &err);
+    let condition = crate::engine::api::DiagnosticInputRow::annotate_error(err.clone());
+    crate::engine::api::push_statement_condition(crate::error::ConditionLevel::Warning, &condition);
     Ok(Some(match &column.data_type {
         DataTypeKind::Json => Value::String("null".into()),
         kind => implicit_default_for_type(kind).expect("TEXT and BLOB have implicit defaults"),
@@ -2326,7 +2327,9 @@ where
                     "Column count doesn't match value count at row {}",
                     row_index + 1
                 ),
-            ));
+            )
+            .with_table(&table.database, &table.name)
+            .with_input_row_number(row_index + 1));
         }
         let simple = !has_generated_target
             && expressions.iter().all(|expr| {
@@ -3503,6 +3506,7 @@ fn apply_insert_duplicate<const TRIGGERS: bool>(
             row.row_id,
             writes,
             Some(compare),
+            TRIGGERS,
             apply,
         )?;
         if let Some(crate::storage::DmlRowImages {

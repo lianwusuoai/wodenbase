@@ -1151,7 +1151,13 @@ mod residual_tests {
     #[test]
     fn filtered_rid_candidates_recheck_local_predicate_and_decline_private_columns() {
         let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
-        let engine = StorageQueryEngine::open(dir.path()).unwrap();
+        // This test controls the repair horizon. A concurrent maintenance pass
+        // can make the nonblocking purge decline and leave the index path disabled.
+        let engine = StorageQueryEngine::open_with_storage_config_without_background_workers(
+            dir.path(),
+            crate::storage::StorageConfig::from_env(),
+        )
+        .unwrap();
         engine
             .execute("CREATE TABLE filtered_rids(k BIGINT,v BIGINT,INDEX by_k(k))")
             .unwrap();
@@ -1165,6 +1171,7 @@ mod residual_tests {
         let db = engine.db_for_tests();
         db.set_undo_retention_ms(0).unwrap();
         db.gc_committed_txn_slots();
+        assert!(!db.has_pending_index_repairs());
         let budget = Arc::new(mem_budget::MemBudget::new(64 << 20));
         mem_budget::with_query_budget(budget.clone(), || {
             for columns in [vec![0, 1], vec![0]] {

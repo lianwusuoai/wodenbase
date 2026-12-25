@@ -1,9 +1,11 @@
 # Windows service
 
-Use the installer included in Windows packages built with service support.
-Older packages, including 1.1.1, do not have the service entry point. Keep
-the script and server from the same build. For a source build, use
-[scripts/install-windows-service.ps1](../scripts/install-windows-service.ps1)
+Run wodenbase as a native Windows service with a dedicated virtual account,
+private configuration and a separate data directory. The installer is
+included in [Windows x64 packages](release-notes-1.1.5.md#downloads) starting
+with version 1.1.2. Keep the script and server from the same build.
+
+For a source build, use [scripts/install-windows-service.ps1](../scripts/install-windows-service.ps1)
 with `-Binary` pointing to the built server.
 
 ## Install

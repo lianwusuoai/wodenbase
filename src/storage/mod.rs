@@ -69,6 +69,7 @@ pub(crate) use core::set_update_delta_enabled_for_test;
 #[cfg(test)]
 pub(crate) use core::source_audit_vector_file;
 pub(crate) use core::DeferredCommit;
+pub(crate) use core::DeleteRecheck;
 pub(crate) use core::DmlIgnoreCoercionGuard;
 pub(crate) use core::ExactIndexVisibility;
 #[cfg(test)]
@@ -130,7 +131,9 @@ pub(crate) use core::{
     QueryBufferStats,
 };
 #[cfg(test)]
-pub(crate) use core::{fk_visited_len, reset_row_migrations_for_test};
+pub(crate) use core::{
+    fk_panic_next_visit_for_test, fk_visited_len, reset_row_migrations_for_test,
+};
 pub(crate) use core::{record_spill_bytes_read, record_spill_bytes_written};
 pub use core::{
     row_migrations_total, update_delta_hits, update_delta_misses, update_in_place_total,

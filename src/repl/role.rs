@@ -374,6 +374,8 @@ mod tests {
         let s = uuid_bytes_to_string(&bytes);
         let parsed = uuid_string_to_bytes(&s).expect("parse");
         assert_eq!(bytes, parsed);
+        assert_eq!(uuid_string_to_bytes(&s.to_uppercase()), Some(bytes));
+        assert_eq!(uuid_string_to_bytes(&s.replace('-', "")), Some(bytes));
     }
 
     #[test]
@@ -381,6 +383,14 @@ mod tests {
         assert!(uuid_string_to_bytes("not-a-uuid").is_none());
         assert!(uuid_string_to_bytes("zz").is_none());
         assert!(uuid_string_to_bytes("").is_none());
+        for invalid in [
+            "001122334-455-6677-8899-aabbccddeeff",
+            "-00112233-4455-6677-8899-aabbccddeeff",
+            "00112233-4455-6677-8899-aabbccddeeff-",
+            "----00112233445566778899aabbccddeeff----",
+        ] {
+            assert!(uuid_string_to_bytes(invalid).is_none(), "{invalid}");
+        }
     }
 
     #[test]

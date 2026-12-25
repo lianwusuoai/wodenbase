@@ -326,3 +326,180 @@ fn wildcard_join_does_not_multiply_conversion_or_division_warnings() {
         assert_eq!(evaluate(&sql), expected, "{sql}");
     }
 }
+
+#[test]
+fn joined_wildcard_keeps_latest_ties_outer_filters_and_offsets() {
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let engine = open_test_engine(dir.path());
+    for sql in [
+        "CREATE TABLE versions(k INT, rev INT, active INT, v INT, unused TEXT, hidden INT INVISIBLE)",
+        "INSERT INTO versions(k,rev,active,v) VALUES
+          (1,1,1,10),(1,2,0,11),(2,1,1,20),(3,1,1,30),(3,1,1,31),
+          (4,NULL,1,40),(NULL,1,1,50),(5,1,1,60),(6,1,0,70)",
+        "CREATE TABLE flags(owner_id INT, enabled INT, label INT)",
+        "INSERT INTO flags VALUES(1,1,1),(2,0,2),(3,1,4),(3,1,5),(3,NULL,6),(6,1,7)",
+    ] {
+        engine.execute(sql).unwrap();
+    }
+    let query = "SELECT d.v, f.label FROM (
+        SELECT x.* FROM (SELECT * FROM versions) x
+        JOIN (SELECT k, MAX(rev) AS latest FROM versions GROUP BY k) g
+          ON x.k=g.k AND x.rev=g.latest
+        ) d LEFT JOIN flags f ON d.k=f.owner_id
+        WHERE d.active=1 AND f.enabled=1";
+    let run = |q: &str| {
+        let QueryResponse::ResultSet(rs) = engine.execute(q).unwrap().materialize().unwrap() else {
+            panic!("{q}")
+        };
+        rs.rows
+    };
+    let ordered = format!("{query} ORDER BY d.v,f.label");
+    assert_eq!(
+        run(&ordered),
+        vec![
+            vec![Value::Int(30), Value::Int(4)],
+            vec![Value::Int(30), Value::Int(5)],
+            vec![Value::Int(31), Value::Int(4)],
+            vec![Value::Int(31), Value::Int(5)]
+        ]
+    );
+    assert_eq!(run(&format!("{ordered} LIMIT 1,2")), run(&ordered)[1..3]);
+    assert_eq!(run(&format!("{query} LIMIT 2,10")).len(), 2);
+    assert_eq!(
+        run(&ordered.replace("f.enabled=1", "f.enabled IS NULL")),
+        vec![
+            vec![Value::Int(30), Value::Int(6)],
+            vec![Value::Int(31), Value::Int(6)],
+            vec![Value::Int(60), Value::Null]
+        ]
+    );
+    assert!(engine.execute(&query.replace("d.v,", "d.hidden,")).is_err());
+
+    let mut session = SessionContext::default();
+    let parameterized = ordered.replace("d.active=1", "d.active=?");
+    engine
+        .execute_with_session(
+            &mut session,
+            &format!("PREPARE pick FROM '{parameterized} LIMIT ?,?'"),
+        )
+        .unwrap();
+    for (enabled, offset, count) in [(1, 1, 2), (0, 0, 5), (1, 0, 9), (1, 4, 1)] {
+        engine
+            .execute_with_session(
+                &mut session,
+                &format!("SET @a={enabled}, @o={offset}, @n={count}"),
+            )
+            .unwrap();
+        let QueryResponse::ResultSet(rs) = engine
+            .execute_with_session(&mut session, "EXECUTE pick USING @a,@o,@n")
+            .unwrap()
+            .materialize()
+            .unwrap()
+        else {
+            panic!()
+        };
+        let expected = if enabled == 0 {
+            vec![
+                vec![Value::Int(11), Value::Int(1)],
+                vec![Value::Int(70), Value::Int(7)],
+            ]
+        } else {
+            run(&ordered).into_iter().skip(offset).take(count).collect()
+        };
+        assert_eq!(rs.rows, expected);
+    }
+}
+
+#[test]
+fn joined_wildcard_on_nullable_side_preserves_unmatched_rows() {
+    let setup = [
+        "CREATE TABLE items(id INT, flag INT, extra TEXT)",
+        "CREATE TABLE keys_src(k INT)",
+        "INSERT INTO items VALUES (1,0,'a'),(2,1,'b'),(3,NULL,'c')",
+        "INSERT INTO keys_src VALUES (1),(1),(3)",
+    ];
+    let sql = "SELECT i.id, d.flag FROM items i LEFT JOIN
+        (SELECT x.* FROM items x JOIN keys_src s ON x.id=s.k) d
+        ON d.id=i.id WHERE d.flag IS NULL ORDER BY i.id";
+    assert_eq!(
+        rows(&setup, sql),
+        vec![
+            vec![Value::Int(2), Value::Null],
+            vec![Value::Int(3), Value::Null]
+        ]
+    );
+    let all = sql.replace(" WHERE d.flag IS NULL", "");
+    assert_eq!(rows(&setup, &all).len(), 4);
+}
+
+#[test]
+fn joined_wildcard_preserves_conversion_warning_multiplicity() {
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let engine = open_test_engine(dir.path());
+    for sql in [
+        "CREATE TABLE input_src(k INT, code CHAR(4), payload TEXT)",
+        "CREATE TABLE matches_src(id INT)",
+        "INSERT INTO input_src VALUES (1,'12x','a'),(2,'0','b'),(3,'bad','c')",
+        "INSERT INTO matches_src VALUES(1),(1),(1),(2)",
+    ] {
+        engine.execute(sql).unwrap();
+    }
+    let mut session = SessionContext::default();
+    let mut read =
+        |sql: &str| support::result_rows(engine.execute_with_session(&mut session, sql).unwrap());
+    let sql = "SELECT d.k FROM (SELECT x.* FROM (SELECT * FROM input_src) x
+        JOIN matches_src m ON x.k=m.id) d WHERE d.code=0";
+    assert_eq!(read(sql), vec![vec![Value::Int(2)]]);
+    let warnings = read("SHOW WARNINGS");
+    assert_eq!(warnings.len(), 3);
+    assert!(warnings
+        .iter()
+        .all(|w| w[1].to_display_string() == "1292" && w[2].to_display_string().contains("12x")));
+
+    // The conversion or division must see every matching row up to
+    // the first false conjunct, including all copies from a fan-out.
+    for (predicate, code, count) in [
+        ("d.code=0 AND d.k=2", "1292", 3),
+        ("d.k=2 AND d.code=0", "1292", 0),
+        ("d.k/0=1 AND d.k=2", "1365", 4),
+        ("d.k=2 AND d.k/0=1", "1365", 1),
+    ] {
+        let result = read(&sql.replace("d.code=0", predicate));
+        let warnings = read("SHOW WARNINGS");
+        assert_eq!(warnings.len(), count, "{predicate}: {warnings:?}");
+        assert!(warnings.iter().all(|w| w[1].to_display_string() == code));
+        if code == "1292" {
+            assert_eq!(result, vec![vec![Value::Int(2)]]);
+        } else {
+            assert!(result.is_empty());
+        }
+    }
+}
+
+#[test]
+fn materialized_join_view_keeps_point_lookup_after_wildcard_pruning() {
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let engine = open_test_engine(dir.path());
+    for sql in [
+        "CREATE TABLE facts(id INT PRIMARY KEY, grp INT, amount INT)",
+        "CREATE TABLE dims(did INT PRIMARY KEY)",
+        "INSERT INTO facts SELECT n, MOD(n,10), n+5 FROM generate_series(1,2000) g(n)",
+        "INSERT INTO dims VALUES (1),(3)",
+        "ANALYZE TABLE facts,dims",
+    ] {
+        engine.execute(sql).unwrap();
+    }
+    for projection in ["f.id,f.amount", "f.*"] {
+        engine
+            .execute(&format!(
+                "CREATE OR REPLACE ALGORITHM=TEMPTABLE VIEW v_fact AS
+            SELECT {projection} FROM facts f JOIN dims m ON f.grp=m.did"
+            ))
+            .unwrap();
+        let query = "SELECT id,amount FROM v_fact WHERE id=123";
+        let rows = |q: &str| support::result_rows(engine.execute(q).unwrap());
+        assert_eq!(rows(query), vec![vec![Value::Int(123), Value::Int(128)]]);
+        let plan = rows(&format!("EXPLAIN ANALYZE {query}"))[0][0].to_display_string();
+        assert!(plan.contains("lookup on f using PRIMARY"), "{plan}");
+    }
+}

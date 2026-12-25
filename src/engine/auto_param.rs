@@ -156,17 +156,21 @@ pub struct AutoParamResult {
 /// the classes are:
 ///   `i` : integer (signed or unsigned)
 ///   `f` : floating point
-///   `d` : exact-decimal
+///   `d`, `X`, `W` : string/compact, 128-bit and wide exact decimals
 ///   `s` : text / bytes
 ///   `n` : NULL
 ///   `t` : temporal (date / datetime / timestamp / time)
 ///   `v` : vector
-///   `?` : anything else
+///   `?` : year, JSON and geometry
 fn param_type_tag(value: &Value) -> u8 {
     match value {
         Value::Int(_) | Value::UInt(_) => b'i',
         Value::Float(_) | Value::Double(_) => b'f',
         Value::Decimal(_) | Value::DecimalCompact(_, _) => b'd',
+        // RLS permits numeric comparisons ahead of the policy. Their plans
+        // must never be shared with the nonnumeric fallback below.
+        Value::Decimal128(..) => b'X',
+        Value::DecimalWide(..) => b'W',
         Value::String(text) if crate::vector::VectorDataType::parse(text).is_some() => {
             b'A' + crate::vector::VectorDataType::parse(text).unwrap() as u8
         }
@@ -174,7 +178,7 @@ fn param_type_tag(value: &Value) -> u8 {
         Value::Null => b'n',
         Value::Date(_) | Value::DateTime(_) | Value::Timestamp(_) | Value::Time(_) => b't',
         Value::Vector(v) => b'v' + v.datatype as u8,
-        _ => b'?',
+        Value::Year(_) | Value::Json(_) | Value::Geometry(_) => b'?',
     }
 }
 
@@ -354,12 +358,12 @@ pub fn auto_parameterize(mode: AutoParameterizeMode, statement: &mut Statement) 
     let mut next_idx = placeholders.next_index();
     match statement {
         Statement::Select(select) => {
-            rewrite_select(select, &mut next_idx, &mut params, &mut cache_sensitive);
+            rewrite_select::<true>(select, &mut next_idx, &mut params, &mut cache_sensitive);
             rewrite_limit_offset(select, &mut next_idx, &mut params);
         }
         Statement::Update(update) if dml => {
             for assignment in &mut update.assignments {
-                rewrite_predicate_expr::<false>(
+                rewrite_predicate_expr::<false, true>(
                     &[],
                     &mut assignment.value,
                     &mut next_idx,
@@ -369,7 +373,7 @@ pub fn auto_parameterize(mode: AutoParameterizeMode, statement: &mut Statement) 
                 try_replace_literal(&mut assignment.value, &mut next_idx, &mut params);
             }
             if let Some(selection) = &mut update.selection {
-                rewrite_predicate_expr::<false>(
+                rewrite_predicate_expr::<false, true>(
                     &[],
                     selection,
                     &mut next_idx,
@@ -379,7 +383,7 @@ pub fn auto_parameterize(mode: AutoParameterizeMode, statement: &mut Statement) 
             }
             for join in &mut update.joins {
                 if let Some(condition) = &mut join.condition {
-                    rewrite_predicate_expr::<false>(
+                    rewrite_predicate_expr::<false, true>(
                         &[],
                         condition,
                         &mut next_idx,
@@ -391,7 +395,7 @@ pub fn auto_parameterize(mode: AutoParameterizeMode, statement: &mut Statement) 
         }
         Statement::Delete(delete) if dml => {
             if let Some(selection) = &mut delete.selection {
-                rewrite_predicate_expr::<false>(
+                rewrite_predicate_expr::<false, true>(
                     &[],
                     selection,
                     &mut next_idx,
@@ -401,7 +405,7 @@ pub fn auto_parameterize(mode: AutoParameterizeMode, statement: &mut Statement) 
             }
             for join in &mut delete.joins {
                 if let Some(condition) = &mut join.condition {
-                    rewrite_predicate_expr::<false>(
+                    rewrite_predicate_expr::<false, true>(
                         &[],
                         condition,
                         &mut next_idx,
@@ -446,6 +450,26 @@ pub fn auto_parameterize(mode: AutoParameterizeMode, statement: &mut Statement) 
     }
 }
 
+/// The text scanner has one slot per source literal. Re-run the same
+/// SELECT eligibility and numbering rules without synthetic IN slots so
+/// the caller can prove an exact-arity template against the parser.
+pub(crate) fn exact_text_select_template(
+    mut statement: Statement,
+) -> Option<(Statement, Vec<Value>)> {
+    let mut placeholders = PlaceholderCounter::default();
+    crate::parser::visit::visit_statement(&mut placeholders, &statement);
+    if placeholders.next_index() != 0 {
+        return None;
+    }
+    let Statement::Select(select) = &mut statement else {
+        return None;
+    };
+    let (mut next, mut params, mut sensitive) = (0, Vec::new(), false);
+    rewrite_select::<false>(select, &mut next, &mut params, &mut sensitive);
+    rewrite_limit_offset(select, &mut next, &mut params);
+    (!sensitive && !params.is_empty()).then_some((statement, params))
+}
+
 /// Caller-proven bounded primary ranges may use the prepared execution
 /// vehicle. This does not change the ordinary literal-sensitive planner.
 pub(crate) fn bounded_range_template(statement: &Statement) -> (Statement, Vec<Value>) {
@@ -455,7 +479,13 @@ pub(crate) fn bounded_range_template(statement: &Statement) -> (Statement, Vec<V
         let mut next = 0;
         let mut sensitive = false;
         if let Some(predicate) = &mut select.selection {
-            rewrite_predicate_expr::<false>(&[], predicate, &mut next, &mut params, &mut sensitive);
+            rewrite_predicate_expr::<false, true>(
+                &[],
+                predicate,
+                &mut next,
+                &mut params,
+                &mut sensitive,
+            );
         }
         rewrite_limit_offset(select, &mut next, &mut params);
     }
@@ -754,7 +784,9 @@ fn rewrite_query(
 ) {
     use crate::parser::QueryExpr;
     match query {
-        QueryExpr::Select(select) => rewrite_select(select, next_idx, params, cache_sensitive),
+        QueryExpr::Select(select) => {
+            rewrite_select::<true>(select, next_idx, params, cache_sensitive)
+        }
         QueryExpr::Rrf(rrf) => {
             *cache_sensitive = true;
             for branch in &mut rrf.branches {
@@ -781,14 +813,14 @@ fn walk_max_placeholder(expr: &Expr, max_seen: &mut Option<usize>) {
     *max_seen = counter.0;
 }
 
-fn rewrite_select(
+fn rewrite_select<const PAD_IN: bool>(
     select: &mut Select,
     next_idx: &mut usize,
     params: &mut Vec<Value>,
     cache_sensitive: &mut bool,
 ) {
     if let Some(selection) = &mut select.selection {
-        rewrite_predicate_expr::<true>(&[], selection, next_idx, params, cache_sensitive);
+        rewrite_predicate_expr::<true, PAD_IN>(&[], selection, next_idx, params, cache_sensitive);
     }
     if let Some(having) = &mut select.having {
         let protected: Vec<&Expr> = select.group_by.iter().map(|group| {
@@ -803,11 +835,23 @@ fn rewrite_select(
                 _ => group,
             }
         }).collect();
-        rewrite_predicate_expr::<true>(&protected, having, next_idx, params, cache_sensitive);
+        rewrite_predicate_expr::<true, PAD_IN>(
+            &protected,
+            having,
+            next_idx,
+            params,
+            cache_sensitive,
+        );
     }
     for join in &mut select.joins {
         if let Some(condition) = &mut join.condition {
-            rewrite_predicate_expr::<true>(&[], condition, next_idx, params, cache_sensitive);
+            rewrite_predicate_expr::<true, PAD_IN>(
+                &[],
+                condition,
+                next_idx,
+                params,
+                cache_sensitive,
+            );
         }
     }
     // LIMIT / OFFSET are rewritten by `rewrite_limit_offset` — only at
@@ -858,7 +902,7 @@ fn rewrite_insert(
     }
     if let Some(assignments) = &mut insert.on_duplicate_key_update {
         for assignment in assignments {
-            rewrite_predicate_expr::<false>(
+            rewrite_predicate_expr::<false, true>(
                 &[],
                 &mut assignment.value,
                 next_idx,
@@ -875,7 +919,7 @@ fn rewrite_insert(
 /// safe to parameterize (function calls, LIKE patterns and subqueries).
 /// SELECT keeps planning literals; DML retains the complete literal ordering
 /// required by its lexical template scanner and compiled counter kernels.
-fn rewrite_predicate_expr<const PRESERVE_PLANNING_LITERALS: bool>(
+fn rewrite_predicate_expr<const PRESERVE_PLANNING_LITERALS: bool, const PAD_IN: bool>(
     protected: &[&Expr],
     expr: &mut Expr,
     next_idx: &mut usize,
@@ -919,14 +963,14 @@ fn rewrite_predicate_expr<const PRESERVE_PLANNING_LITERALS: bool>(
         } if PRESERVE_PLANNING_LITERALS => {
             // Boolean operands are predicates themselves. A literal TRUE,
             // FALSE or NULL here must not become a generic parameter either.
-            rewrite_predicate_expr::<PRESERVE_PLANNING_LITERALS>(
+            rewrite_predicate_expr::<PRESERVE_PLANNING_LITERALS, PAD_IN>(
                 protected,
                 left,
                 next_idx,
                 params,
                 cache_sensitive,
             );
-            rewrite_predicate_expr::<PRESERVE_PLANNING_LITERALS>(
+            rewrite_predicate_expr::<PRESERVE_PLANNING_LITERALS, PAD_IN>(
                 protected,
                 right,
                 next_idx,
@@ -957,14 +1001,14 @@ fn rewrite_predicate_expr<const PRESERVE_PLANNING_LITERALS: bool>(
             }
             // Continue descending in case either side is itself a Binary
             // (e.g. `(a = 1) AND (b = 2)`).
-            rewrite_predicate_expr::<PRESERVE_PLANNING_LITERALS>(
+            rewrite_predicate_expr::<PRESERVE_PLANNING_LITERALS, PAD_IN>(
                 protected,
                 left,
                 next_idx,
                 params,
                 cache_sensitive,
             );
-            rewrite_predicate_expr::<PRESERVE_PLANNING_LITERALS>(
+            rewrite_predicate_expr::<PRESERVE_PLANNING_LITERALS, PAD_IN>(
                 protected,
                 right,
                 next_idx,
@@ -973,7 +1017,7 @@ fn rewrite_predicate_expr<const PRESERVE_PLANNING_LITERALS: bool>(
             );
         }
         Expr::Unary { expr, .. } | Expr::IsNull(expr) | Expr::IsNotNull(expr) => {
-            rewrite_predicate_expr::<PRESERVE_PLANNING_LITERALS>(
+            rewrite_predicate_expr::<PRESERVE_PLANNING_LITERALS, PAD_IN>(
                 protected,
                 expr,
                 next_idx,
@@ -991,7 +1035,7 @@ fn rewrite_predicate_expr<const PRESERVE_PLANNING_LITERALS: bool>(
             {
                 return;
             }
-            rewrite_predicate_expr::<PRESERVE_PLANNING_LITERALS>(
+            rewrite_predicate_expr::<PRESERVE_PLANNING_LITERALS, PAD_IN>(
                 protected,
                 expr,
                 next_idx,
@@ -1017,14 +1061,14 @@ fn rewrite_predicate_expr<const PRESERVE_PLANNING_LITERALS: bool>(
             {
                 return;
             }
-            rewrite_predicate_expr::<PRESERVE_PLANNING_LITERALS>(
+            rewrite_predicate_expr::<PRESERVE_PLANNING_LITERALS, PAD_IN>(
                 protected,
                 expr,
                 next_idx,
                 params,
                 cache_sensitive,
             );
-            try_param_in_list(list, next_idx, params);
+            try_param_in_list::<PAD_IN>(list, next_idx, params);
         }
         // Stop at constructs whose literals should not be erased.
         Expr::InSubquery { .. }
@@ -1036,7 +1080,7 @@ fn rewrite_predicate_expr<const PRESERVE_PLANNING_LITERALS: bool>(
         | Expr::Case { .. }
         | Expr::WindowFunction { .. } => {}
         Expr::GroupKeyRef { expr, .. } => {
-            rewrite_predicate_expr::<PRESERVE_PLANNING_LITERALS>(
+            rewrite_predicate_expr::<PRESERVE_PLANNING_LITERALS, PAD_IN>(
                 protected,
                 expr,
                 next_idx,
@@ -1047,7 +1091,7 @@ fn rewrite_predicate_expr<const PRESERVE_PLANNING_LITERALS: bool>(
         Expr::Grouping(_) => {}
         Expr::Tuple(items) => {
             for item in items {
-                rewrite_predicate_expr::<PRESERVE_PLANNING_LITERALS>(
+                rewrite_predicate_expr::<PRESERVE_PLANNING_LITERALS, PAD_IN>(
                     protected,
                     item,
                     next_idx,
@@ -1210,7 +1254,11 @@ const IN_LIST_MAX_PARAM_ITEMS: usize = 64;
 /// so the padding collapses arities 5..=8 etc. onto one plan shape —
 /// without it, ORM-generated lists would mint one plan-cache entry per
 /// distinct arity. Mixed literal / non-literal lists are left untouched.
-fn try_param_in_list(list: &mut Vec<Expr>, next_idx: &mut usize, params: &mut Vec<Value>) {
+fn try_param_in_list<const PAD_IN: bool>(
+    list: &mut Vec<Expr>,
+    next_idx: &mut usize,
+    params: &mut Vec<Value>,
+) {
     if list.is_empty() || list.len() > IN_LIST_MAX_PARAM_ITEMS {
         return;
     }
@@ -1221,7 +1269,11 @@ fn try_param_in_list(list: &mut Vec<Expr>, next_idx: &mut usize, params: &mut Ve
     else {
         return;
     };
-    let padded_len = list.len().next_power_of_two();
+    let padded_len = if PAD_IN {
+        list.len().next_power_of_two()
+    } else {
+        list.len()
+    };
     let last = values.last().cloned();
     for (slot, value) in list.iter_mut().zip(values) {
         params.push(value);

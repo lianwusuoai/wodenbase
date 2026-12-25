@@ -28,6 +28,7 @@ Creates a one-time or recurring scheduled event with its SQL routine body.
 - The EVERY interval must be positive, with no single component exceeding 2147483647; compound units such as `YEAR_MONTH` and `DAY_SECOND` are supported.
 - The routine body supports a single SQL statement as well as `BEGIN … END`, reusing stored program local variables, branches, loops, and exception handling.
 - The event scheduler executes the routine body according to its state; execution privileges are checked as the definer.
+- LAST_EXECUTED records the claimed scheduled occurrence durably before its body starts. If that write fails, the body does not run. A crash does not retry that occurrence; it may leave partial body effects or skip a claimed body. Use application transactions and idempotent operations when required. This is not an exactly-once body guarantee.
 - ON COMPLETION controls whether the definition is kept after a one-time event finishes; with PRESERVE the definition is kept after completion and marked DISABLED.
 - A past AT or an expired recurring ENDS never executes the body during CREATE. NOT PRESERVE returns note 1588 without retaining the event. PRESERVE retains a disabled definition with note 1544. ENDS must be later than STARTS (1543). CURRENT_TIMESTAMP is evaluated at the schedule's time precision.
 

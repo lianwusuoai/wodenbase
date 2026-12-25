@@ -549,3 +549,111 @@ fn ordered_index_distinct_topk_stops_on_distinct_boundary() {
         "unexpected plan: {plan}"
     );
 }
+
+#[test]
+fn topk_left_lookup_matches_full_sort_and_rebound_pages() {
+    use crate::engine::executor::vec::config::{with_vec_mode, VecMode};
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    for sql in [
+        "CREATE TABLE fact (id INT PRIMARY KEY, k INT, ts DATETIME, amount DECIMAL(10,2), label VARCHAR(20), body TEXT, v INT, w INT, x INT, y INT)",
+        "CREATE TABLE dim (k INT UNIQUE, label VARCHAR(20))",
+        "INSERT INTO fact SELECT n, IF(MOD(n,11)=0,NULL,MOD(n,19)), IF(MOD(n,17)=0,NULL,'2025-01-01 01:02:03'), n/10, IF(MOD(n,3)=0,'B','a'), REPEAT('y',100), 1,2,3,4 FROM generate_series(1,1000) g(n)",
+        "INSERT INTO dim SELECT n, CONCAT('row',n) FROM generate_series(1,12) g(n)",
+        "INSERT INTO dim VALUES(NULL,'a'),(NULL,'b')",
+        "ANALYZE TABLE fact", "ANALYZE TABLE dim",
+    ] {
+        engine.execute(sql).unwrap();
+    }
+    let query = "SELECT f.*, d.label AS matched FROM fact f LEFT JOIN dim d ON f.k=d.k WHERE f.v=1 OR f.w<>2 ORDER BY f.ts, f.label DESC, f.id";
+    let (names, full) = columns_and_rows(engine.execute(query).unwrap());
+    assert_eq!(full.len(), 1000);
+    assert!(full.iter().any(|r| r.last() == Some(&Value::Null)));
+    assert!(full.iter().any(|r| r.last() != Some(&Value::Null)));
+    for mode in [VecMode::Off, VecMode::On, VecMode::Auto] {
+        for (offset, limit) in [(0, 1), (3, 9), (30, 0), (0, 50), (997, 6), (1100, 5)] {
+            let (cols, rows) = with_vec_mode(mode, || {
+                columns_and_rows(
+                    engine
+                        .execute(&format!("{query} LIMIT {limit} OFFSET {offset}"))
+                        .unwrap(),
+                )
+            });
+            assert_eq!(cols, names);
+            assert_eq!(
+                rows,
+                full.iter()
+                    .skip(offset)
+                    .take(limit)
+                    .cloned()
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+    let mut session = SessionContext::default();
+    engine
+        .execute_with_session(
+            &mut session,
+            &format!("PREPARE page FROM '{query} LIMIT ?,?'"),
+        )
+        .unwrap();
+    for (offset, limit) in [(1, 3), (15, 30), (0, 0), (4, 2)] {
+        engine
+            .execute_with_session(&mut session, &format!("SET @s={offset}, @n={limit}"))
+            .unwrap();
+        let (_, page) = columns_and_rows(
+            engine
+                .execute_with_session(&mut session, "EXECUTE page USING @s,@n")
+                .unwrap()
+                .materialize()
+                .unwrap(),
+        );
+        assert_eq!(page, full[offset..offset + limit]);
+    }
+}
+
+#[test]
+fn topk_heap_fetch_reuses_read_view_without_a_primary_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    for sql in [
+        "CREATE TABLE logs (seq INT, score INT, label VARCHAR(20), payload TEXT, v INT, w INT, x INT, y INT)",
+        "INSERT INTO logs SELECT n,n,'old',REPEAT('z',500),1,2,3,4 FROM generate_series(1,1000) g(n)",
+        "ANALYZE TABLE logs",
+    ] {
+        engine.execute(sql).unwrap();
+    }
+    let query = "SELECT * FROM logs ORDER BY score DESC LIMIT 3";
+    let plan = explain_analyze_tree(&engine, query);
+    assert!(plan.contains("deferred_sort_rows=3"), "{plan}");
+    let mut reader = SessionContext::default();
+    reader.connection_id = 102;
+    engine
+        .execute_with_session(
+            &mut reader,
+            "SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ",
+        )
+        .unwrap();
+    engine.execute_with_session(&mut reader, "BEGIN").unwrap();
+    let page = |session: &mut SessionContext| {
+        columns_and_rows(
+            engine
+                .execute_with_session(session, query)
+                .unwrap()
+                .materialize()
+                .unwrap(),
+        )
+        .1
+    };
+    let original = page(&mut reader);
+    assert_eq!(original[0][0], Value::Int(1000));
+    engine
+        .execute("UPDATE logs SET score=0,label='new' WHERE seq=1000")
+        .unwrap();
+    engine.execute("DELETE FROM logs WHERE seq=999").unwrap();
+    assert_eq!(page(&mut reader), original);
+    engine
+        .execute_with_session(&mut reader, "ROLLBACK")
+        .unwrap();
+    assert_eq!(page(&mut reader)[0][0], Value::Int(998));
+}

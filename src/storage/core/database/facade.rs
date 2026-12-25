@@ -279,7 +279,11 @@ impl Database {
         context: RecoveryContext,
         runtime_directory: Option<PathBuf>,
     ) -> Result<Self, QueryError> {
+        // Reject incompatible durability settings before recovery can touch
+        // the data directory, and pin the method before any startup sync.
+        let wal_sync_policy = crate::wal::configure_wal_sync_method(config.durability == DurabilityMode::Strict)?;
         crate::backup::validate_restore_startup(&data_dir)?;
+        crate::util::file::prepare_private_data_root(&data_dir).map_err(io_err)?;
         crate::storage::fulltext::tokenizer::validate_defaults()?;
         // Fixtures bypass main.rs, which configures this before opening storage.
         // Match the server's process limits before bootstrap or replica recovery.
@@ -370,7 +374,7 @@ impl Database {
         // Drain each file normally, then finish its device barrier before
         // exposing the database. Existing directories retain normal recovery.
         #[cfg(test)]
-        let fixture_sync = if seeded_test_directory && config.durability == DurabilityMode::Strict {
+        let fixture_sync = if seeded_test_directory && config.durability != DurabilityMode::Memory {
             Some(crate::platform::fs::FixtureSyncBatch::new(&data_dir).map_err(io_err)?)
         } else {
             None
@@ -475,7 +479,8 @@ impl Database {
                 "a WAL-protected source cannot open in memory durability mode",
             ));
         }
-        if let Some(retention) = capture.protected_history_retention_ms()? {
+        let protected_retention = capture.protected_history_retention_ms()?;
+        if let Some(retention) = protected_retention {
             if config.undo_retention != Duration::from_millis(retention) {
                 log_message(format_args!("wodenbase: restoring protected temporal history retention {retention}ms before WAL recovery"));
             }
@@ -538,6 +543,23 @@ impl Database {
                 LogManager::scan_replay_with_mode(&data_dir, context.wal_read_mode())?
             }
         };
+        // WAL replay can restore the persisted system file. Resolve the policy
+        // from that recovered image before filtering undo, checkpointing or
+        // touching the baseline. The SQL registry reuses this exact snapshot.
+        let persisted_variables = std::sync::OnceLock::new();
+        if context.mode == DatabaseOpenMode::ReadWrite
+            && !snapshot_read_only
+            && protected_retention.is_none()
+        {
+            let store = persisted_variables.get_or_init(|| {
+                crate::engine::sysvar::PersistedVariables::open_or_default(
+                    &crate::storage::naming::system_dir(&data_dir),
+                )
+            });
+            if let Some(ms) = store.undo_retention_ms() {
+                config.undo_retention = Duration::from_millis(ms);
+            }
+        }
         let physical_replica = crate::repl::role::physical_replica_on_disk(&data_dir);
         let mut primary_publications = HashSet::new();
         let mut commit_hlc_wal = 0;
@@ -598,7 +620,7 @@ impl Database {
         })
         .saturating_sub(config.undo_retention.as_millis().min(u128::from(u64::MAX)) as u64)
         .saturating_mul(1_000);
-        retained_undo_txns.extend(temporal_history.txn_ids_committed_since(retain_since_us));
+        temporal_history.extend_retained_txns(retain_since_us, &mut retained_undo_txns);
         let mut runtime_config = RuntimeStorageConfig::from_storage_config(&config);
         if context.mode == DatabaseOpenMode::AdminRecovery {
             let settings = crate::admin::context::load(&data_dir)?;
@@ -656,10 +678,6 @@ impl Database {
         undo.set_mem_cache_limit_bytes(runtime_config.undo_mem_cache_limit_bytes);
         undo.set_txn_max_bytes(runtime_config.undo_txn_max_bytes);
         undo.set_retention_guarantee(runtime_config.undo_retention_guarantee);
-        // Pin the WAL flush method before the first sync. macOS defaults to
-        // fsync; true power-loss durability requires explicit fullfsync via
-        // WB_WAL_SYNC_METHOD / the wb_wal_sync_method sysvar.
-        crate::wal::configure_wal_sync_method(config.durability == DurabilityMode::Strict);
         let (log, log_state_atomics) = {
             let mut log = LogManager::open_from_replay(&data_dir, &scan)?;
             log.set_physical_replica(physical_replica);
@@ -856,6 +874,7 @@ impl Database {
             lock_wait_signal: Condvar::new(),
             row_lock_async_registry,
             lock_wait_waiters: AtomicU64::new(0),
+            _wal_sync_policy: wal_sync_policy,
             config: config.clone(),
             runtime_config: RwLock::new(runtime_config),
             buffer_pool,
@@ -902,7 +921,7 @@ impl Database {
             vector_purge_drain_gate: parking_lot::Mutex::new(()),
             vector_purge_recovery_charge: parking_lot::Mutex::new(None),
             vector_purges_pending: AtomicUsize::new(0),
-            persisted_variables: std::sync::OnceLock::new(),
+            persisted_variables,
             log,
             log_state_atomics,
             group_commit: GroupCommitCoordinator::default(),
@@ -965,6 +984,7 @@ impl Database {
             index_repair_epochs,
             retained_index_deletes,
             retained_index_purge_frontier: AtomicU64::new(0),
+            temporal_admission: parking_lot::RwLock::new(()),
             undo_purge_serial: parking_lot::Mutex::new(()),
             deferred_index_purge_rows: AtomicU64::new(0),
             deferred_index_purge_us: AtomicU64::new(0),
@@ -1307,6 +1327,9 @@ impl Database {
         }
         db.cleanup_unpublished_index_generations()?;
         db.restore_fulltext_live_row_counts()?;
+        if db.config.durability != DurabilityMode::Memory {
+            db.validate_release_expressions()?;
+        }
         recovery.wal_recovery_us = wal_recovery_us;
         db.last_recovery = recovery;
         // Arm the time-based checkpoint trigger. The atomic starts at 0

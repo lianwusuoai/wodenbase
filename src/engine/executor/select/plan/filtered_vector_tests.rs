@@ -1355,3 +1355,38 @@ fn filtered_vector_exact_parallel_hints_and_disable_are_honored() {
         },
     );
 }
+
+#[test]
+fn filtered_vector_prefers_proven_partial_index_and_explains_both_accesses() {
+    for partial_first in [false, true] {
+        let (_dir, engine) = open();
+        setup_rows(&engine, "FLOAT16");
+        let full = "CREATE INDEX vf ON items(v) USING HNSW WITH(metric=l2,m=8,ef_construction=64)";
+        let partial = "CREATE INDEX vp ON items(v) USING HNSW WITH(metric=l2,m=8,ef_construction=64) WHERE tenant=3";
+        for sql in if partial_first {
+            [partial, full]
+        } else {
+            [full, partial]
+        } {
+            engine.execute(sql).unwrap();
+        }
+        engine.execute("ANALYZE TABLE items").unwrap();
+        let sql = "SELECT /*+ HNSW_EF(64) */ id FROM items WHERE tenant=3 ORDER BY L2_DISTANCE(v,'[3,1,1,2]') LIMIT 7";
+        let plan = rows(&engine, &format!("EXPLAIN {sql}"));
+        let text = format!("{plan:?}");
+        assert!(text.contains("vector index=vp"), "{text}");
+        assert!(text.contains("scalar index=it"), "{text}");
+        let actual = rows(&engine, sql);
+        assert_eq!(actual.len(), 7);
+        let mismatch = rows(
+            &engine,
+            &format!("EXPLAIN {}", sql.replace("tenant=3", "tenant=4")),
+        );
+        assert!(!format!("{mismatch:?}").contains("vector index=vp"));
+        let auto = rows(
+            &engine,
+            &format!("EXPLAIN {}", sql.replace("/*+ HNSW_EF(64) */", "")),
+        );
+        assert!(format!("{auto:?}").contains("strategy=exact"));
+    }
+}

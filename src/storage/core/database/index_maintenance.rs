@@ -2984,13 +2984,17 @@ impl Database {
                 }
             }
             let (_, key) = Self::index_write_address(table, index, storage_id, old_key)?;
+            // The creator chain uses (owner, index, RowId). Local B-trees
+            // share the logical owner across heaps whose RowIds can collide.
+            // Keep candidates for exact snapshot validation in that case.
+            let repair_owner = index.repair_owner_id(table.id, storage_id);
             repairs.push((
                 IndexRepairKey {
-                    table_id: index.repair_owner_id(table.id, storage_id),
+                    table_id: repair_owner,
                     index_name: normalize_name(&index.name),
                     key,
                 },
-                !index.is_global(),
+                !index.is_global() && repair_owner == storage_id,
             ));
         }
         let cached = cacheable.then_some(ScalarUpdateKeys {
@@ -4504,13 +4508,17 @@ impl Database {
         for index in &table.indexes {
             for key in table.stored_index_keys(index, values)? {
                 let (owner, key) = Self::index_write_address(table, index, storage_id, key)?;
+                let repair_owner = index.repair_owner_id(table.id, storage_id);
                 repairs.push((
                     IndexRepairKey {
-                        table_id: index.repair_owner_id(table.id, storage_id),
+                        table_id: repair_owner,
                         index_name: normalize_name(&index.name),
                         key: key.clone(),
                     },
-                    !index.is_global() && !index.is_fulltext() && !index.has_multi_valued_parts(),
+                    repair_owner == storage_id
+                        && !index.is_global()
+                        && !index.is_fulltext()
+                        && !index.has_multi_valued_parts(),
                 ));
                 deletes.push((owner, index, key));
             }

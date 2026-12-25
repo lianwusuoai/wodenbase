@@ -6,7 +6,7 @@
 
 **A high-performance MySQL-compatible database for HTAP and AI agents**
 
-Mixed transactional and analytical workloads, with native AI retrieval.
+Run transactions, analytics and AI retrieval on the same business data.
 
 [Official website](https://wodenbase.com) · [English](README.md) · [简体中文](readme_cn.md)
 
@@ -22,114 +22,29 @@ Mixed transactional and analytical workloads, with native AI retrieval.
 
 ---
 
-wodenbase is a general-purpose database built in Rust for **HTAP (hybrid
-transactional/analytical processing) and AI agents**.
-It combines **MySQL syntax and protocol compatibility** with advanced
-PostgreSQL-style features such as sequences, `RETURNING`, and partial indexes,
-aiming to be **the best replacement and upgrade for MySQL databases**.
+Built in Rust, wodenbase aims to be **the best replacement and upgrade for MySQL**.
+wodenbase supports the MySQL classic protocol and common SQL so that **most
+applications can migrate without code changes**. Keep your drivers and queries,
+then add PostgreSQL-style features such as `RETURNING`, sequences and partial
+indexes alongside native vector search.
 
-wodenbase **1.1.2** was released on December 17, 2026. See the
-[1.1.2 release notes](docs/release-notes-1.1.2.md) for features and upgrade steps.
-
-| Core advantage | What it gives you |
+| Why wodenbase | Try it |
 | --- | --- |
-| **Built for AI agents** | Native vectors and [property graph storage and retrieval](docs/graph-rag.md), RRF hybrid retrieval, SQL model calls, and REST/MCP access connect agents with business data. |
-| **High-performance HTAP** | Transactional reads and writes alongside analytical queries on one dataset, with parallel execution, vectorization, and automatic Zone Maps. |
-| **MySQL compatible** | Reuse MySQL clients, JDBC drivers, common SQL, and ROW/FULL binlog integration. |
+| **MySQL compatibility** | Connect with [Java, Python, Go, C++ or Rust](examples/README.md). Use familiar tools and [ROW/FULL binlog replication](docs/mysql-migration.md) to migrate in stages. |
+| **High-performance HTAP** | [Rank sales as orders arrive](#connect-and-try-sql). Parallel queries, vectorized execution and [automatic Zone Maps](docs/zone-maps.md) bring analytics to live transactional tables. |
+| **Built for AI agents** | [Recommend in-stock products](docs/why-wodenbase.md#try-a-stock-aware-recommendation), combine keyword, vector and graph search in [one SQL query](examples/graph-rag/fused.sql), and connect agents through [MCP](docs/mcp.md). |
 
-Read [Why wodenbase](docs/why-wodenbase.md) for application benefits, design
-choices, and published evidence.
+**Benchmark highlights** · [1.33 million point queries/s on 16 vCPUs](#point-query-throughput) ·
+[23.83× speedup on 22 TPC-H-derived queries](#mysql-performance-comparison) ·
+[2.39× pgvector throughput at 32 GiB](#vector-retrieval)
 
-## Performance evaluation
-
-### Point-query throughput
-
-**Over 1 million QPS on 16 CPU cores** — sysbench:
-
-| Workload | wodenbase QPS | P95 latency |
-| --- | ---: | ---: |
-| `oltp_point_select` | **1,327,407.37** | **0.55 ms** |
-
-16-core VM, 100M rows across 10 tables, 300 remote clients, one 300-second run.
-See the [full benchmark report](docs/sysbench-100m-300clients-2026-11-16.md)
-for full results and test conditions.
-
-### Smart indexing: fewer full scans without manual indexes
-
-Automatic **Zone Maps**, enabled by default on persistent user tables, use
-per-block summaries to skip data that cannot match a filter, reducing scans
-without a manual index for every query pattern. Missing or untrusted summaries
-fall back to ordinary scans.
-
-On **15 million TPC-H SF=10 orders**, with no user-created indexes in either
-database, wodenbase and MySQL produced these lookup results:
-
-| Lookup | wodenbase median (ms) | MySQL median (ms) | Speedup |
-| --- | ---: | ---: | ---: |
-| Order ID (ordered column) | **1.206** | 7,577.824 | **6,281.8x** |
-| Customer ID (scattered column) | **32.466** | 7,678.232 | **236.5x** |
-
-Single-threaded, warm-cache medians. See the
-[no-index lookup benchmark](docs/zone-map-no-index-benchmark.md) for full results
-and test conditions.
-
-Benefits depend on data layout and selectivity; see the
-[feature overview](docs/feature-overview.md) for details.
-
-### MySQL performance comparison
-
-| Workload | wodenbase | MySQL | Throughput ratio or speedup |
-| --- | --- | --- | --- |
-| Point queries · 100M rows, 20 clients | 407,052 queries/s | 209,711 queries/s | **1.94x throughput** |
-| Read-only transactions · 100M rows, 20 clients | 16,839 transactions/s | 7,951 transactions/s | **2.12x throughput** |
-| TPC-C-derived New-Order · 10 warehouses, 20 terminals | 151,238.40 commits/min | 117,943.00 commits/min | **1.28x throughput** |
-| TPC-H-derived analytics · SF=10, 22/22 matching queries | 51.031 s | 1,216.016 s | **23.83x speedup** |
-| TPC-DS-derived analytics · SF=10, 85/99 verified query files | 107.243 s | 4,594.374 s | **42.84x speedup on that subset** |
-| Bulk import · TPC-H SF=10, `LOAD DATA LOCAL INFILE` | 25.346 s | 370.317 s | **14.61x speedup** |
-
-These figures use the December 13, 2026 measurements of wodenbase 1.1.0.
-See the [detailed comparison](docs/performance-comparison.md) for full results,
-methodology, and test conditions.
-
-### Vector retrieval
-
-**Cohere 1M HNSW**: 768-dimensional FLOAT32 cosine Top-100,
-with wodenbase query-candidate memoization disabled.
-
-| Database memory limit | wodenbase, 16 clients | PostgreSQL + pgvector | wodenbase throughput |
-| --- | ---: | ---: | ---: |
-| 32 GiB | 5,121 queries/s | 2,142 queries/s | **2.39x** |
-| 2 GiB | 458 queries/s | 139 queries/s | **3.29x** |
-
-Same 16-vCPU host, durable commits. Recall@100 (wodenbase / PostgreSQL):
-94.741% / 94.395% at 32 GiB; 95.331% / 94.341% at 2 GiB.
-See the [Cohere 1M benchmark](docs/vector-cohere-1m-hnsw-benchmark-2026-11-24.md)
-for full results and test conditions.
-
-## Testing
-
-**Over 12,000 automated regression tests and one million fuzz input executions.**
-
-| Test area | Verified scope and results | Evidence |
-| --- | --- | --- |
-| Automated regressions | **12,077 passed** across three test partitions. | [CI](https://github.com/yzsind/wodenbase/actions/runs/44028187611) |
-| SQL functions | **450 function names**, including aliases, have associated tests; 430 names have **1,294 fixture cases**, with dedicated integration tests for the other 20. | [CI](https://github.com/yzsind/wodenbase/actions/runs/44028187611) |
-| Fuzz testing with AddressSanitizer | **1,065,432 input executions; 14/14 selected targets passed**, out of 15 declared targets. Covers protocol decoding, storage, SQL parsing and expression execution. | [Safety CI and artifacts](https://github.com/yzsind/wodenbase/actions/runs/44028187290) |
-| Concurrency and fault recovery | **4 Jepsen workloads, 8 crash/COMMIT-disconnect recovery cases and 16 I/O fault combinations passed**, alongside native replication and semi-sync checks. | [Safety CI](https://github.com/yzsind/wodenbase/actions/runs/44028187290) |
-
-Fault tests check that acknowledged commits survive, unfinished transactions
-leave no partial writes, and recovery preserves consistent data. They use local
-processes and injected network or I/O faults. See the [Jepsen](tests/jepsen/README.md)
-and [fuzz](tests/fuzz/README.md) guides for scope and reproduction.
-
-Counts describe the cited runs: function cases are included in the regression
-suite, and fuzz counts measure input executions. See the
-[test scope and historical CI records](tests/fuzz/README.md#published-ci-snapshot)
-for coverage boundaries, the excluded differential target, and its separate run.
+**[Download wodenbase 1.1.5](#quick-start)** · Released December 24, 2026 ·
+[Release notes and upgrade checks](docs/release-notes-1.1.5.md) ·
+[Docker](#docker) · [Build from source](#build-from-source)
 
 ## Quick Start
 
-Download [wodenbase 1.1.2](https://github.com/yzsind/wodenbase/releases/tag/v1.1.2).
+Download [wodenbase 1.1.5](https://github.com/yzsind/wodenbase/releases/tag/v1.1.5).
 Packages include `wodenbase`, `wodenbase-cli`, `wodenbase-backup` and license
 materials. Linux packages include the systemd installer. Windows packages include
 the native service installer. Verify downloads with `SHA256SUMS`.
@@ -138,12 +53,12 @@ GitHub and the China download acceleration links provide identical files.
 
 | Platform | GitHub | China download acceleration |
 | --- | --- | --- |
-| macOS Apple Silicon | [Download](https://github.com/yzsind/wodenbase/releases/download/v1.1.2/wodenbase-1.1.2-macos-arm64.tar.gz) | [Download](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.1.2/wodenbase-1.1.2-macos-arm64.tar.gz) |
-| Linux x86_64 (glibc 2.17+) | [Download](https://github.com/yzsind/wodenbase/releases/download/v1.1.2/wodenbase-1.1.2-linux-x86_64.tar.gz) | [Download](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.1.2/wodenbase-1.1.2-linux-x86_64.tar.gz) |
-| Linux ARM64 (glibc 2.17+) | [Download](https://github.com/yzsind/wodenbase/releases/download/v1.1.2/wodenbase-1.1.2-linux-arm64.tar.gz) | [Download](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.1.2/wodenbase-1.1.2-linux-arm64.tar.gz) |
-| Windows x64 | [Download](https://github.com/yzsind/wodenbase/releases/download/v1.1.2/wodenbase-1.1.2-windows-x86_64.zip) | [Download](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.1.2/wodenbase-1.1.2-windows-x86_64.zip) |
-| Build information | [Download](https://github.com/yzsind/wodenbase/releases/download/v1.1.2/wodenbase-1.1.2-build-info.json) | [Download](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.1.2/wodenbase-1.1.2-build-info.json) |
-| SHA-256 checksums | [Download](https://github.com/yzsind/wodenbase/releases/download/v1.1.2/SHA256SUMS) | [Download](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.1.2/SHA256SUMS) |
+| macOS Apple Silicon | [Download](https://github.com/yzsind/wodenbase/releases/download/v1.1.5/wodenbase-1.1.5-macos-arm64.tar.gz) | [Download](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.1.5/wodenbase-1.1.5-macos-arm64.tar.gz) |
+| Linux x86_64 (glibc 2.17+) | [Download](https://github.com/yzsind/wodenbase/releases/download/v1.1.5/wodenbase-1.1.5-linux-x86_64.tar.gz) | [Download](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.1.5/wodenbase-1.1.5-linux-x86_64.tar.gz) |
+| Linux ARM64 (glibc 2.17+) | [Download](https://github.com/yzsind/wodenbase/releases/download/v1.1.5/wodenbase-1.1.5-linux-arm64.tar.gz) | [Download](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.1.5/wodenbase-1.1.5-linux-arm64.tar.gz) |
+| Windows x64 | [Download](https://github.com/yzsind/wodenbase/releases/download/v1.1.5/wodenbase-1.1.5-windows-x86_64.zip) | [Download](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.1.5/wodenbase-1.1.5-windows-x86_64.zip) |
+| Build information | [Download](https://github.com/yzsind/wodenbase/releases/download/v1.1.5/wodenbase-1.1.5-build-info.json) | [Download](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.1.5/wodenbase-1.1.5-build-info.json) |
+| SHA-256 checksums | [Download](https://github.com/yzsind/wodenbase/releases/download/v1.1.5/SHA256SUMS) | [Download](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.1.5/SHA256SUMS) |
 
 ### Run a downloaded binary
 
@@ -151,71 +66,46 @@ Extract a release package and open a terminal in the directory containing the
 executable. On macOS or Linux, start it with:
 
 ```bash
-./wodenbase --data-dir ./data
+./wodenbase --data-dir ./data --port 8738
 ```
 
 On Windows, run the equivalent command in PowerShell:
 
 ```powershell
-.\wodenbase.exe --data-dir ./data
+.\wodenbase.exe --data-dir ./data --port 8738
 ```
 
-The server listens on `0.0.0.0:8738` and stores data in `./data`. No Rust
-toolchain or config file is needed. Continue with [Connect and try SQL](#connect-and-try-sql).
-
-### Build from source
-
-Install Rust through rustup, a native C/C++ toolchain, Perl, and a MySQL 8.0
-client. Cargo uses the repository's pinned Rust 1.95.0 toolchain from
-`rust-toolchain.toml`; the shell commands below target macOS and Linux. See
-[build requirements](docs/hardware-and-os-requirements.md#build-toolchain-building-from-source)
-for platform details.
-
-```bash
-git clone https://github.com/yzsind/wodenbase.git wodenbase
-cd wodenbase
-cargo build --release --locked --bin wodenbase
-
-WB_DATA_DIR=/tmp/wodenbase/data \
-  ./target/release/wodenbase --port 8738
-```
-
-Use `scripts/package_release.py` to create a local release package.
+By default, wodenbase listens on `0.0.0.0:8738` (all IPv4 interfaces).
+These commands store data in `./data`. Leave this terminal open.
 
 ### Connect and try SQL
 
-After starting the server, connect from another terminal with a MySQL 8.0 client:
+In a second terminal, open the extracted directory and run the included client
+on macOS or Linux.
 
 ```bash
-mysql -h127.0.0.1 -P8738 -uroot -proot test
+./wodenbase-cli --no-config -h127.0.0.1 -P8738 -uroot -p test
 ```
 
-Alternatively, open another terminal in the extracted package directory and
-connect with the included `wodenbase-cli`:
-
-```bash
-./wodenbase-cli -h127.0.0.1 -P8738 -uroot -p test
-```
-
-On Windows, use PowerShell:
+On Windows, use PowerShell.
 
 ```powershell
-.\wodenbase-cli.exe -h127.0.0.1 -P8738 -uroot -p test
+.\wodenbase-cli.exe --no-config -h127.0.0.1 -P8738 -uroot -p test
 ```
 
-Enter `root` when prompted for the password. See the
-[client manual](docs/wodenbase-cli.md) for scripts and other options.
+If you already have a MySQL 8.0 client, you can also connect with this command.
 
-A fresh data directory creates the `test` database and `root@localhost` with
-password `root`; this account accepts only loopback connections.
-`WB_ROOT_PASSWORD` sets the initial password on first start without changing
-existing accounts. For a forgotten password, see
-[offline root password recovery](docs/password-recovery.md).
+```bash
+mysql -h127.0.0.1 -P8738 -uroot -p test
+```
 
-Run `SELECT 1;` to check the connection. The default port is `8738`; override it
-with `--port`.
+A fresh data directory includes the `test` database and a loopback-only
+`root@localhost` account. At the prompt, enter `root` unless you set
+`WB_ROOT_PASSWORD` before first startup. This setting leaves existing accounts
+unchanged. See [password recovery](docs/password-recovery.md) for a lost password
+and [security deployment](docs/security-deployment.md) before allowing remote access.
 
-Try a write, an aggregate, and a window function:
+In a fresh `test` database, record three orders and rank regions by revenue.
 
 ```sql
 CREATE TABLE orders (
@@ -227,7 +117,8 @@ CREATE TABLE orders (
 INSERT INTO orders VALUES
     (1, 'east', 120.00),
     (2, 'south', 80.00),
-    (3, 'east', 180.00);
+    (3, 'east', 180.00)
+RETURNING id;
 
 SELECT region,
        SUM(amount) AS revenue,
@@ -237,20 +128,52 @@ GROUP BY region
 ORDER BY revenue_rank, region;
 ```
 
+`RETURNING` gives you the three inserted IDs in the same round trip.
+The report reads those orders directly.
+
+| region | revenue | revenue_rank |
+| --- | ---: | ---: |
+| east | 300.00 | 1 |
+| south | 80.00 | 2 |
+
+Next, [try vector search](#try-vector-retrieval-and-returning) without a model
+service or [run an application example](examples/README.md). To stop the local
+server, exit the client and press Ctrl+C in the server terminal.
+
+### Build from source
+
+Install Rust through rustup, a native C/C++ toolchain, Perl, and a MySQL 8.0
+client. Cargo uses the repository's pinned Rust 1.95.0 toolchain from
+`rust-toolchain.toml`; the shell commands below target macOS and Linux. See
+[build requirements](docs/hardware-and-os-requirements.md#build-toolchain-building-from-source)
+for platform details.
+
+```bash
+git clone --branch v1.1.5 https://github.com/yzsind/wodenbase.git wodenbase
+cd wodenbase
+cargo build --release --locked --bin wodenbase
+
+WB_DATA_DIR=/tmp/wodenbase/data \
+  ./target/release/wodenbase --port 8738
+```
+
+Use the [MySQL client command](#connect-and-try-sql) in a second terminal.
+To create a local release package, run `scripts/package_release.py`.
+
 ### Windows service
 
-In Windows builds that include `install-windows-service.ps1`, run the following
-from the extracted directory in elevated 64-bit Windows PowerShell:
+In the extracted directory, open an elevated 64-bit Windows PowerShell
+session and install the native service.
 
 ```powershell
 .\install-windows-service.ps1
-Start-Service wodenbase
 ```
 
-Review the private configuration before starting. Installation creates a
-virtual service account and a new data directory. See the
+The installer creates a virtual service account and a new data directory.
+Review the private configuration and initial password, then run
+`Start-Service wodenbase`. See the
 [Windows service guide](docs/windows-service.md) for the initial password,
-boot startup, custom instances, shutdown and uninstall. The installer is included from 1.1.2 onward.
+boot startup, custom instances, shutdown and uninstall.
 
 ### Linux systemd service
 
@@ -295,7 +218,8 @@ Enter the password set with `WB_ROOT_PASSWORD` on a fresh volume. Use `docker st
 to stop and `docker start wodenbase` to restart; the named volume retains the data.
 Bridge/NAT connections through the published port do not match `root@localhost` —
 create a dedicated account in that SQL session for host connections. The image
-enables TLS, `fast-alloc`, and the MySQL replication receiver by default.
+includes TLS, `fast-alloc` and the MySQL replication receiver. Configure a
+replication channel to start receiving changes.
 See the [Docker deployment guide](docs/docker.md) for certificates, mounted
 configuration and connecting from the host, and the
 [Docker Hub quick start](docs/dockerhub.md#choose-an-image-version) for choosing
@@ -476,9 +400,10 @@ ORDER BY distance
 LIMIT 2;
 ```
 
-The INSERT returns IDs `1`, `2`, `3`; the query returns the two rows nearest to
-`[1,0,0]` by L2 distance. HNSW provides approximate nearest-neighbor search —
-recall and performance on larger collections depend on data and parameters. See
+The INSERT returns IDs `1`, `2` and `3`. The query finds `order summary` at L2
+distance 0 and `shipping details` at distance 1. HNSW provides approximate
+nearest-neighbor search. Recall and performance on larger collections depend
+on data and parameters. See
 [CREATE INDEX](docs/statement/ddl/create-index.md),
 [vector functions](docs/function/vector/README.md), and
 [INSERT RETURNING](docs/statement/dml/insert.md).
@@ -503,9 +428,10 @@ above are illustrative values and do not share the configured model's embedding 
 
 ## High-performance HTAP
 
-wodenbase runs transactional point lookups, inserts, and updates alongside
-joins, aggregation, and window queries on the same data. Its execution and
-storage paths support HTAP mixed workloads:
+Hybrid transactional and analytical processing (HTAP) lets you run reports
+on the tables your application updates. For example, a sales dashboard can
+[rank regional revenue](#connect-and-try-sql) as orders arrive, without waiting
+for a separate data export.
 
 | Design | Capability |
 | --- | --- |
@@ -524,17 +450,27 @@ concurrency, and resource budgets.
 
 ## MySQL compatibility
 
-wodenbase is compatible with nearly all core MySQL features and SQL syntax.
-Most applications can keep their existing SQL, MySQL clients, and drivers
-without changes to application code.
+wodenbase covers a broad range of core MySQL features and SQL syntax.
+Use the MySQL CLI, Connector/J or another [classic-protocol driver](examples/README.md).
+wodenbase supports prepared statements, binary results and read-only server-side
+cursors, along with common DDL, DML, CTEs, window functions, routines and triggers.
 
-- **Clients and drivers**: MySQL classic protocol is supported, so the MySQL CLI, Connector/J, and other clients work; prepared statements, binary result sets, and read-only server-side cursors are included.
-- **Core SQL**: DDL, DML, transactions, CTEs and recursive CTEs, subqueries, set operations, window and scalar functions, stored programs, triggers, and privilege management are covered.
-- **binlog ecosystem**: wodenbase can act as a MySQL binlog source or replication receiver, and downstream sync tools built on supported binlog events can ingest from it.
+Before moving an application, check three areas.
+
+- **Data transfer.** Import schema and rows logically into a fresh wodenbase
+  directory. wodenbase stores rows in heap tables with separate indexes.
+  InnoDB data files require their original engine.
+- **Transactions.** The default is `READ COMMITTED`. `REPEATABLE READ` uses
+  snapshots without InnoDB gap or next-key locks. Test concurrent inserts if
+  application logic relies on locking a range.
+- **Replication.** MySQL binlog integration supports source and receiver roles
+  with `ROW` format and `FULL` row images. Use [parallel apply](docs/configuration.md#parallel-mysql-replication)
+  to replay independent transactions or [native WAL replication](docs/native-replication.md)
+  for a physical wodenbase standby.
 
 See the [MySQL 8.0 compatibility matrix](docs/mysql80-compatibility.md) for
-detailed coverage, transaction differences, and operational requirements.
-Unsupported SQL or protocol features return clear errors.
+supported SQL and protocols and the [migration guide](docs/mysql-migration.md)
+for validation, cutover and rollback.
 
 ## Practical extensions beyond MySQL
 
@@ -544,7 +480,7 @@ Unsupported SQL or protocol features return clear errors.
 | **CUBE / GROUPING SETS** | Compute several levels of aggregation in one query. |
 | **Window GROUPS / EXCLUDE** | Express additional window frame and exclusion rules. |
 | **Wider TIMESTAMP range** | Supports dates beyond 2038, up to year 9999. |
-| **Sequences** | Standalone sequence objects with `NEXTVAL`, `CURRVAL`, and friends. |
+| **Sequences** | Allocate identifiers independently of a table with `NEXTVAL` and read the session value with `CURRVAL`. |
 | **DML `RETURNING` with OLD / NEW** | Return modified rows directly, saving follow-up queries; multi-target restrictions apply. |
 | **`generate_series()`** | Integer, decimal, and datetime series for time axes, gap filling, and data generation. |
 | **TABLESAMPLE** | Explore data with row/page sampling, percentage or exact row counts, and repeatable samples. |
@@ -575,6 +511,104 @@ and disk-pressure reclamation; triggers, foreign keys, row policies, and grants
 are not restored with the table. WAL archiving is enabled separately from a full
 backup. Native role changes require external fencing of the former primary.
 
+## Performance evaluation
+
+### Point-query throughput
+
+The November 16, 2026 development build exceeded **1 million QPS on 16 vCPUs**
+in a sysbench point-select test.
+
+| Workload | wodenbase QPS | P95 latency |
+| --- | ---: | ---: |
+| `oltp_point_select` | **1,327,407.37** | **0.55 ms** |
+
+The test used 100M rows across 10 tables and 300 remote client threads in one 300-second run.
+See the [sysbench report](docs/sysbench-100m-300clients-2026-11-16.md)
+for full results and test conditions.
+
+### Smart indexing: fewer full scans without manual indexes
+
+Automatic **Zone Maps**, enabled by default on persistent user tables, use
+per-block summaries to skip data that cannot match a filter, reducing scans
+without a manual index for every query pattern. Missing or untrusted summaries
+fall back to ordinary scans.
+
+With **15 million TPC-H SF=10 orders** and no user-created indexes,
+wodenbase 1.0.3 and MySQL 8.0.46 produced these lookup times.
+
+| Lookup | wodenbase median (ms) | MySQL median (ms) | Speedup |
+| --- | ---: | ---: | ---: |
+| Order ID (ordered column) | **1.206** | 7,577.824 | **6,281.8x** |
+| Customer ID (scattered column) | **32.466** | 7,678.232 | **236.5x** |
+
+Single-threaded, warm-cache medians. See the
+[no-index lookup benchmark](docs/zone-map-no-index-benchmark.md) for full results
+and test conditions.
+
+For the ordered lookup, [Zone Maps](docs/zone-maps.md) narrowed the scan to
+64 of 136,996 heap pages. Data layout, selectivity and execution speed all
+contributed to the measured differences.
+
+### MySQL performance comparison
+
+The comparison uses wodenbase **1.1.0** measurements from December 13, 2026
+and MySQL **8.0.46** results from December 1 and 7. Each workload ran separately.
+
+| Workload | wodenbase | MySQL | Throughput ratio or speedup |
+| --- | --- | --- | --- |
+| Point queries · 100M rows, 20 clients | 407,052 queries/s | 209,711 queries/s | **1.94x throughput** |
+| Read-only transactions · 100M rows, 20 clients | 16,839 transactions/s | 7,951 transactions/s | **2.12x throughput** |
+| Read-write transactions · 100M rows, 20 clients | 7,806 transactions/s | 4,780 transactions/s | **1.63x throughput** |
+| TPC-C-derived New-Order · 10 warehouses, 20 terminals | 151,238.40 commits/min | 117,943.00 commits/min | **1.28x throughput** |
+| TPC-H-derived analytics · SF=10, sum of 22 verified query medians | 51.031 s | 1,216.016 s | **23.83x speedup** |
+| TPC-DS-derived analytics · SF=10, 85/99 verified query files | 107.243 s | 4,594.374 s | **42.84x speedup on that subset** |
+| Bulk import · TPC-H SF=10, `LOAD DATA LOCAL INFILE` | 25.346 s | 370.317 s | **14.61x speedup** |
+
+TPC-derived measurements are unaudited. Import timing covers loading and
+durable commits, with secondary indexes and `ANALYZE` completed afterward.
+See the [detailed comparison](docs/performance-comparison.md) for full results,
+methodology, and test conditions.
+
+### Vector retrieval
+
+**Cohere 1M HNSW** compared a wodenbase 1.0.3 development build with PostgreSQL
+18.6 and pgvector 0.8.7 on November 24, 2026. Both used 16 clients and the same
+search settings for 768-dimensional FLOAT32 cosine Top-100 retrieval.
+wodenbase query-candidate memoization was disabled.
+
+| Database memory limit | wodenbase | PostgreSQL + pgvector | Throughput ratio |
+| --- | ---: | ---: | ---: |
+| 32 GiB | 5,121 queries/s | 2,142 queries/s | **2.39x** |
+| 2 GiB | 458 queries/s | 139 queries/s | **3.29x** |
+
+Same 16-vCPU host, durable commits. Recall@100 (wodenbase / PostgreSQL):
+94.741% / 94.395% at 32 GiB; 95.331% / 94.341% at 2 GiB.
+See the [Cohere 1M benchmark](docs/vector-cohere-1m-hnsw-benchmark-2026-11-24.md)
+for full results and test conditions.
+
+## Testing
+
+The [November 17, 2026 CI runs](tests/fuzz/README.md#published-ci-snapshot)
+at `1316cbf4` recorded **over 12,000 passing regression tests and one million
+fuzz input executions**.
+
+| Test area | Verified scope and results | Evidence |
+| --- | --- | --- |
+| Automated regressions | **12,077 passed** across three test partitions. | [CI](https://github.com/yzsind/wodenbase/actions/runs/44028187611) |
+| SQL functions | **450 function names**, including aliases, have associated tests; 430 names have **1,294 fixture cases**, with dedicated integration tests for the other 20. | [CI](https://github.com/yzsind/wodenbase/actions/runs/44028187611) |
+| Fuzz testing with AddressSanitizer | **1,065,432 input executions; 14/14 selected targets passed**, out of 15 declared targets. Covers protocol decoding, storage, SQL parsing and expression execution. | [Safety CI and artifacts](https://github.com/yzsind/wodenbase/actions/runs/44028187290) |
+| Concurrency and fault recovery | **4 Jepsen workloads, 8 crash/COMMIT-disconnect recovery cases and 16 I/O fault combinations passed**, alongside native replication and semi-sync checks. | [Safety CI](https://github.com/yzsind/wodenbase/actions/runs/44028187290) |
+
+Fault tests check that acknowledged commits survive, unfinished transactions
+leave no partial writes, and recovery preserves consistent data. They use local
+processes and injected network or I/O faults. See the [Jepsen](tests/jepsen/README.md)
+and [fuzz](tests/fuzz/README.md) guides for scope and reproduction.
+
+Counts describe the cited runs: function cases are included in the regression
+suite, and fuzz counts measure input executions. See the
+[test scope and historical CI records](tests/fuzz/README.md#published-ci-snapshot)
+for coverage boundaries, the excluded differential target, and its separate run.
+
 ## Documentation
 
 Use [current source changes](docs/current-source.md) and
@@ -594,9 +628,7 @@ matching Git tag.
 | [Configuration guide](docs/configuration.md) / [Config template](wodenbase.cnf.example) | Startup options, environment variables, and runtime settings |
 | [Data directory and recovery](docs/storage-format.md) | File roles, format compatibility, durability, and crash recovery |
 
-Product documentation under `docs/` is written in English. When documentation
-and behavior disagree, the source code and tests are authoritative; the
-compatibility matrices describe the documented scope.
+See the [client manual](docs/wodenbase-cli.md) for scripts, output formats and TLS.
 
 ## Reporting issues
 

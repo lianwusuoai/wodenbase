@@ -521,3 +521,23 @@ pub(crate) fn open_trusted_config(path: &Path) -> io::Result<std::fs::File> {
     }
     Ok(file)
 }
+
+/// Restrict traversal at the data-root boundary, including upgraded roots.
+/// Existing child files remain protected even if their legacy modes are broad.
+pub(crate) fn prepare_private_data_root(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(path)?;
+        let metadata = fs::metadata(path)?;
+        if metadata.permissions().mode() & 0o777 != 0o700 {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    #[cfg(not(unix))]
+    fs::create_dir_all(path)?;
+    Ok(())
+}

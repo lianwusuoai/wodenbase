@@ -48,3 +48,5 @@ applied position, and do not reset the server's executed GTID history.
 - [Replication and binlog index](README.md)
 - [Native replication deployment](../../native-replication.md)
 - [Syntax conventions](../syntax-conventions.md)
+
+When `FOR CHANNEL` is omitted, RESET applies to every configured channel, retaining or removing connection configuration according to `ALL`.

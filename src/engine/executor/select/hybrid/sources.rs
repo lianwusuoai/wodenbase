@@ -133,7 +133,12 @@ pub(super) fn with_branch_scope<R>(
                 let mut response = crate::engine::executor::dispatch::execute_subquery_response(
                     db, txn, derived, &registry,
                 )?;
-                super::super::rename_derived_response(table, &mut response)?;
+                super::super::rename_derived_response(
+                    table,
+                    derived,
+                    &select.query_hints,
+                    &mut response,
+                )?;
                 let result = super::super::materialize_response_with_spill(
                     response,
                     db.data_dir().to_path_buf(),

@@ -34,6 +34,11 @@ Result: 42
 
 - Argument-count errors and invalid argument types are SQL errors; consult the function-specific rules above.
 
+DECIMAL casts of temporal values use exact calendar digits and microseconds;
+TIMESTAMP conversion follows the session time zone. FLOAT-to-DECIMAL conversion
+uses the stored single-precision value widened to DOUBLE, so `FLOAT 0.1` cast
+to `DECIMAL(20,10)` is `0.1000000015`.
+
 ### Supported targets
 
 | Target | Meaning and bounds |

@@ -853,3 +853,248 @@ fn rows_of(response: QueryResponse) -> Vec<Vec<Value>> {
         other => panic!("expected rows: {other:?}"),
     }
 }
+
+#[test]
+fn workload_columns_probes_only_promote_bounded_identity_queries() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    let mut session = SessionContext::default();
+    let probe = "SELECT TABLE_NAME,COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA='mysql' AND COLUMN_NAME IN ('user','host')";
+    let prepared = engine
+        .prepare_execution(&mut session, probe, None, &[])
+        .unwrap()
+        .unwrap();
+    assert_eq!(prepared.ticket.priority, Priority::Normal, "{prepared:?}");
+    let rows = rows_of(engine.execute(probe).unwrap());
+    assert!(!rows.is_empty());
+    let mut residual = rows_of(engine.execute(
+        "SELECT TABLE_NAME,COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA='mysql' AND (COLUMN_NAME='user' OR COLUMN_NAME='host')"
+    ).unwrap());
+    let mut rows = rows;
+    rows.sort_by_key(|r| format!("{r:?}"));
+    residual.sort_by_key(|r| format!("{r:?}"));
+    assert_eq!(rows, residual);
+    for sql in [
+        "SELECT TABLE_NAME FROM information_schema.COLUMNS",
+        "SELECT TABLE_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA='mysql' OR COLUMN_NAME='user'",
+        "SELECT TABLE_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA='mysql' AND COLUMN_NAME IN ('user',0)",
+        "SELECT TABLE_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA='mysql' AND COLUMN_NAME NOT IN ('user','host')",
+        "SELECT TABLE_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA='app' AND COLUMN_NAME='user'",
+        "SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA='mysql' AND COLUMN_NAME='user'",
+    ] {
+        let prepared = engine.prepare_execution(&mut session, sql, None, &[]).unwrap().unwrap();
+        assert_eq!(prepared.ticket.priority, Priority::Low, "{sql}");
+    }
+    engine
+        .execute("CREATE TABLE mysql.local_meta(user INT, host INT)")
+        .unwrap();
+    let prepared = engine
+        .prepare_execution(&mut session, probe, None, &[])
+        .unwrap()
+        .unwrap();
+    assert_eq!(prepared.ticket.priority, Priority::Low);
+    assert_eq!(
+        rows_of(engine.execute(probe).unwrap()).len(),
+        rows.len() + 2
+    );
+    let memory = engine
+        .prepare_execution(&mut session, "SHOW WB MEMORY", None, &[])
+        .unwrap()
+        .unwrap();
+    assert_eq!(memory.ticket.priority, Priority::High);
+}
+
+#[test]
+fn workload_derived_text_reuses_syntax_with_conservative_admission() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open_test_engine(dir.path());
+    let mut session = SessionContext::default();
+    e.execute("CREATE TABLE history(id INT PRIMARY KEY, cat INT, v INT, KEY ix(cat,v))")
+        .unwrap();
+    e.execute("INSERT INTO history VALUES (1,1,7),(2,1,9)")
+        .unwrap();
+    let sql="SELECT id FROM history a, (SELECT MAX(v) AS peak FROM history WHERE cat=1) d WHERE a.cat=1 AND a.v=d.peak";
+    let first = e
+        .prepare_execution(&mut session, sql, None, &[])
+        .unwrap()
+        .unwrap();
+    let again = e
+        .try_prepare_execution(&mut session, sql, None, &[])
+        .unwrap()
+        .unwrap();
+    for ticket in [first, again] {
+        assert!(ticket.cost.is_none());
+        assert_eq!(ticket.fallback, Some("complete_cost_unavailable"));
+        assert_eq!(ticket.ticket.priority, workload::config().classify(None));
+        assert!(!ticket.ticket.bypass);
+        assert!(ticket.select.is_none());
+        assert!(ticket.original_source.lock().is_some());
+    }
+    e.execute("ALTER TABLE history DROP INDEX ix, ADD UNIQUE KEY uq(cat,v)")
+        .unwrap();
+    let endpoint = e
+        .try_prepare_execution(&mut session, sql, None, &[])
+        .unwrap()
+        .unwrap();
+    assert!(endpoint.cost.is_some());
+    assert!(endpoint.fallback.is_none());
+    assert!(!endpoint.ticket.bypass);
+    assert!(session.current_txn.is_none());
+}
+
+#[test]
+fn workload_derived_text_rebinds_independent_string_slots() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open_test_engine(dir.path());
+    let mut ctx = SessionContext::default();
+    e.execute(
+        "CREATE TABLE readings (id INT PRIMARY KEY, k VARCHAR(8), rev INT, UNIQUE KEY uq(k, rev))",
+    )
+    .unwrap();
+    let q="SELECT id FROM readings a, (SELECT MAX(rev) AS last_rev FROM readings WHERE k='west') d WHERE a.k='west' AND a.rev=d.last_rev";
+    e.prepare_execution(&mut ctx, q, None, &[])
+        .unwrap()
+        .unwrap();
+    for sql in [q.replace("west", "east"), q.replacen("west", "east", 1)] {
+        let ticket = e
+            .try_prepare_execution(&mut ctx, &sql, None, &[])
+            .unwrap()
+            .unwrap();
+        let source = ticket.original_source.lock();
+        assert_eq!(
+            source.as_deref(),
+            Some(&crate::parser::parse_statement(&sql).unwrap())
+        );
+    }
+    // An extra predicate, an escape or a different literal domain must
+    // never inherit the previous admission's syntax.
+    for sql in [
+        q.replace("west", "e' s"),
+        q.replace("west", "e\\st"),
+        q.replace("'west'", "12"),
+        format!("{q} AND a.id=7"),
+    ] {
+        assert!(e
+            .try_prepare_execution(&mut ctx, &sql, None, &[])
+            .unwrap()
+            .is_none());
+    }
+}
+
+#[test]
+fn workload_nested_derived_join_reuses_only_syntax_and_checks_live_tables() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    let mut session = SessionContext::default();
+    engine
+        .execute("CREATE TABLE driver(k INT, label VARCHAR(8))")
+        .unwrap();
+    engine
+        .execute("CREATE TABLE detail(k INT, tag INT)")
+        .unwrap();
+    engine
+        .execute("INSERT INTO driver VALUES (1,'west'),(2,NULL),(3,'east')")
+        .unwrap();
+    engine
+        .execute("INSERT INTO detail VALUES (1,1),(1,1),(2,1),(3,NULL)")
+        .unwrap();
+    let sql = "SELECT COUNT(*) FROM (SELECT d.k, v.tag FROM driver d
+        LEFT JOIN (SELECT * FROM detail WHERE tag=1) v ON d.k=v.k
+        WHERE d.label LIKE '%es%' ORDER BY d.k) x";
+    let first = engine
+        .prepare_execution(&mut session, sql, None, &[])
+        .unwrap()
+        .unwrap();
+    let again = engine
+        .try_prepare_execution(&mut session, sql, None, &[])
+        .unwrap()
+        .expect("cached nested join needs no second planning job");
+    for ticket in [first, again] {
+        assert!(ticket.cost.is_none());
+        assert_eq!(ticket.fallback, Some("complete_cost_unavailable"));
+        assert_eq!(ticket.ticket.priority, workload::config().classify(None));
+        assert!(!ticket.ticket.bypass);
+        assert!(ticket.select.is_none());
+        let source = ticket.original_source.lock();
+        assert_eq!(
+            source.as_deref(),
+            Some(&crate::parser::parse_statement(sql).unwrap())
+        );
+    }
+    let bound_sql = sql.replace("'%es%'", "?");
+    let parsed = engine.prepare_cached(&mut session, &bound_sql, 1).unwrap();
+    for pattern in [Value::String("%as%".into()), Value::Null] {
+        let ticket = engine
+            .try_prepare_execution(&mut session, &bound_sql, Some(&parsed), &[pattern])
+            .unwrap()
+            .expect("prepared join should not need a second planning job");
+        assert!(ticket.original_source.lock().is_none());
+        assert!(ticket.select.is_none());
+        assert!(ticket.cost.is_none());
+    }
+    // An inner locking clause cannot inherit the read-only shortcut.
+    let locked = sql.replace("tag=1)", "tag=1 FOR UPDATE)");
+    let parsed = Arc::new(parse_statement(&locked).unwrap());
+    assert!(engine
+        .try_prepare_execution(&mut session, &locked, Some(&parsed), &[])
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        rows_of(engine.execute(sql).unwrap()),
+        vec![vec![Value::Int(2)]]
+    );
+    engine.execute("DELETE FROM detail").unwrap();
+    assert_eq!(
+        rows_of(engine.execute(sql).unwrap()),
+        vec![vec![Value::Int(1)]]
+    );
+    engine
+        .execute("ALTER TABLE detail DROP COLUMN tag")
+        .unwrap();
+    assert_eq!(engine.execute(sql).unwrap_err().code(), 1054);
+}
+
+#[test]
+fn workload_join_text_preserves_filter_boundaries() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open_test_engine(dir.path());
+    let mut ctx = SessionContext::default();
+    e.execute("CREATE TABLE labels(id INT, name VARCHAR(32))")
+        .unwrap();
+    let sql = "SELECT COUNT(1) FROM (SELECT a.id, b.name FROM labels a
+      LEFT JOIN (SELECT * FROM labels WHERE id=3) b ON a.id=b.id
+      WHERE a.name LIKE '%es%' OR b.name LIKE '%north%') r";
+    e.prepare_execution(&mut ctx, sql, None, &[])
+        .unwrap()
+        .unwrap();
+    let memo = ctx.derived_text.clone().expect("parser-proven search");
+    let bits = crate::engine::api::parse_temporal_sql_mode_bits(&ctx.sql_mode);
+    let next = sql.replace("%es%", "%新%").replace("%north%", "%a_b%");
+    let (template, values, shape) = memo.join_binding(&next, bits).unwrap();
+    assert_eq!(
+        values,
+        [Value::String("%新%".into()), Value::String("%a_b%".into())]
+    );
+    assert_eq!(*template, parse_statement(&shape).unwrap());
+    let ticket = e
+        .try_prepare_execution(&mut ctx, &next, None, &[])
+        .unwrap()
+        .unwrap();
+    // A template is not an exact source. Ordinary dispatch must parse
+    // the original SQL if the protocol does not take the bound path.
+    assert!(ticket.original_source.lock().is_none());
+    assert!(ticket.select.is_none());
+    ctx.workload = Some(ticket);
+    let parsed = e.parse_cached_statement(&ctx, &next).unwrap();
+    assert_eq!(parsed.as_ref(), &parse_statement(&next).unwrap());
+    assert!(memo.join_binding(sql, bits ^ 1).is_none());
+    for other in [
+        sql.replace("%es%", "es%"),
+        sql.replace("%es%", "%e''s%"),
+        sql.replace("%es%", "%e\\s%"),
+        sql.replace("id=3", "id=4"),
+        sql.replace("%es%", "%' OR 1=1 OR 'x"),
+    ] {
+        assert!(memo.join_binding(&other, bits).is_none(), "{other}");
+    }
+}

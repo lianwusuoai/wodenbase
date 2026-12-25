@@ -40,6 +40,32 @@ pub(super) fn current_column_output_layout(plan: &PhysicalPlan) -> Option<Arc<Co
     })
 }
 
+/// Prove that the physical projection preserves the exact visible slots
+/// and metadata of this execution's qualified wildcard. This also handles
+/// joins where the planner froze the wildcard into explicit expressions.
+pub(in crate::engine::executor::select) fn qualified_output_layout(
+    plan: &PhysicalPlan,
+    qualifier: &str,
+) -> Option<Arc<ColumnOutputLayout>> {
+    let layout = current_column_output_layout(plan)?;
+    let visible = layout.input.iter().enumerate().filter_map(|(slot, field)| {
+        (!field.invisible
+            && !super::super::plan::is_ft_score_column(&field.column)
+            && super::super::eval::field_matches_qualifier(field, qualifier))
+        .then_some(slot)
+    });
+    if layout.columns.is_empty() || !visible.eq(layout.columns.iter().copied()) {
+        return None;
+    }
+    for (&slot, field) in layout.columns.iter().zip(&layout.output) {
+        let source = &layout.input[slot].meta;
+        if !source.ptr_eq(&field.meta) && **source != *field.meta {
+            return None;
+        }
+    }
+    Some(layout)
+}
+
 pub(crate) fn compile_column_output_layout(plan: &PhysicalPlan) -> Option<Arc<ColumnOutputLayout>> {
     let projection = final_projection(plan)?;
     if hash_aggregate_node(plan).is_some()
@@ -96,6 +122,10 @@ pub(crate) fn compile_column_output_layout(plan: &PhysicalPlan) -> Option<Arc<Co
 }
 
 impl ColumnOutputLayout {
+    pub(in crate::engine::executor::select) fn output_fields(&self) -> &[PlanField] {
+        &self.output
+    }
+
     pub(super) fn template(&self) -> Vec<PlanField> {
         self.output.clone()
     }

@@ -177,7 +177,13 @@ impl Scheduler {
 
     fn try_reserve(&self, priority: Priority) -> bool {
         let index = priority as usize;
-        if self.counters[index].active.load(Ordering::Acquire) >= self.limits[index] {
+        // Only restrict new LOW admissions. Never revoke running work or
+        // remove the last slot, including the single-worker configuration.
+        let mut class_limit = self.limits[index];
+        if priority == Priority::Low && crate::engine::memory_reclaimer::pressure_backoff() {
+            class_limit = class_limit.div_ceil(2);
+        }
+        if self.counters[index].active.load(Ordering::Acquire) >= class_limit {
             return false;
         }
         // Non-HIGH work never consumes the final worker needed to prepare a

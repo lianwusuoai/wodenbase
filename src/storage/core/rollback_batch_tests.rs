@@ -1678,3 +1678,80 @@ fn memory_review_1213_reopen_statement() {
 fn memory_governance_emergency_exhaustion_preserves_fail_stop_and_recovers() {
     memory_review_1213_rollback("exhausted", true, 0);
 }
+
+#[test]
+fn snapshot_index_reads_retry_after_rollback() {
+    let dir = test_dir();
+    let engine = open_engine(dir.path(), DurabilityMode::Memory);
+    seed(&engine, 8);
+    let db = engine.database();
+    let table = db.table("test.rb").unwrap();
+    let index = table.indexes.iter().find(|i| i.name == "uv").unwrap();
+    let handle = db.cached_index_handle(table.id, &index.name).unwrap();
+    let reader = db.begin_txn().unwrap();
+    let key = IndexKey::from(vec![crate::storage::schema::KeyPart::Int(3)]);
+    let expected = db
+        .lookup_index_entries_visible(&table, index, key.clone(), reader)
+        .unwrap();
+    assert_eq!(expected.len(), 1);
+    for kind in ["exact", "prefix", "batch"] {
+        let writer = db.begin_txn().unwrap();
+        db.delete_rows(writer, "test.rb", None, |_| Ok(true))
+            .unwrap();
+        let rollback = db.clone();
+        index_repair_cleanup_test_hook::AFTER_POINT_PROBE.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                rollback.rollback_txn(writer.txn_id).unwrap()
+            }));
+        });
+        let actual = match kind {
+            "exact" => db.lookup_index_entries_visible(&table, index, key.clone(), reader),
+            "prefix" => db.prefix_index_entries_visible(&table, index, key.clone(), reader),
+            _ => db.lookup_index_entries_many_visible_with_handle(
+                &handle,
+                &table,
+                index,
+                std::slice::from_ref(&key),
+                reader,
+            ),
+        }
+        .unwrap();
+        assert!(
+            !db.has_pending_index_repairs(),
+            "{kind} did not trigger rollback"
+        );
+        assert_eq!(actual, expected, "{kind}");
+    }
+    db.rollback_txn(reader.txn_id).unwrap();
+}
+
+#[test]
+fn snapshot_index_reads_discard_transient_miss() {
+    let dir = test_dir();
+    let engine = open_engine(dir.path(), DurabilityMode::Memory);
+    seed(&engine, 8);
+    let db = engine.database();
+    let table = db.table("test.rb").unwrap();
+    let index = table.indexes.iter().find(|i| i.name == "uv").unwrap();
+    let key = IndexKey::from(vec![crate::storage::schema::KeyPart::Int(3)]);
+    let reader = db.begin_txn().unwrap();
+    // A reader sampling only the presence of retired keys before and after
+    // this walk would incorrectly certify the missing match.
+    let result = db
+        .try_physical_index_probe(&table, index, reader, || {
+            let writer = db.begin_txn()?;
+            db.delete_rows(writer, "test.rb", None, |_| Ok(true))?;
+            let ids = db.lookup_index(&table, index, key.clone())?;
+            db.rollback_txn(writer.txn_id)?;
+            assert!(ids.is_empty());
+            Ok(ids)
+        })
+        .unwrap();
+    assert!(result.is_none());
+    let handle = db.cached_index_handle(table.id, &index.name).unwrap();
+    let matches = db
+        .keys_with_visible_match_sorted_with_handle(&handle, &table, index, &[key], reader)
+        .unwrap();
+    assert_eq!(matches, vec![true]);
+    db.rollback_txn(reader.txn_id).unwrap();
+}

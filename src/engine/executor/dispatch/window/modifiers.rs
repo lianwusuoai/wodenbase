@@ -120,6 +120,27 @@ impl PartitionInput<'_> {
     ) -> Result<(), QueryError> {
         let mut charge = ScopedCharge::new(0);
         let values = self.evaluate_once(arg, &mut charge)?;
+        // Reuse the evaluated operands, including volatile expressions.
+        // Fall back without evaluating them again when the workspace is full.
+        if let Some(func) = A::FLOAT_SLIDE {
+            use crate::engine::executor::vec::window;
+            if !distinct
+                && !crate::engine::expr::windowing_use_high_precision()
+                && aggregate::can_slide(frames)
+                && window::float_partition(&values)
+                && charge.add_within(
+                    values.len().saturating_mul(size_of::<Value>()),
+                    charge.remaining(),
+                )
+            {
+                let out =
+                    window::sliding_aggregate(func, &values, |i| (frames[i].start, frames[i].end))?;
+                for (&row, value) in self.partition.iter().zip(out) {
+                    result[row] = value;
+                }
+                return Ok(());
+            }
+        }
         let collation =
             crate::engine::expr::expr_collation(arg, &synthetic_set_op_schema(self.columns))
                 .map(|c| c.collation_id);

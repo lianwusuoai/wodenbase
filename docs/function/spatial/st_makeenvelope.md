@@ -19,7 +19,7 @@ ST_MAKEENVELOPE(point1, point2)
 
 ## Return Value
 
-Returns a GEOMETRY value; returns `NULL` when any required argument is `NULL`.
+Both points must have the same planar SRID. The result has SRID 0 even for projected inputs. A NULL argument returns NULL.
 
 ## Examples
 

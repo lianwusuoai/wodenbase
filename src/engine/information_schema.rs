@@ -173,11 +173,27 @@ pub(crate) struct SystemScanRequest {
     pub table_schema: Option<String>,
     pub table_name: Option<String>,
     pub column_name: Option<String>,
+    /// Optional ASCII candidate set. Full SQL predicates are still evaluated.
+    pub column_candidates: Vec<String>,
     pub storage_id: Option<u64>,
     /// Safe equality conjuncts extracted from the original predicate. System
     /// producers may use these for direct lookup; the executor always
     /// re-evaluates the complete predicate as the correctness oracle.
     pub equalities: Vec<(String, Value)>,
+}
+
+impl SystemScanRequest {
+    fn matches_column(&self, column: &str) -> bool {
+        self.column_name
+            .as_deref()
+            .is_none_or(|wanted| wanted.eq_ignore_ascii_case(column))
+            && (self.column_candidates.is_empty()
+                || !column.is_ascii()
+                || self
+                    .column_candidates
+                    .iter()
+                    .any(|wanted| wanted.eq_ignore_ascii_case(column.trim_end_matches(' '))))
+    }
 }
 
 /// A conservative candidate filter. Keep non-ASCII, control characters
@@ -2651,7 +2667,11 @@ pub(crate) fn columns_for_table_name(table_name: &str) -> Result<Vec<Column>, Qu
                     collation_coercibility: Some(2),
                     dynamic_parameter: false,
                     round_decimal_result: false,
+                    derived_origin: None,
                     canonical_metadata_name: true,
+                    temporal_extremum: false,
+                    group_concat: false,
+                    numeric_field: false,
                     wire_type,
                     schema: def.schema.to_string(),
                     table: def.name.to_string(),
@@ -3968,11 +3988,7 @@ impl ColumnMetadataCursor {
                         ColumnSource::View(v) => &v.columns[idx].name,
                         _ => unreachable!(),
                     };
-                    if request
-                        .column_name
-                        .as_deref()
-                        .is_some_and(|w| !w.eq_ignore_ascii_case(col))
-                    {
+                    if !request.matches_column(col) {
                         continue;
                     }
                     let privileges = checker.for_column(col);
@@ -4043,11 +4059,7 @@ fn append_table_column_rows(
     }
     let mut privilege_checker = vis.column_privilege_checker(&table.database, &table.name);
     for (ordinal, (_, column)) in table.iter_visible_columns().enumerate() {
-        if request
-            .column_name
-            .as_deref()
-            .is_some_and(|wanted| !wanted.eq_ignore_ascii_case(&column.name))
-        {
+        if !request.matches_column(&column.name) {
             continue;
         }
         let privileges = privilege_checker.for_column(&column.name);
@@ -4072,11 +4084,7 @@ fn append_view_column_rows(
     }
     let mut privilege_checker = vis.column_privilege_checker(&view.database, &view.name);
     for (idx, column) in view.columns.iter().enumerate() {
-        if request
-            .column_name
-            .as_deref()
-            .is_some_and(|wanted| !wanted.eq_ignore_ascii_case(&column.name))
-        {
+        if !request.matches_column(&column.name) {
             continue;
         }
         let privileges = privilege_checker.for_column(&column.name);
@@ -4105,11 +4113,7 @@ fn append_system_columns_rows(
     let mut privilege_checker = vis.column_privilege_checker(def.schema, def.name);
     for idx in range {
         let column = &def.columns[idx];
-        if request
-            .column_name
-            .as_deref()
-            .is_some_and(|wanted| !wanted.eq_ignore_ascii_case(column.name))
-        {
+        if !request.matches_column(column.name) {
             continue;
         }
         let privileges = privilege_checker.for_column(column.name);
@@ -4392,6 +4396,15 @@ fn statistics_rows(
     Ok(rows)
 }
 
+/// Indexes may store a normalized name or the spelling used in ALTER TABLE.
+/// Resolve ordinary key parts against the live column for both name and nullability.
+pub(super) fn index_column_metadata(table: &TableSchema, name: &str) -> (Value, bool) {
+    match table.live_column(name) {
+        Some(column) => (s(&column.name), column.nullable),
+        None => (s(name), false),
+    }
+}
+
 fn append_table_statistics_rows(
     db: &Database,
     rows: &mut Vec<Vec<Value>>,
@@ -4428,21 +4441,8 @@ fn append_table_statistics_rows(
                         if expr.nullable { "YES" } else { "" },
                     )
                 } else {
-                    let label = table
-                        .columns
-                        .iter()
-                        .find(|col| col.name.eq_ignore_ascii_case(column))
-                        .map(|col| if col.nullable { "YES" } else { "" })
-                        .unwrap_or("");
-                    (
-                        s(table
-                            .column_index(column)
-                            .ok()
-                            .map(|i| table.columns[i].name.as_str())
-                            .unwrap_or(column)),
-                        Value::Null,
-                        label,
-                    )
+                    let (name, nullable) = index_column_metadata(table, column);
+                    (name, Value::Null, if nullable { "YES" } else { "" })
                 };
             let sub_part = if matches!(column_value, Value::Null) {
                 // Expression key parts can't have a prefix length.
@@ -4595,6 +4595,7 @@ fn key_column_usage_rows(
                 if index.key_expression(idx).is_some() {
                     continue;
                 }
+                let (name, _) = index_column_metadata(&table, column);
                 rows.push(vec![
                     s("def"),
                     s(&table.database),
@@ -4602,7 +4603,7 @@ fn key_column_usage_rows(
                     s("def"),
                     s(&table.database),
                     s(&table.name),
-                    s(column),
+                    name,
                     Value::Int((idx + 1) as i64),
                     Value::Null,
                     Value::Null,
@@ -6897,7 +6898,12 @@ fn innodb_fields_rows(db: &Database) -> Result<Vec<Vec<Value>>, QueryError> {
             for (ordinal, index) in table.iter_public_indexes().enumerate() {
                 let index_id = synth_index_id(object.storage_id, ordinal);
                 for (pos, col) in index.columns.iter().enumerate() {
-                    rows.push(vec![Value::Int(index_id), s(col), Value::Int(pos as i64)]);
+                    let name = if index.key_expression(pos).is_some() {
+                        s(col)
+                    } else {
+                        index_column_metadata(table, col).0
+                    };
+                    rows.push(vec![Value::Int(index_id), name, Value::Int(pos as i64)]);
                 }
             }
         }

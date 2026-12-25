@@ -416,3 +416,129 @@ fn merge_fanin_is_bounded_by_live_headroom_and_explicit_tuning() {
     });
     assert_eq!(budget.used(), 0);
 }
+
+#[test]
+fn inline_column_sort_preserves_selected_ties_and_releases_memory() {
+    use super::super::batch::Selection;
+    use crate::engine::executor::mem_budget::{with_query_budget, MemBudget};
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let schema = Arc::new(BatchSchema::new(
+        ["k", "k2", "ordinal"]
+            .into_iter()
+            .map(|name| BatchField {
+                table: "t".into(),
+                alias: None,
+                name: name.into(),
+                column_type: ColumnType::LongLong,
+                source: Default::default(),
+            })
+            .collect(),
+    ));
+    for limit in [2048, 1 << 20] {
+        let budget = Arc::new(MemBudget::new(8 << 20));
+        with_query_budget(budget.clone(), || {
+            let mut tuning = crate::engine::executor::tuning::current_or_capture();
+            tuning.sort_run_bytes = Some(limit);
+            tuning.sort_merge_fanin = Some(2);
+            let _tuning = crate::engine::executor::tuning::enter(tuning);
+            let mut expected = Vec::new();
+            let batches = (0..3)
+                .map(|part| {
+                    let ids = (0..97).map(|i| part * 97 + i).collect::<Vec<i64>>();
+                    let selected = (0..97).filter(|i| i % 3 != 1).collect::<Vec<u32>>();
+                    let key = |i: i64| if i % 7 == 0 { None } else { Some(i % 5) };
+                    for &idx in &selected {
+                        let i = ids[idx as usize];
+                        expected.push((key(i), i % 2, i));
+                    }
+                    Batch::new(
+                        schema.clone(),
+                        vec![
+                            ColumnVector::from_values(
+                                ids.iter()
+                                    .map(|&i| key(i).map_or(Value::Null, Value::Int))
+                                    .collect(),
+                            ),
+                            ColumnVector::from_values(
+                                ids.iter().map(|&i| Value::Int(i % 2)).collect(),
+                            ),
+                            ColumnVector::from_values(ids.into_iter().map(Value::Int).collect()),
+                        ],
+                    )
+                    .with_selection(Selection::Indices(selected))
+                })
+                .collect();
+            expected.sort_by_key(|&(k, k2, _)| (k, k2));
+            let input = MaterializedBatchOperator::new(schema.clone(), batches);
+            let mut sort = ExternalSortBatchOperator::new(
+                None,
+                Box::new(input),
+                schema.clone(),
+                BatchProperties {
+                    ordering: BatchOrdering::Ordered(vec![]),
+                    partitioning: BatchPartitioning::Single,
+                },
+                vec![SortKeySource::Column(0), SortKeySource::Column(1)],
+                (0..2)
+                    .map(|_| crate::engine::executor::sort::SortField {
+                        ascending: true,
+                        nulls_first: true,
+                        collation_id: None,
+                    })
+                    .collect(),
+                dir.path(),
+            );
+            sort.initialize().unwrap();
+            assert_eq!(budget.spill_bytes() > 0, limit == 2048);
+            for (k, k2, id) in expected {
+                assert_eq!(
+                    sort.next_values().unwrap().unwrap(),
+                    vec![
+                        k.map_or(Value::Null, Value::Int),
+                        Value::Int(k2),
+                        Value::Int(id)
+                    ]
+                );
+            }
+            assert!(sort.next_values().unwrap().is_none());
+        });
+        assert_eq!(budget.used(), 0);
+        assert_eq!(budget.spill_bytes(), 0);
+    }
+}
+
+#[test]
+fn inline_sort_admission_respects_run_and_query_headroom_on_early_drop() {
+    use crate::engine::executor::mem_budget::{self, MemBudget};
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let slots = 8 * std::mem::size_of::<SortRow>();
+    let width = std::mem::size_of::<Value>();
+    for (run_rows, query_rows, visible, expected) in [
+        (3, 12, 10, 3),
+        (12, 5, 10, 5),
+        (12, 12, 10, 8),
+        (12, 12, 2, 2),
+    ] {
+        let budget = Arc::new(MemBudget::new(slots + query_rows * width));
+        mem_budget::with_query_budget(budget.clone(), || {
+            let schema = Arc::new(BatchSchema::new(vec![]));
+            let mut run =
+                RunGeneration::new(dir.path(), &[], false, schema, slots + run_rows * width);
+            mem_budget::try_reserve_vec_hard(
+                &mut run.rows,
+                8,
+                &mut run.capacity_charge,
+                "test slots",
+            )
+            .unwrap();
+            let mut credit = run.charge.sibling();
+            let first = run.admit_inline(width, visible, &mut credit).unwrap();
+            assert_eq!(budget.used(), slots + expected * width);
+            drop(credit);
+            assert_eq!(budget.used(), slots + width);
+            drop(first);
+            assert_eq!(budget.used(), slots);
+        });
+        assert_eq!(budget.used(), 0);
+    }
+}

@@ -25,6 +25,7 @@ pub(super) struct StorageBatchStream {
     pub(super) visited_storage_ids: std::collections::HashSet<u64>,
     pub(super) schema: Arc<BatchSchema>,
     pub(super) direct_scratch: crate::storage::DirectScanScratch,
+    append_row_id: bool,
     full_heap_scans: Option<Arc<[(u64, crate::storage::FullHeapScan)]>>,
 }
 
@@ -260,9 +261,26 @@ impl StorageBatchStream {
             pending: std::collections::VecDeque::new(),
             visited_storage_ids: std::collections::HashSet::new(),
             direct_scratch: crate::storage::DirectScanScratch::default(),
+            append_row_id: false,
             full_heap_scans: None,
             schema,
         })
+    }
+
+    /// Private, non-SQL lane for a non-partitioned TopK scan. Bind the
+    /// predicate before adding it so it cannot shadow a user column.
+    pub(super) fn append_row_id(&mut self, charge: Option<mem_budget::ScopedCharge>) {
+        self._task_charge = charge.map(Arc::new);
+        self.append_row_id = true;
+        let mut fields = self.schema.fields().to_vec();
+        fields.push(BatchField {
+            table: String::new(),
+            alias: None,
+            name: String::new(),
+            column_type: ColumnType::LongLong,
+            source: Default::default(),
+        });
+        self.schema = Arc::new(BatchSchema::new(fields));
     }
 
     fn track_full_heap_scans(
@@ -351,8 +369,9 @@ impl BatchOperator for StorageBatchStream {
                 crate::engine::executor::partition_router::record_partition_visit();
             }
             let mut output = ScanBatchBuilder::new(self.schema.clone(), batch_rows);
-            if crate::storage::rowid::query_column_index(&self.table.schema)
-                .is_some_and(|index| self.schema_cols.contains(&index))
+            if self.append_row_id
+                || crate::storage::rowid::query_column_index(&self.table.schema)
+                    .is_some_and(|index| self.schema_cols.contains(&index))
             {
                 self.db.scan_rows_columns_storage_streaming_range_with_ids(
                     &self.table.schema,
@@ -361,9 +380,15 @@ impl BatchOperator for StorageBatchStream {
                     &self.schema_cols,
                     task.page_lo,
                     task.page_hi,
-                    |_, values| {
+                    |row_id, values| {
                         for (column, value) in output.columns.iter_mut().zip(values) {
                             column.push(value);
+                        }
+                        if self.append_row_id {
+                            // 32 page bits + 16 slot bits fit exactly in a signed lane.
+                            let address = crate::storage::rowid::encode(0, row_id);
+                            output.columns[self.schema_cols.len()]
+                                .push_lossless_i64(Some(address as i64));
                         }
                         output.finish_row()?;
                         Ok(())
@@ -372,10 +397,26 @@ impl BatchOperator for StorageBatchStream {
                 self.pending.extend(output.finish()?);
                 continue;
             }
+            // The input plan checks storage kinds per layout. Check the
+            // destination kinds once per morsel to preserve all conversions.
+            let signed_lanes = output
+                .columns
+                .iter()
+                .all(|column| matches!(column, ColumnAccumulator::I64 { .. }));
             let mut fallback_values = Vec::with_capacity(self.schema_cols.len());
             let mut consume = |hit: crate::storage::PayloadStreamHit<'_>| {
                 match hit {
                     crate::storage::PayloadStreamHit::Payload(payload) => {
+                        if signed_lanes
+                            && payload.plan.decode_signed_scan(
+                                payload.payload,
+                                payload.layout_id,
+                                payload.has_external,
+                                |dest, value| output.columns[dest].push_lossless_i64(value),
+                            )?
+                        {
+                            return output.finish_row();
+                        }
                         let fast = crate::storage::decode_row_into_sink_fast(
                             payload.payload,
                             payload.codec,

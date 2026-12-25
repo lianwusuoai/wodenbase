@@ -1,18 +1,24 @@
 # Startup Config File
 
-wodenbase reads a single startup config file only when `--config` is passed explicitly:
+Start wodenbase without a configuration file for a [local trial](../README.md#quick-start).
+For a repeatable deployment, adapt the [sample configuration](../wodenbase.cnf.example)
+and select it explicitly.
 
 ```bash
 wodenbase --config /etc/wodenbase/wodenbase.cnf
 ```
 
-When this option is not specified, startup behavior is unchanged. wodenbase does not
-automatically scan `/etc/my.cnf`, the user's home directory, or the data directory,
-and it does not support `!include`, `!includedir`, `--defaults-file`, group suffixes,
-or `print-defaults`.
+The standalone server reads one startup file when you specify `--config`.
+The [Docker image](docker.md#configuration-and-storage) and service installers
+supply a path for you. The server does not scan `/etc/my.cnf`, the user's home
+directory or the data directory for startup files. It rejects `!include`,
+`!includedir`, `--defaults-file`, group suffixes and `print-defaults`.
 
-The default MySQL protocol port is `8738`. Override it with `--port`,
-`WB_PORT`, or the `port` config option.
+The MySQL listener defaults to `0.0.0.0:8738` (all IPv4 interfaces).
+Change the address with `--host`, `WB_HOST` or `host` in the file.
+Change the port with `--port`, `WB_PORT` or `port` in the file.
+Check [precedence](#precedence-and-when-settings-take-effect) when combining
+startup options with persisted system variables.
 
 ## Startup Log
 
@@ -33,6 +39,12 @@ engine initialization, and binary log initialization diagnostics. The default is
 `summary`; other values are rejected. Detailed lines carry a `[debug]` prefix.
 The `engine_init` timing covers database initialization and is distinct from
 the total server startup time. This option does not control runtime query logs.
+
+On Windows, when a MySQL or HTTPS listener uses TLS, a worker initializes
+the TLS provider's secure random source before the server reports readiness.
+This one-time work can overlap storage recovery and replication startup. A failure
+stops startup. Debug logging reports the worker time as `tls_random_init`.
+Each connection still performs its own negotiated handshake.
 
 On Unix, the single-use binlog recovery handoff checks file contents with
 streaming SHA-256 fingerprints as well as file metadata. Same-size writes
@@ -113,8 +125,9 @@ backups and copies of these files with the same permissions. Channel passwords
 are not encrypted at rest.
 
 Writable startup verifies metadata directory permissions before recovery.
-Server-owned data-root and `system` directories have group/other write bits
-removed; private replication directories are secured to `0700`. Permission
+The server-owned data root is secured to `0700`; `system` directories have
+group/other write bits removed. Private replication directories are also
+secured to `0700`. New Unix server files use a process umask of at least `0077`. Permission
 changes must actually take effect. Wrong ownership and unsafe credential files
 remain errors. See [Running wodenbase on WSL](wsl.md) for Windows-mounted drives,
 DrvFS `metadata`, and troubleshooting.
@@ -124,7 +137,8 @@ DrvFS `metadata`, and troubleshooting.
 `tokio_workers` (`WB_TOKIO_WORKERS`) sets the number of connection reactors
 at startup, in the range 1..1024. It is a config/environment option, not a CLI
 flag. By default, the reactor count is four times the available CPU parallelism,
-with a minimum of 16.
+with a minimum of 16 and a maximum of 64. For example, a 48-CPU server uses
+64 reactors by default. Explicit settings above 64 remain valid through 1024.
 On Linux, `tokio_affinity=auto` (`WB_TOKIO_AFFINITY`, the default) assigns
 one allowed CPU to each reactor when the reactor count fits the calling
 thread's effective CPU affinity mask and CPU quota. Sparse CPU masks and cgroup restrictions
@@ -429,8 +443,11 @@ can close immediately.
   with `CHANGE WB MASTER TO`. If the existing `WB_ROLE` conflicts with the
   read-only replica role, change it to `auto` or `replica`; the repair does not
   automatically restore the original primary identity.
-- A native replica without a configured source is allowed to start in order to
-  receive administrative SQL, while business writes are still refused.
+- An existing, seeded native replica can start without a source for read-only
+  access and administration. An unseeded replica needs a source before it can
+  accept SQL. After `RESET WB REPLICATION`, remove the startup source if the
+  replica should stay detached. Otherwise startup can install a new base backup.
+  See [native replication administration](native-replication.md#status-and-administration).
 - Environment variables for logical replication are used only to initialize the
   channel the first time. Persisted configuration takes precedence; `RESET
   REPLICA ALL` stores a deletion marker so a restart does not recreate the
@@ -567,11 +584,28 @@ persistence, with a range of 1..65535, and affect real auto-increment value
 allocation; when the offset is greater than the increment, allocation uses offset
 1.
 
-Replication parallelism/checkpoint tuning behaviors are still unimplemented;
-some variables are read-only, others only accept compatibility configuration and
-echo it back, and none support persistence — the registered metadata is
-authoritative. These limitations do not represent full MySQL feature
-compatibility.
+### Parallel MySQL replication
+
+Use `repl_apply_workers` in the startup file or `WB_REPL_APPLY_WORKERS`
+to set the per-channel worker limit from 1 to 16. The default is 1. With
+multiple workers, independent GTID row transactions can execute concurrently
+and commit in source order. The read-only global variables `replica_parallel_workers`
+and `slave_parallel_workers` report the configured limit.
+
+```sql
+SELECT @@GLOBAL.replica_parallel_workers;
+SHOW RELAYLOG STATUS;
+```
+
+Check `Parallel_transactions` and `Max_parallel_width` during catch-up.
+[Relay status](statement/replication/show-relaylog-events.md#relay-backlog)
+also reports pending work. See [parallel apply](configuration-resources.md#parallel-apply)
+for eligibility, resource limits and serial execution.
+
+MySQL settings such as `replica_parallel_type`, `replica_checkpoint_group` and
+`replica_checkpoint_period` retain their configured values for compatibility.
+They do not select the scheduler or control checkpoint timing. These variables
+and the worker limit cannot be changed with `SET PERSIST`.
 
 ### Connection Initialization SQL: init_connect
 
@@ -706,12 +740,17 @@ See [External AI calls](configuration-services.md#external-ai-calls) for setting
 
 ## HTTP SQL calls
 
-<a id="date-name-locales"></a>
 See [HTTP SQL calls](configuration-services.md#http-sql-calls) for settings and behavior.
+
+## Date name locales
+
+See [date name locales](configuration-services.md#date-name-locales) for the
+values of `lc_time_names` and their effect on date formatting.
 
 ## REST SQL listener
 
-See [REST SQL listener](configuration-services.md#rest-sql-listener) for settings and behavior.
+[REST SQL and MCP](configuration-services.md#rest-sql-listener) share listener
+settings. Enable each interface independently with `rest_enabled` or `mcp_enabled`.
 
 ## Recycle Bin
 

@@ -1,6 +1,6 @@
 # Spatial Functions
 
-## Spatial Inputs and Diagnostics
+## Overview
 
 See [spatial data types](../../data-types.md#9-spatial-types) for GEOMETRY
 storage and type constraints. Use the appropriate [WKT](st_geomfromtext.md),
@@ -130,7 +130,7 @@ for candidate filtering and exact predicate checks.
 
 ### Planar constructive functions
 
-All inputs must be valid and share a non-geographic SRID. The result keeps that SRID. An empty set yields an empty geometry collection. SQL NULL propagates. Overlay accepts points and multipoints, polygon and multipolygon pairs, and line clipping by a polygon. Line overlays retain isolated intersections and subtract collinear overlap intervals. Unsupported combinations raise an error. A polygon intersection returns the area when present, or the shared edges and points when the area is empty. Vertex order, ring orientation and floating-point rounding may differ from MySQL.
+All inputs must be valid and share a non-geographic SRID. The result keeps that SRID. An empty set yields an empty geometry collection. SQL NULL propagates. Overlay accepts points and multipoints, polygon and multipolygon pairs, and line clipping by a polygon. Line overlays retain isolated intersections and subtract collinear overlap intervals. Unsupported combinations raise an error. Intersections include isolated points and shared edges outside any higher-dimensional result. Subtracting a point from a collection removes matching isolated points and preserves lines and polygons. Vertex order, ring orientation and floating-point rounding may differ from MySQL.
 
 The workspace limit is 1,048,576 units per operation. For two inputs of N and M vertices the bound is N + M + N × M. Buffer expansion uses the input vertex count times the greater of 32 and the requested resolution. The query memory budget can reject smaller operations.
 
@@ -145,8 +145,8 @@ SQL NULL, an empty geometry and an unsupported geometry type are distinct inputs
 | Input/result case | Behavior |
 | --- | --- |
 | SQL NULL ordinary spatial operand | SQL NULL after arity validation |
-| NULL member of LINESTRING/POLYGON/Multi/collection constructors | Error rather than silently skipping it |
-| Empty input to distance/predicates | NULL where no distance/relation exists |
+| NULL member of LINESTRING/POLYGON/Multi/collection constructors | A literal NULL raises 1367. A geometry expression that evaluates to NULL propagates NULL. |
+| Empty input to distance/predicates | NULL where no distance/relation exists. ST_EQUALS returns true for two empty geometries and false for one empty geometry. |
 | Point/Point ST_TOUCHES or ST_CROSSES | NULL (inapplicable relationship) |
 | Wrong type for a component accessor | NULL where inapplicable, or the stated type error |
 | Malformed bytes, unknown SRID, mismatched two-input SRIDs | Error |
@@ -190,16 +190,16 @@ EPSG:4326 WKT uses latitude/longitude by default; GeoJSON coordinate arrays use
 longitude/latitude. For example ST_GEOMFROMTEXT('POINT(39.9 116.4)',4326) represents
 Beijing, while GeoJSON uses [116.4,39.9]. GeoJSON defaults to SRID 4326; an explicit
 Cartesian SRID 0 retains X/Y coordinates. GeoJSON options control extra-dimension
-handling; only the supported 2D internal geometry result is constructed.
+handling. All ordinates must be numeric, including any discarded by options 2 through 4.
 
-Serializers (`ST_ASBINARY`, `ST_ASTEXT`, and their aliases) implement the
-single-geometry output form only. The optional MySQL axis-order output argument
-of these serializers is rejected; axis-order handling belongs to the
-constructors above.
+`ST_ASBINARY`, `ST_ASTEXT`, `ST_ASWKB` and `ST_ASWKT` accept the same
+axis-order option as a second argument. It controls geographic output order.
+For example, `ST_ASTEXT(ST_GEOMFROMTEXT('POINT(1 2)',4326),'axis-order=long-lat')`
+returns `POINT(2 1)`. Invalid keys, values, malformed pairs and duplicate
+keys raise errors 3558, 3559, 3560 and 3564 respectively.
 
 ST_X/ST_Y are ordinate accessors. Geographic longitude/latitude accessors obey the
 SRS axes and coordinate ranges. Setter overloads return a GEOMETRY; getters return
 DOUBLE. ST_SRID assigns an SRS identity with the current axis-order adjustment,
 whereas ST_TRANSFORM performs only its supported projection conversions. ST_SWAPXY
-exchanges ordinates without projecting. Output WKT/WKB axis-order options are not
-implemented; use the documented single-argument output forms.
+exchanges ordinates without projecting.

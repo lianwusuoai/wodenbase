@@ -389,12 +389,14 @@ fn drop_column_crash_child() {
     };
     let directory = std::env::var("WB_DROP_COLUMN_CRASH_DIR").unwrap();
     let engine = Arc::new(open_strict_test_engine(std::path::Path::new(&directory)));
+    let setup = crate::platform::fs::FixtureSyncBatch::new(engine.database().data_dir()).unwrap();
     engine.execute("CREATE TABLE t(id INT AUTO_INCREMENT PRIMARY KEY,a INT,b INT,UNIQUE ab(a,b),INDEX ba(b,a))").unwrap();
     engine
         .execute("INSERT INTO t VALUES(1,10,100),(2,20,200)")
         .unwrap();
     engine.execute("ALTER TABLE t AUTO_INCREMENT=1000").unwrap();
     engine.checkpoint().unwrap();
+    setup.finish().unwrap();
     let hook = if phase == "before" {
         engine.database().install_online_copy_publish_test_hook()
     } else {

@@ -50,6 +50,7 @@ pub(super) use hash_join::try_vec_hash_join;
 #[cfg(test)]
 pub(crate) use hash_join::HashJoinBatchOperator;
 use hash_join::{try_build_vec_hash_join_input, try_build_vec_nested_loop_join_input};
+mod late_topk;
 mod topn;
 #[cfg(test)]
 pub(crate) use topn::EXACT_RAND_INDEX_TOP_ONE_HITS;
@@ -58,6 +59,7 @@ mod scan;
 pub(crate) use scan::*;
 mod column_output;
 use column_output::current_column_output_layout;
+pub(super) use column_output::qualified_output_layout;
 pub(crate) use column_output::{
     compile_column_output_layout, enter_column_output_layout, ColumnOutputLayout,
 };
@@ -587,20 +589,32 @@ fn plan_output_template(plan: &PhysicalPlan) -> Vec<PlanField> {
         ..
     } = plan
     {
+        use crate::parser::JoinType;
         if matches!(
             join_type,
-            crate::parser::JoinType::Inner
-                | crate::parser::JoinType::Semi
-                | crate::parser::JoinType::Anti
+            JoinType::Inner | JoinType::Left | JoinType::Semi | JoinType::Anti
         ) {
             let mut fields = plan_output_template(left);
-            if matches!(join_type, crate::parser::JoinType::Inner) {
-                fields.extend(cached_table_template(
+            if matches!(join_type, JoinType::Inner | JoinType::Left) {
+                let mut right = cached_table_template(
                     right_table,
                     right_projected_columns
                         .as_deref()
                         .map(|columns| columns.as_slice()),
-                ));
+                );
+                // Mirror mark_outer_join_fields without rebuilding the entire
+                // left spine or mutating the base table's shared metadata.
+                if *join_type == JoinType::Left {
+                    let flag = crate::mysql::protocol::NOT_NULL_FLAG;
+                    for field in &mut right {
+                        if field.source.flags & flag != 0 {
+                            let mut meta = (*field.meta).clone();
+                            meta.source.flags &= !flag;
+                            field.meta = super::plan::intern_col_meta(meta);
+                        }
+                    }
+                }
+                fields.extend(right);
             }
             return fields;
         }
@@ -1797,7 +1811,7 @@ pub(crate) enum VecResultProjection {
 pub(crate) static NATIVE_RESULT_BATCH_HITS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
-fn hash_aggregate_node(plan: &PhysicalPlan) -> Option<&PhysicalPlan> {
+pub(super) fn hash_aggregate_node(plan: &PhysicalPlan) -> Option<&PhysicalPlan> {
     match plan {
         node @ (PhysicalPlan::HashAggregate { .. }
         | PhysicalPlan::StreamingAggregate { .. }
@@ -1871,7 +1885,7 @@ fn preflight_aggregate_result_layout(
     layout: HashAggPreflight,
     projection: &[SelectItem],
 ) -> Option<(Vec<PlanField>, Vec<VecResultProjection>, bool)> {
-    let schema = layout.output_schema.clone();
+    let mut compile = expr_batch::post_aggregate_compiler(&layout.output_schema);
     let mut output = Vec::with_capacity(projection.len());
     let mut expression_count = 0usize;
     let mut has_erroring_expression = false;
@@ -1910,7 +1924,7 @@ fn preflight_aggregate_result_layout(
             &layout.group_exprs,
             &layout.aggregate_keys,
         )?;
-        let program = expr_batch::compile_post_aggregate(&rewritten, &schema).ok()??;
+        let program = compile(&rewritten)?;
         let capability = program.capability();
         expression_count += 1;
         has_erroring_expression |= capability.requires_ordered_evaluation();
@@ -2104,7 +2118,8 @@ fn preflight_result_projection(
                 let ordered_value_kernel = !source_sensitive_number_rendering
                     && !source_sensitive_value_provenance
                     && !source_sensitive_string_coercion
-                    && program.has_ordered_value_kernel_root();
+                    && (program.has_ordered_value_kernel_root()
+                        || program.has_ordered_integer_case(&schema));
                 if crate::engine::expr::strict_numeric_materialization_active()
                     || (!typed_value_operations
                         && !ordered_value_kernel
@@ -2459,6 +2474,19 @@ struct NativeVecCompiler;
 
 impl NativeVecCompiler {
     fn compile<'a>(
+        db: &'a Arc<Database>,
+        txn: TxnView,
+        plan: &'a PhysicalPlan,
+        unordered_distinct: bool,
+    ) -> Result<NativeCompileOutcome<'a>, QueryError> {
+        crate::util::stack::with_stack(
+            crate::engine::executor::mem_budget::ControlledMemoryCategory::Executor,
+            || Self::compile_inner(db, txn, plan, unordered_distinct),
+        )?
+    }
+
+    #[inline(never)]
+    fn compile_inner<'a>(
         db: &'a Arc<Database>,
         txn: TxnView,
         plan: &'a PhysicalPlan,
@@ -2935,6 +2963,15 @@ fn try_native_vec_input_stream_checked<'a>(
     plan: &'a PhysicalPlan,
     unordered_distinct: bool,
 ) -> Result<Option<VecBatchInput<'a>>, QueryError> {
+    compile_with_analysis(plan, || {
+        NativeVecCompiler::compile(db, txn, plan, unordered_distinct)
+    })
+}
+
+fn compile_with_analysis<'a>(
+    plan: &'a PhysicalPlan,
+    compile: impl FnOnce() -> Result<NativeCompileOutcome<'a>, QueryError>,
+) -> Result<Option<VecBatchInput<'a>>, QueryError> {
     let analyze_started = std::time::Instant::now();
     // Candidate generation can finish during open, including the empty case.
     let zone_io = (analyze_stats::is_recording()
@@ -2968,11 +3005,7 @@ fn try_native_vec_input_stream_checked<'a>(
         .map(|(_, counter)| std::sync::Arc::clone(counter));
     let compiled = crate::engine::executor::partition_router::with_partition_visit_collector(
         compile_collector,
-        || {
-            crate::storage::with_shared_operator_buffer_stats_if_present(zone_io.clone(), || {
-                NativeVecCompiler::compile(db, txn, plan, unordered_distinct)
-            })
-        },
+        || crate::storage::with_shared_operator_buffer_stats_if_present(zone_io.clone(), compile),
     )?;
     match compiled {
         NativeCompileOutcome::Native(mut input) => {
@@ -4275,8 +4308,7 @@ impl BatchOperator for StreamingDistinctBatchOperator<'_> {
                 if self.has_last_key && self.key_scratch == self.last_key {
                     continue;
                 }
-                self.last_key.clear();
-                self.last_key.extend_from_slice(&self.key_scratch);
+                std::mem::swap(&mut self.last_key, &mut self.key_scratch);
                 self.has_last_key = true;
                 kept.push(row as u32);
             }
@@ -5072,6 +5104,7 @@ pub(crate) static VEC_FILTER_INPUT_HITS: std::sync::atomic::AtomicU64 =
 /// temporary compatibility boundary explicit in EXPLAIN ANALYZE until the
 /// index MRR API accepts column vectors directly.
 struct InljMrrBatchOperator<'a> {
+    initial_capacity: usize,
     input: Box<dyn super::plan::PlanStream + 'a>,
     schema: Arc<BatchSchema>,
     finished: bool,
@@ -5128,8 +5161,8 @@ struct NativeInljPlanRowStream<'a> {
     txn: TxnView,
     left_plan: &'a PhysicalPlan,
     left: Box<dyn super::plan::PlanStream + 'a>,
-    right_table: crate::planner::PlanTable,
-    right_index: crate::storage::IndexSchema,
+    right_table: &'a crate::planner::PlanTable,
+    right_index: &'a crate::storage::IndexSchema,
     join_type: crate::parser::JoinType,
     lookup_plan: super::plan::IndexLookupPlan,
     right_covering: bool,
@@ -5140,6 +5173,7 @@ struct NativeInljPlanRowStream<'a> {
     current_charge: Option<InljChunkCharge>,
     unique_bounded_output: bool,
     left_finished: bool,
+    first_chunk: Option<usize>,
     chunk_rows: usize,
 }
 
@@ -5310,7 +5344,7 @@ fn fused_inlj_stream_chunk_rows() -> usize {
 
 impl super::plan::PlanStream for NativeInljPlanRowStream<'_> {
     fn install_runtime_filter(&mut self, filter: crate::planner::RuntimeFilter) -> bool {
-        if super::plan::runtime_filter_schema_indices(&filter, &self.right_table).is_some() {
+        if super::plan::runtime_filter_schema_indices(&filter, self.right_table).is_some() {
             self.right_runtime_filters.push(filter);
             true
         } else {
@@ -5325,16 +5359,27 @@ impl super::plan::PlanStream for NativeInljPlanRowStream<'_> {
             }
             self.current = Vec::new().into_iter();
             self.current_charge = None;
+            // The last partial chunk already observed EOF. Avoid a second
+            // empty probe (and its full chunk memory reservation).
+            if self.left_finished {
+                return Ok(None);
+            }
             let chunk_rows = if self.unique_bounded_output {
                 self.chunk_rows
             } else {
                 super::plan::inlj_fanout_chunk_rows(
                     self.chunk_rows,
-                    &self.right_table,
-                    &self.right_index,
+                    self.right_table,
+                    self.right_index,
                     &self.lookup_plan,
                 )
             };
+            // Do not reserve a large MRR workspace at every level of a
+            // selective join chain. An underestimate affects one pull only.
+            let chunk_rows = self
+                .first_chunk
+                .take()
+                .map_or(chunk_rows, |n| chunk_rows.min(n));
             let (left_rows, chunk_charge) = if self.unique_bounded_output {
                 {
                     let (rows, charge) = pull_fused_inlj_left_chunk(
@@ -5364,8 +5409,8 @@ impl super::plan::PlanStream for NativeInljPlanRowStream<'_> {
                 self.txn,
                 self.left_plan,
                 &left_rows,
-                &self.right_table,
-                &self.right_index,
+                self.right_table,
+                self.right_index,
                 self.join_type,
                 &self.lookup_plan,
                 self.right_covering,
@@ -5426,18 +5471,26 @@ impl BatchOperator for InljMrrBatchOperator<'_> {
             return Ok(None);
         }
         let target = self.batch_rows;
-        let mut accumulators: Vec<ColumnAccumulator> = self
-            .schema
-            .fields()
-            .iter()
-            .map(|field| ColumnAccumulator::for_field(field, target))
-            .collect();
+        let mut accumulators = Vec::new();
         let mut rows = 0usize;
         while rows < target {
             let Some(row) = self.input.next()? else {
                 self.finished = true;
                 break;
             };
+            // Empty joins and the final pull of a full batch need no
+            // per-column buffers. Keep the normal width for long streams.
+            if rows == 0 {
+                // This is only a reservation hint. Grow through the complete
+                // batch on an underestimate and reserve normally thereafter.
+                let capacity = std::mem::replace(&mut self.initial_capacity, target).min(target);
+                accumulators = self
+                    .schema
+                    .fields()
+                    .iter()
+                    .map(|field| ColumnAccumulator::for_field(field, capacity))
+                    .collect();
+            }
             for (column, accumulator) in accumulators.iter_mut().enumerate() {
                 accumulator.push(
                     row.fields
@@ -5658,10 +5711,8 @@ fn try_build_native_inlj_row_stream<'a>(
     db: &'a Arc<Database>,
     txn: TxnView,
     plan: &'a PhysicalPlan,
+    mut lookup_plan: super::plan::IndexLookupPlan,
 ) -> Result<Option<Box<dyn super::plan::PlanStream + 'a>>, QueryError> {
-    if !super::plan::inlj_chunk_stream_applicable(plan) {
-        return Ok(None);
-    }
     if super::plan::inlj_consecutive_semi_anti_fusion_applicable(plan) {
         let deepest_left = super::plan::inlj_consecutive_semi_anti_left(plan)
             .expect("fused SEMI/ANTI left input preflighted");
@@ -5672,17 +5723,7 @@ fn try_build_native_inlj_row_stream<'a>(
         else {
             return Ok(None);
         };
-        let PhysicalPlan::IndexNestedLoopJoin {
-            right_table,
-            right_index,
-            condition: Some(condition),
-            ..
-        } = plan
-        else {
-            unreachable!("fused INLJ preflighted");
-        };
-        let lookup = super::plan::compile_index_lookup_plan(condition, right_table, right_index)?;
-        request_inlj_key_locality(&lookup, stream.as_mut(), &template);
+        request_inlj_key_locality(&lookup_plan, stream.as_mut(), &template);
         return Ok(Some(Box::new(FusedInljPlanRowStream {
             db,
             txn,
@@ -5706,7 +5747,6 @@ fn try_build_native_inlj_row_stream<'a>(
         right_table,
         right_index,
         join_type,
-        condition,
         right_covering,
         right_projected_columns,
         right_runtime_filters,
@@ -5715,15 +5755,12 @@ fn try_build_native_inlj_row_stream<'a>(
     else {
         unreachable!("INLJ shape checked above")
     };
-    let mut lookup_plan = super::plan::compile_index_lookup_plan(
-        condition
-            .as_ref()
-            .expect("chunk-stream-applicable INLJ has a condition"),
-        right_table,
-        right_index,
-    )?;
     super::plan::prepare_index_lookup_residual(db, txn, left, right_table, &mut lookup_plan)?;
-    let left_stream = if let Some(stream) = try_build_native_inlj_row_stream(db, txn, left)? {
+    let native_left = match super::plan::streaming_index_lookup(left) {
+        Some(lookup) => try_build_native_inlj_row_stream(db, txn, left, lookup)?,
+        None => None,
+    };
+    let left_stream = if let Some(stream) = native_left {
         stream
     } else {
         let Some(VecBatchInput {
@@ -5757,8 +5794,8 @@ fn try_build_native_inlj_row_stream<'a>(
         txn,
         left_plan: left,
         left: left_stream,
-        right_table: right_table.clone(),
-        right_index: right_index.clone(),
+        right_table,
+        right_index,
         join_type: *join_type,
         lookup_plan,
         right_covering: *right_covering,
@@ -5769,6 +5806,7 @@ fn try_build_native_inlj_row_stream<'a>(
         current_charge: None,
         unique_bounded_output,
         left_finished: false,
+        first_chunk: (crate::planner::estimated_rows(left) <= 64.0).then_some(1024),
         chunk_rows: native_inlj_stream_chunk_rows(unique_bounded_output),
     })))
 }
@@ -5778,9 +5816,9 @@ fn try_build_inlj_batch_input<'a>(
     txn: TxnView,
     plan: &'a PhysicalPlan,
 ) -> Result<Option<VecBatchInput<'a>>, QueryError> {
-    if !super::plan::inlj_chunk_stream_applicable(plan) {
+    let Some(lookup) = super::plan::streaming_index_lookup(plan) else {
         return Ok(None);
-    }
+    };
     if let Some(input) = fused_inlj::try_build_fused_neq_batch_input(db, txn, plan)? {
         return Ok(Some(input));
     }
@@ -5788,14 +5826,19 @@ fn try_build_inlj_batch_input<'a>(
     if template.is_empty() {
         return Ok(None);
     }
+    let batch_rows = scan_batch_rows();
+    let initial_capacity = (crate::planner::estimated_rows(plan).ceil() as usize)
+        .max(8)
+        .min(batch_rows);
     let schema = template_to_batch_schema(&template);
-    if let Some(input) = try_build_native_inlj_row_stream(db, txn, plan)? {
+    if let Some(input) = try_build_native_inlj_row_stream(db, txn, plan, lookup)? {
         return Ok(Some(VecBatchInput {
             stream: Box::new(InljMrrBatchOperator {
                 input,
                 schema,
                 finished: false,
-                batch_rows: scan_batch_rows(),
+                batch_rows,
+                initial_capacity,
             }),
             template,
         }));
@@ -5806,7 +5849,8 @@ fn try_build_inlj_batch_input<'a>(
             input,
             schema,
             finished: false,
-            batch_rows: scan_batch_rows(),
+            batch_rows,
+            initial_capacity,
         }),
         template,
     }))

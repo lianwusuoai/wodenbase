@@ -1190,7 +1190,7 @@ impl Database {
                 })?;
                 for row in batch {
                     memory.release_bytes(row.values.allocated_bytes());
-                    if let Some(mut candidate) = self.dml_candidate_from_mvcc(row, txn)? {
+                    if let Some(mut candidate) = self.dml_candidate_from_mvcc(row, txn, id)? {
                         Self::pad_full_row_to_schema(&mut candidate.values, table);
                         visit(id, candidate)?;
                     }
@@ -1226,7 +1226,7 @@ impl Database {
                     self.ensure_writable()?;
                     examined.add(1);
                     let Some(row) = Self::read_mvcc_row_with_handle(&heap, id)? else { continue };
-                    if let Some(mut row) = self.dml_candidate_from_mvcc(row, txn)? {
+                    if let Some(mut row) = self.dml_candidate_from_mvcc(row, txn, table.id)? {
                         Self::pad_full_row_to_schema(&mut row.values, table);
                         retain(table.id, row)?;
                     }
@@ -1314,7 +1314,7 @@ impl Database {
         else {
             return Ok(None);
         };
-        let Some(mut candidate) = self.dml_candidate_from_mvcc(row, txn)? else {
+        let Some(mut candidate) = self.dml_candidate_from_mvcc(row, txn, row_ref.storage_id)? else {
             return Ok(None);
         };
         Self::pad_full_row_to_schema(&mut candidate.values, table);
@@ -1410,7 +1410,7 @@ impl Database {
         let Some(row) = self.with_heap_mut(storage_id, |heap| heap.read_mvcc(row_id))? else {
             return Ok(None);
         };
-        let mut candidate = match self.dml_candidate_from_mvcc(row, txn)? {
+        let mut candidate = match self.dml_candidate_from_mvcc(row, txn, storage_id)? {
             Some(c) => c,
             None => return Ok(None),
         };
@@ -1422,6 +1422,7 @@ impl Database {
         &self,
         row: MvccStoredRow,
         txn: TxnView,
+        storage_id: u64,
     ) -> Result<Option<StoredRow>, QueryError> {
         if row.header.last_txn_id == txn.txn_id {
             return if row.header.is_deleted() {
@@ -1450,6 +1451,7 @@ impl Database {
             Some(TxnStatus::RolledBack) => self.visible_row(row, txn),
             Some(TxnStatus::Committed) | None => {
                 if row.header.is_deleted() {
+                    self.note_retired_delete_candidate(txn, storage_id, &row)?;
                     Ok(None)
                 } else {
                     Ok(Some(StoredRow {

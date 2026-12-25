@@ -2429,49 +2429,6 @@ fn emit_grouping_set_group_state(
     Ok(())
 }
 
-pub(in crate::engine::executor::select) fn fixed_scale_approximate_aggregate_requires_row_oracle(
-    input: &PhysicalPlan,
-    slots: &[super::aggregate::AggregateSlot],
-) -> bool {
-    let mut fields = Vec::new();
-    collect_plan_fields(input, &mut fields);
-    slots.iter().any(|slot| {
-        if !matches!(slot.name.to_ascii_uppercase().as_str(), "SUM" | "AVG") {
-            return false;
-        }
-        let Some(arg) = slot.args.first() else {
-            return false;
-        };
-        let (qualifier, column) = match arg {
-            Expr::Identifier(column) => (None, column.as_str()),
-            Expr::CompoundIdentifier(parts) if parts.len() >= 2 => (
-                Some(parts[parts.len() - 2].as_str()),
-                parts[parts.len() - 1].as_str(),
-            ),
-            _ => return false,
-        };
-        let mut matching = fields.iter().filter(|field| {
-            field.column.eq_ignore_ascii_case(column)
-                && qualifier.is_none_or(|qualifier| {
-                    field
-                        .alias
-                        .as_deref()
-                        .is_some_and(|alias| alias.eq_ignore_ascii_case(qualifier))
-                        || field.table.eq_ignore_ascii_case(qualifier)
-                })
-        });
-        let Some(field) = matching.next() else {
-            return false;
-        };
-        matching.next().is_none()
-            && matches!(field.column_type, ColumnType::Float | ColumnType::Double)
-            && field
-                .source
-                .decimals
-                .is_some_and(|decimals| decimals != 0x1f)
-    })
-}
-
 #[cfg(test)]
 mod bounded_rollup_input_tests {
     use super::*;

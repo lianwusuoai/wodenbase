@@ -53,6 +53,10 @@ pub(super) fn eligible_select(statement: &Statement) -> Option<std::borrow::Cow<
     let Statement::Select(select) = statement else {
         return None;
     };
+    let bind_join = super::workload_execution::needs_derived_binding(select);
+    if bind_join && !crate::planner_decorrelate::derived::join_merge_candidate(select) {
+        return None;
+    }
     // Historical reads need statement preflight and retained snapshot guards.
     if super::temporal::select_has_system_time(select) {
         return None;
@@ -119,6 +123,11 @@ pub(super) fn eligible_select(statement: &Statement) -> Option<std::borrow::Cow<
     }
     if super::graph::statement_has_table(statement) {
         return None;
+    }
+    // Preserve the unmerged scopes until prepare_select_for_planning
+    // has validated even the expressions removed by projection pruning.
+    if bind_join {
+        return Some(std::borrow::Cow::Borrowed(select));
     }
     // A derived table that execution would merge into its outer query is
     // compiled in merged form, so semantic preparation and planning happen
@@ -189,6 +198,10 @@ pub(super) fn compile_uncached_prepared_select(
 )> {
     let _objects = crate::engine::cache::PlanObjectDepsScope::enter();
     let select = eligible_select(parsed)?;
+    // Without a shared plan, use the ordinary materialization dispatcher.
+    if super::workload_execution::needs_derived_binding(&select) {
+        return None;
+    }
     if super::routines::statement_references_stored_function(db, session, parsed) {
         return None;
     }
@@ -321,7 +334,7 @@ pub(super) fn compile_prepared_select(
 pub(super) fn compile_prepared_select_from_memo(
     db: &Arc<Database>,
     session: &SessionContext,
-    parsed: &Arc<Statement>,
+    parsed: &Statement,
     params: &[crate::types::Value],
     plan_cache: &crate::engine::cache::PlanCache,
     previous: Option<&PreparedSelectMemo>,
@@ -352,27 +365,35 @@ pub(super) fn compile_prepared_select_from_memo(
         if statement_refs_temp_table(session, parsed) {
             return None;
         }
-        let table_name = select.table.as_deref()?;
-        // `information_schema` / `performance_schema` / `mysql` dictionary reads
-        // go through `execute_system_select`, not the physical executor.
-        if is_system_table_query(table_name) {
-            return None;
+        let merging = super::workload_execution::needs_derived_binding(&select);
+        if !merging {
+            let table_name = select.table.as_deref()?;
+            if is_system_table_query(table_name) {
+                return None;
+            }
+            // Unexpanded views require the ordinary dispatcher.
+            db.table(table_name).ok()?;
         }
-        // Guard the skipped view expansion: the prepared AST is qualified but not
-        // view-expanded, so a view reference (which is not a base table) must not
-        // take this path. A real base table resolves here.
-        db.table(table_name).ok()?;
-        // Normalize (predicate rewrite / decorrelation) once, exactly as
-        // `execute_select` does per execute, then plan. The placeholders are
-        // preserved as deferred `KeyPart::Param` parts in the resulting plan.
         let mut normalized = select.into_owned();
         super::dispatch::apply_sql_select_limit(session, &mut normalized);
         prepare_select_for_planning(db, &mut normalized).ok()?;
-        let semantic_statement = Statement::Select(normalized.clone());
-        let fingerprint = crate::engine::auto_param::structural_fingerprint(&semantic_statement);
+        if merging {
+            eligible_base_select(&normalized)?;
+            if !crate::planner_decorrelate::derived::merged_base_join(db, &normalized) {
+                return None;
+            }
+        }
+        let fingerprint = crate::engine::auto_param::structural_fingerprint(&normalized);
         (Arc::new(normalized), Arc::<str>::from(fingerprint))
     };
-    let selectivity = crate::planner::parameter_selectivity_signature(db, &normalized, params);
+    let catalog_epoch = db.catalog_publication_epoch();
+    let selectivity_vector_dependency = std::sync::OnceLock::new();
+    let selectivity = crate::planner::parameter_selectivity_signature_memoized(
+        db,
+        &normalized,
+        params,
+        &selectivity_vector_dependency,
+    );
     let mut parameter_plan_signature =
         crate::engine::auto_param::parameter_plan_signature(&normalized, params);
     let mut typed_fingerprint = structural_fingerprint.to_string();
@@ -416,6 +437,25 @@ pub(super) fn compile_prepared_select_from_memo(
             plan_cache.insert(key, Arc::clone(&normalized), physical, deps, objects)
         })
     };
+    // A plan that elided an entire input cannot validate that input's
+    // original column references after DDL. Keep it on normal dispatch.
+    if matches!(parsed, Statement::Select(s) if super::workload_execution::needs_derived_binding(s))
+    {
+        for table in normalized
+            .from
+            .iter()
+            .chain(normalized.joins.iter().map(|join| &join.table))
+        {
+            let schema = db.table(&table.name).ok()?;
+            if !compiled
+                .deps
+                .iter()
+                .any(|(_, id, version)| *id == schema.id && *version == schema.schema_version)
+            {
+                return None;
+            }
+        }
+    }
     if let Some(previous) = previous {
         compiled.initialize_execution_envelope(
             previous.compiled.required_privileges().into(),
@@ -427,7 +467,13 @@ pub(super) fn compile_prepared_select_from_memo(
         let mdl_requests = prepared_statement_mdl_requests(db, session, &statement);
         compiled.initialize_execution_envelope(required_privileges.into(), mdl_requests.into());
     }
+    let mut selectivity_sample = None;
     if !has_parameter_independent_cardinality(&compiled) {
+        // Vector crossover also depends on session search settings.
+        if !selectivity.is_empty() && selectivity_vector_dependency.get() == Some(&false) {
+            selectivity_sample =
+                capture_selectivity_sample(catalog_epoch, parameter_plan_signature.len(), params);
+        }
         parameter_plan_signature.push_str(&selectivity);
     }
     let workload_cost = (!super::workload_execution::select_has_residual_subqueries(&normalized))
@@ -444,8 +490,137 @@ pub(super) fn compile_prepared_select_from_memo(
         authorized_auth_epoch: std::sync::atomic::AtomicU64::new(0),
         alternates: parking_lot::Mutex::new(Vec::new()),
         selectivity_static: std::sync::OnceLock::new(),
-        selectivity_vector_dependency: std::sync::OnceLock::new(),
+        selectivity_sample: std::sync::OnceLock::from(selectivity_sample),
+        selectivity_vector_dependency,
     })
+}
+
+/// Per-engine shortcuts to *existing* shared physical plans. A slot owns no
+/// parameter values, sample, authorization decision or mutable handle state.
+/// A weak reference lets ordinary plan eviction reclaim the operator tree.
+#[derive(Default)]
+pub(super) struct PrepareShortcuts {
+    slots: [parking_lot::Mutex<Option<Arc<PrepareShortcut>>>; 16],
+}
+
+struct PrepareShortcut {
+    sql: Arc<str>,
+    parsed: Arc<Statement>,
+    semantics: PreparedPlanSemantics,
+    compiled: std::sync::Weak<crate::engine::cache::CompiledSelectPlan>,
+    presentation: Arc<Select>,
+    cost: Option<f64>,
+    fingerprint: Arc<str>,
+    signature: Arc<str>,
+    static_selectivity: std::sync::OnceLock<bool>,
+    _charge: super::mem_budget::ControlledMemoryCharge,
+}
+
+impl PrepareShortcuts {
+    fn slot(&self, sql: &str) -> &parking_lot::Mutex<Option<Arc<PrepareShortcut>>> {
+        use std::hash::Hasher;
+        let mut hash = ahash::AHasher::default();
+        hash.write(sql.as_bytes());
+        &self.slots[hash.finish() as usize % self.slots.len()]
+    }
+
+    pub(super) fn remember(
+        &self,
+        sql: &Arc<str>,
+        parsed: &Arc<Statement>,
+        memo: &PreparedSelectMemo,
+        bytes: usize,
+    ) {
+        use super::mem_budget::{ControlledMemoryCategory, ControlledMemoryCharge};
+        if memo.has_locking_read || memo.compiled.replan_partial_indexes {
+            return;
+        }
+        let slot = self.slot(sql);
+        let Some(current) = slot.try_lock() else {
+            return;
+        };
+        if current.as_ref().is_some_and(|old| {
+            old.compiled.as_ptr() == Arc::as_ptr(&memo.compiled)
+                && old.sql == *sql
+                && old.signature == memo.parameter_plan_signature
+        }) {
+            return;
+        }
+        drop(current);
+        // Never reclaim memory or drop an evicted entry under the slot lock.
+        let Some(charge) = ControlledMemoryCharge::try_new_optional(
+            ControlledMemoryCategory::DerivedCache,
+            bytes
+                + std::mem::size_of::<PrepareShortcut>()
+                + memo.structural_fingerprint.len()
+                + memo.parameter_plan_signature.len(),
+        ) else {
+            return;
+        };
+        let entry = Arc::new(PrepareShortcut {
+            sql: Arc::clone(sql),
+            parsed: Arc::clone(parsed),
+            semantics: memo.semantics.clone(),
+            compiled: Arc::downgrade(&memo.compiled),
+            presentation: Arc::clone(&memo.presentation_select),
+            cost: memo.workload_cost,
+            fingerprint: Arc::clone(&memo.structural_fingerprint),
+            signature: Arc::clone(&memo.parameter_plan_signature),
+            static_selectivity: memo.selectivity_static.clone(),
+            _charge: charge,
+        });
+        if let Some(mut current) = slot.try_lock() {
+            let old = current.replace(entry);
+            drop(current);
+            drop(old);
+        }
+    }
+
+    pub(super) fn lookup(
+        &self,
+        db: &Database,
+        epoch: u64,
+        session: &SessionContext,
+        sql: &str,
+        parsed: &Statement,
+    ) -> Option<Arc<PreparedSelectMemo>> {
+        let entry = self.slot(sql).try_lock()?.clone()?;
+        // The identity inside semantics includes account, roles, RLS policy
+        // and auth epoch. The qualified AST also pins database and aliases.
+        if entry.sql.as_ref() != sql
+            || (!std::ptr::eq(entry.parsed.as_ref(), parsed) && entry.parsed.as_ref() != parsed)
+            || !entry.semantics.matches_session(db, session)
+        {
+            return None;
+        }
+        let memo = PreparedSelectMemo {
+            semantics: entry.semantics.clone(),
+            compiled: entry.compiled.upgrade()?,
+            presentation_select: Arc::clone(&entry.presentation),
+            has_locking_read: false,
+            workload_cost: entry.cost,
+            structural_fingerprint: Arc::clone(&entry.fingerprint),
+            parameter_plan_signature: Arc::clone(&entry.signature),
+            authorization_account: session.authenticated_as.clone(),
+            authorized_auth_epoch: Default::default(),
+            alternates: Default::default(),
+            selectivity_static: Default::default(),
+            selectivity_sample: Default::default(),
+            selectivity_vector_dependency: Default::default(),
+        };
+        if !memo_catalog_is_valid(db, &memo, epoch) {
+            return None;
+        }
+        // Only the descriptor-dependent proof is shared. Actual bindings
+        // and their selectivity samples stay private to the new handle.
+        if crate::engine::params::auto_parameterized_active() {
+            let fixed = entry.static_selectivity.get_or_init(|| {
+                crate::planner::parameter_selectivity_is_static(db, &entry.presentation)
+            });
+            let _ = memo.selectivity_static.set(*fixed);
+        }
+        Some(Arc::new(memo))
+    }
 }
 
 /// Alternate memos retained per prepared handle.
@@ -518,6 +693,48 @@ pub(super) fn memo_is_current(
         && memo_catalog_is_valid(db, memo, current_epoch)
 }
 
+/// Keep at most one small input per memo. Decline floating-point and
+/// complex values whose equality may not imply identical cost inputs.
+fn capture_selectivity_sample(
+    catalog_epoch: u64,
+    suffix_start: usize,
+    params: &[crate::types::Value],
+) -> Option<Box<crate::engine::api::SelectivitySample>> {
+    use super::mem_budget;
+    use crate::engine::api::SelectivitySample;
+    use crate::types::Value;
+    const MAX_BYTES: usize = 2048;
+    if params.len() > MAX_BYTES / std::mem::size_of::<Value>()
+        || !params.iter().all(|v| {
+            matches!(
+                v,
+                Value::Null
+                    | Value::Int(_)
+                    | Value::UInt(_)
+                    | Value::String(_)
+                    | Value::SmallString(_)
+            )
+        })
+    {
+        return None;
+    }
+    let bytes = mem_budget::estimate_row_bytes(params)
+        .saturating_add(std::mem::size_of::<SelectivitySample>());
+    if bytes > MAX_BYTES {
+        return None;
+    }
+    let charge = mem_budget::ControlledMemoryCharge::try_new_optional(
+        mem_budget::ControlledMemoryCategory::DerivedCache,
+        bytes,
+    )?;
+    Some(Box::new(SelectivitySample {
+        catalog_epoch,
+        suffix_start,
+        bindings: params.to_vec(),
+        _charge: charge,
+    }))
+}
+
 /// The signature `memo` would record for `params`. The selectivity tier is
 /// computed at most once per EXECUTE and shared by every candidate memo.
 fn current_parameter_signature_matches(
@@ -526,10 +743,20 @@ fn current_parameter_signature_matches(
     params: &[crate::types::Value],
     selectivity: &mut Option<String>,
 ) -> bool {
-    let suffix = if has_parameter_independent_cardinality(&memo.compiled)
+    // Catalog and session guards have already passed. Reuse only the
+    // selectivity tier, still checking domain and LIMIT/OFFSET classes.
+    let sample = memo.selectivity_sample.get();
+    let epoch = db.catalog_publication_epoch();
+    let suffix = if let Some(sample) = sample
+        .and_then(Option::as_ref)
+        .filter(|sample| sample.catalog_epoch == epoch && sample.bindings == params)
+    {
+        &memo.parameter_plan_signature[sample.suffix_start..]
+    } else if has_parameter_independent_cardinality(&memo.compiled)
         || *memo.selectivity_static.get_or_init(|| {
             crate::planner::parameter_selectivity_is_static(db, &memo.presentation_select)
-        }) {
+        })
+    {
         ""
     } else {
         selectivity
@@ -543,12 +770,25 @@ fn current_parameter_signature_matches(
             })
             .as_str()
     };
-    crate::engine::auto_param::parameter_plan_signature_matches(
+    let matches = crate::engine::auto_param::parameter_plan_signature_matches(
         &memo.presentation_select,
         params,
         &memo.parameter_plan_signature,
         suffix,
-    )
+    );
+    // Only the first matching execution of a detached plan can populate
+    // its local sample. A rejected binding must never seed this shortcut.
+    if matches
+        && sample.is_none()
+        && !suffix.is_empty()
+        && memo.selectivity_vector_dependency.get() == Some(&false)
+    {
+        let start = memo.parameter_plan_signature.len() - suffix.len();
+        let _ = memo
+            .selectivity_sample
+            .set(capture_selectivity_sample(epoch, start, params));
+    }
+    matches
 }
 
 /// A unique probe or a residual-free range with a fixed ordered row goal
@@ -586,13 +826,14 @@ pub(super) fn run_compiled_select(
     db: &Arc<Database>,
     session: &SessionContext,
     rp: &PreparedSelectMemo,
+    source: &Statement,
     txn: TxnView,
     connection_id: u64,
 ) -> Result<QueryResponse, QueryError> {
     let _row_lock_timeout =
         super::tx::select_lock_wait_timeout_guard(session, &rp.presentation_select);
     let select = &rp.presentation_select;
-    authorize_prepared_select(db, session, rp)?;
+    authorize_prepared_select(db, session, rp, source)?;
     run_checked_compiled_select(
         db,
         session,
@@ -738,6 +979,7 @@ fn authorize_prepared_select(
     db: &Arc<Database>,
     session: &SessionContext,
     rp: &PreparedSelectMemo,
+    source: &Statement,
 ) -> Result<(), QueryError> {
     if super::dispatch::prepared_auth_cache_allowed(session)
         && rp.authorization_account == session.authenticated_as
@@ -749,10 +991,20 @@ fn authorize_prepared_select(
         }
     }
 
+    // Column grants must cover the original projection, including any
+    // columns discarded while merging a derived input.
+    let presentation;
+    let statement = if matches!(source, Statement::Select(s) if super::workload_execution::needs_derived_binding(s))
+    {
+        source
+    } else {
+        presentation = Statement::Select((*rp.presentation_select).clone());
+        &presentation
+    };
     let authorized_epoch = authorize_prepared_statement_with_epoch(
         db,
         session,
-        &Statement::Select((*rp.presentation_select).clone()),
+        statement,
         rp.compiled.required_privileges(),
     )?;
     if super::dispatch::prepared_auth_cache_allowed(session)

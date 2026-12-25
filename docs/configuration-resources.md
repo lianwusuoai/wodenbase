@@ -127,8 +127,8 @@ point:
 
 The SQL service listens on `0.0.0.0` by default (all IPv4 interfaces). This can
 be overridden with `--host`, the `host` option in the config file (alias
-`bind_address`), or the environment variable `WB_HOST`; to allow only local
-connections, set `--host 127.0.0.1`.
+`bind_address`), or the environment variable `WB_HOST`. For local-only
+connections, choose a loopback address.
 
 The default administrator for a fresh data directory is `'root'@'localhost'`,
 which may only log in through the loopback address; this does not affect remote
@@ -222,6 +222,13 @@ and wodenbase physical replication require this value to be `ON`. The
 necessary fallbacks, and pre-commit fsync overhead. `strict` mode provides the
 full commit crash-recovery guarantee; `relaxed`/`memory` still inherit their
 respective weaker durability semantics.
+
+`durability=strict` rejects `WB_WAL_SYNC_METHOD=nosync` at startup and rejects
+`SET GLOBAL wb_wal_sync_method='nosync'` at runtime. A rejected setting leaves
+the active sync method unchanged. Because the method is process-wide, nosync is
+also rejected through a relaxed handle while another strict database is open.
+Use `relaxed` or `memory` explicitly when
+synchronization is not required; `durability` is a startup-only setting.
 
 On macOS, the default WAL sync method is `fsync`, including in `strict` mode.
 It protects against process crashes but does not force the device write cache
@@ -455,12 +462,32 @@ JSON parsing and hash table growth use conservative estimates. For diagnosis,
 compare the `query_execution`, `controlled_memory` and `process_rss` rows of
 `SHOW WB MEMORY`. Their peaks can occur at different times.
 
-When the default `fast-alloc` build on Linux detects a cgroup limit below
-physical memory, it disables transparent huge pages for this process before
-startup (without modifying system settings), preventing the thread allocator's
-sparse pages from being amplified into 2 MiB of resident memory. When
-`MIMALLOC_ALLOW_THP` is set explicitly, the allocator configuration is respected;
-it is usually unnecessary to set it.
+Linux servers built with `fast-alloc` request that the kernel disable
+transparent huge pages (THP) for this process before starting workers,
+including on hosts with no cgroup ceiling. This reduces resident memory
+when many connection threads touch sparse heaps. An explicit
+`MIMALLOC_ALLOW_THP` leaves policy to mimalloc and the host. To opt in,
+set `MIMALLOC_ALLOW_THP=1` before startup and compare memory and latency
+under load. The server never changes the system-wide kernel policy.
+
+On shared hosts, assign each instance its own cgroup memory budget. Leave
+room for other services, system memory and file cache. A SQL memory limit
+alone does not cap RSS. Verify cold recovery, bulk loads and concurrent
+DDL on a separate copy before lowering the container ceiling.
+
+`information_schema.WB_ENGINE_STATUS` reports the Unix connection worker
+count (`connection_reactors`), process THP policy (`process_thp_policy`) and
+Linux `process_anon_huge_pages_bytes`. The latter is sampled on demand at
+most once per minute. Unavailable readings are marked `unknown` or
+`unsupported`. THP bytes are already included in anonymous memory.
+The process policy describes eligibility, not actual use.
+
+Allocator reclamation also schedules work on the reactors that own the
+heaps. The pressure worker sends at most eight requests per 200 ms, coalesces
+outstanding requests and waits at least a second between sweeps. Connections
+never wait for sweep completion. `reactor_heap_collections` and
+`reactor_heap_collection_us` report the cumulative count and elapsed time of
+owner-thread collections. A collection cannot return live allocations.
 
 Required allocations can trigger bounded retries that reclaim optional
 SQL and derived caches, eligible buffer pages and allocator reserves. A stable
@@ -815,7 +842,14 @@ transactions serialize instead of making the sole worker wait on another
 transaction's row locks. Connections waiting for admission suspend asynchronously
 on Tokio and hold no locks yet, so they occupy no blocking worker. Setting a
 positive integer overrides the requested value but remains subject to the safety
-caps above; `0` disables it only as a diagnostic escape switch.
+caps above. Setting `0` disables it only as a diagnostic escape switch.
+
+A nonlocking read can run on a blocking worker without taking a transaction
+permit. This lets monitoring queries observe lock waits even when all transaction
+permits are in use. Workload priority and its execution limits still apply.
+Locking reads and reads inside a SERIALIZABLE transaction retain transaction
+admission.
+
 ### Cost-based workload priority
 
 Cost-based workload priority is enabled by default. It classifies statements
@@ -848,6 +882,10 @@ including unsupported whole-graph envelopes, stored-function bodies, triggers,
 and blocking scalar calls, use an explicit LOW fallback. No user rows or
 routine bodies are evaluated to classify a request.
 Short, simple session SET statements that qualify for inline execution use HIGH.
+Simple identity projections of `information_schema.COLUMNS` can use the known
+width of an exact system relation, or a bounded column-name filter on the
+MySQL catalog, to estimate work. Unbounded metadata scans keep the fallback.
+The original filters and privilege checks still apply.
 
 The blocking execution queues use weighted HIGH:NORMAL:LOW dispatch of 8:3:1,
 with FIFO order within each class. Empty queues lend their opportunities to
@@ -875,6 +913,12 @@ helpers reset inherited background QoS before executing query work. Reused
 workers restore both the previous QoS class and relative priority when the
 task completes or unwinds. Cost classes, admission limits and dispatch weights
 are independent of these best-effort operating-system hints.
+
+When physical headroom drops to 5% or less of the sampled ordinary
+admission budget, `memory_pressure_backoff` becomes 1. New LOW work uses
+half its normal class limit rounded up and speculative scan prefetch pauses.
+Existing work keeps its leases. Normal limits resume above 12.5% headroom.
+This policy leaves transaction progress and hard memory checks in force.
 
 Parallel operators and nested execution share their statement's identity.
 Multi-statement packets normally admit each child separately. Eligible
@@ -1153,8 +1197,10 @@ rescan the whole table because of a cache miss. When cache admission fails or pa
 contents cannot be verified, queries fall back conservatively. A per-table
 maintenance failure is recorded in `information_schema.WB_ZONE_MAP_STORAGE.LAST_ERROR`,
 retried after a default 30 seconds from the end of the failure, while other tables
-keep being maintained. A rebuild error is not cleared by later successful sidecar
-writes.
+keep being maintained. A successful retry can finish without a rebuild when
+the failed window is fully checked and needs no changes. It clears the active
+maintenance error and deadline while preserving the handle's error history.
+A successful sidecar write alone cannot clear a rebuild error.
 
 Zone Map shared cache pages, rebuild scratch, and background workers are likewise
 governed by the unified memory governor; when metadata is untrusted or corrupted,
@@ -1257,6 +1303,7 @@ diagnostic views are empty while it is off.
   fall back conservatively to avoid exponential planning. OR is pruned only when
   every branch compiles safely; unsupported branches must not be dropped.
 
+### MySQL replication and relay logs
 
 A MySQL binlog replica group-fsyncs the relay log at most every 32 source
 transactions or 100 ms by default, and atomally persists channel metadata at most
@@ -1286,13 +1333,42 @@ corresponding startup options are `repl_apply_batch_txns` /
 `WB_REPL_APPLY_BATCH_TXNS` and `repl_apply_batch_bytes` /
 `WB_REPL_APPLY_BATCH_BYTES`; both have a minimum of `1`, and setting
 `repl_apply_batch_txns` to `1` restores a per-source-transaction durability
-barrier as a differential oracle. The byte cap counts the actual encoded bytes of
+barrier for comparison. The byte cap counts the actual encoded bytes of
 relay records rather than estimating by row count and forms no long-term memory
 reservation; the pending-commit objects' lifetime covers only one SQL apply call
 and is bounded by the durable relay window, the transaction count, and the byte
 cap.
 
-Set `repl_apply_workers` / `WB_REPL_APPLY_WORKERS` at startup (default 1, range 1 to 16). With multiple workers the coordinator can run the row changes of independent GTID transactions concurrently. It checks primary and unique keys in both images with the storage encoding. Conflicting keys, missing primary keys, foreign keys, triggers, generated columns, expression indexes, partitioned tables, DDL, XA, delayed or UNTIL apply and IDEMPOTENT mode use serial execution. Admission is limited by the batch settings, the worker setting, available CPUs, a process-wide limit of 16 workers and the memory budget. Workers are reused within a durable relay window. They publish MVCC commits in source order. Eligible commits share a WAL barrier before the coordinator advances the relay cursor. A transaction with local binlog publication must finish that publication before its successor starts committing. A failure rolls back speculative successors. Dependency checks and thread coordination can exceed the benefit on short transactions. Check `Parallel_transactions` before interpreting throughput.
+#### Parallel apply
+
+To replay independent GTID row transactions concurrently, set
+`repl_apply_workers` or `WB_REPL_APPLY_WORKERS` at startup. The default is
+one worker per channel. For example, to allow up to four workers per channel,
+add this setting to the `[wodenbase]` section of the startup file.
+
+```ini
+repl_apply_workers = 4
+```
+
+- **Concurrency.** The limit is 1 to 16 workers per channel. Available CPUs,
+  a process-wide limit of 16 workers, batch settings and the memory budget
+  can reduce concurrency. Workers are reused within a durable relay window.
+- **Dependencies.** The coordinator compares primary and unique keys from both
+  row images using the storage encoding. Conflicting keys, missing primary keys,
+  foreign keys, triggers, generated columns, expression indexes and partitioned
+  tables require serial execution. DDL, XA, delayed apply, `UNTIL` and
+  `IDEMPOTENT` mode also use serial execution.
+- **Commit order.** Workers publish MVCC commits in source order. Eligible
+  commits share a WAL barrier before the relay cursor advances. A transaction
+  that writes a local binlog finishes publication before its successor starts
+  committing. A failure rolls back speculative successors.
+
+Use [SHOW RELAYLOG STATUS](statement/replication/show-relaylog-events.md#relay-backlog)
+to compare `Apply_workers` with `Max_parallel_width` and `Parallel_transactions`.
+For short transactions, check whether concurrent execution offsets the cost of
+dependency checks and coordination.
+
+#### Binlog forwarding and source encoding
 
 When a transaction also needs local binlog publication, the SQL applier finishes its durability and publication before preparing the next transaction. This prevents rotation from waiting for an earlier transaction in the same worker. Forwarding preserves the source SID and GNO. The local logical commit sequence and the local GNO allocation watermark are maintained separately. Use [SHOW RELAYLOG STATUS](statement/replication/show-relaylog-events.md#relay-backlog) for a checked snapshot of queued transactions and relay bytes.
 
@@ -1326,11 +1402,15 @@ Identical schemas include column order, types, signedness and character sets;
 matching column counts alone does not establish compatibility. FULL metadata
 provides additional source-column identity and encoding checks.
 
-The relay is reclaimed once its applied prefix reaches 16 MiB and at least half
-of the file, preserving the unapplied tail; the reclaim intent, the new file, and
-the metadata are installed in durable order, and startup after a crash finishes an
-unfinished reclaim. When the SQL thread lags or stops, unapplied events must still
-be retained, so disk demand depends on the replication backlog.
+The receiver checks for reclamation when the applied prefix reaches
+`repl_relay_segment_bytes` (32 MiB by default). It reclaims complete
+consumed segments once readers release them, persisting the new segment
+list and cursor before deleting files. Unapplied events stay on disk.
+Use `Pending_bytes` and `Reclaimed_bytes` in
+[SHOW RELAYLOG STATUS](statement/replication/show-relaylog-events.md#relay-backlog)
+to monitor backlog and reclamation.
+
+#### Binlog retention and semi-synchronous replication
 
 `binlog_expire_logs_seconds` defaults to 2592000 (30 days).
 `WB_BINLOG_RETENTION_HOURS` overrides the startup default, and
@@ -1390,11 +1470,15 @@ send `COM_REGISTER_SLAVE`. Unrecoverable append/publication failures stop
 subsequent binlog commits and wake ordering waiters with an error; restart
 reconciles the surviving history against WAL.
 
+### Native physical replication
+
 wodenbase→wodenbase native physical replication uses a separate protocol v5. The default
 listener is `127.0.0.1:3316`; both peers require the same
 `WB_REPL_AUTH_TOKEN` (16–4096 bytes), and non-loopback requires mTLS. See
 [`native-replication.md`](native-replication.md) for configuration, watermarks,
 base backup, and manual controlled switchover procedures.
+
+### Online backup and WAL archiving
 
 Online backup and WAL archiving are configured through `BACKUP DATABASE` and
 `ALTER WB BACKUP ... SET WAL_ARCHIVE=DISABLED|MANUAL|CONTINUOUS`. A full backup
@@ -1476,6 +1560,14 @@ while a missing physical prefix is handled by the existing recovery relocation
 and persistent forwarding table. After transaction and log initialization, only
 the Zone Map incremental directory is retained, freeing space for index
 validation/rebuild.
+
+REDO bounds its worker count by both file partitions and remaining controlled
+memory headroom, recomputing the limit between heap and index phases. Each
+worker's page-cache, decode and stack envelope leaves progress capacity for the
+coordinator and active records. A small budget can select serial replay even
+when parallel recovery is enabled. Admission still checks current logical and
+physical limits; this policy does not override macOS pressure or guarantee that
+an arbitrarily small quota can recover every workload.
 
 Decoding scratch, the record directory, and navigation state are included in
 controlled memory accounting; an explicit error is returned when the budget is

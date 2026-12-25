@@ -251,57 +251,26 @@ pub(super) fn evaluate(
         && (temporal_kind(left).is_some()
             || matches!(left, Input::Constant(value) if matches!(value.as_ref(), Value::Date(_) | Value::DateTime(_) | Value::Timestamp(_))));
     let date_output = matches!(unit.as_str(), "DAY" | "WEEK") && date_input;
-    let mut numbers = Vec::with_capacity(if add && !typed_add { 0 } else { rows });
-    let mut data = Vec::new();
-    let mut offsets = Vec::new();
-    if add && !typed_add {
-        data.reserve(rows.checked_mul(27)?);
-        offsets.reserve(rows + 1);
-        offsets.push(0);
-    }
+    // Keep numeric temporal provenance in native batches as in the row
+    // evaluator. String consumers apply the bound presentation precision.
+    let mut numbers = Vec::with_capacity(rows);
     for row in 0..rows {
         check(row)?;
         if add {
-            if typed_add {
-                let value = if visible(&nulls, row) {
-                    let amount = i64::try_from(integer(&inputs[1], row)?).ok()?;
-                    let value = a[row].checked_add(amount.checked_mul(quantum)?)?;
-                    if !crate::types::datetime_micros_in_calendar_range(value) {
-                        return None;
-                    }
-                    value
+            numbers.push(if visible(&nulls, row) {
+                let amount = if typed_add {
+                    i64::try_from(integer(&inputs[1], row)?).ok()?
                 } else {
-                    0
+                    integer(&inputs[1], row)? as i64
                 };
-                numbers.push(value);
-                continue;
-            }
-            if visible(&nulls, row) {
-                let amount = integer(&inputs[1], row)? as i64;
                 let value = a[row].checked_add(amount.checked_mul(quantum)?)?;
                 if !crate::types::datetime_micros_in_calendar_range(value) {
                     return None;
                 }
-                let date = matches!(unit.as_str(), "DAY" | "WEEK") && date_input;
-                let mut buffer = [0; 32];
-                if date {
-                    data.extend_from_slice(crate::types::write_date_canonical(
-                        value.div_euclid(DAY) as i32,
-                        &mut buffer,
-                    ));
-                } else {
-                    data.extend_from_slice(crate::types::write_datetime_canonical_with_fsp(
-                        value,
-                        Some(if value.rem_euclid(1_000_000) == 0 {
-                            0
-                        } else {
-                            6
-                        }),
-                        &mut buffer,
-                    ));
-                }
-            }
-            offsets.push(u32::try_from(data.len()).ok()?);
+                value
+            } else {
+                0
+            });
         } else {
             numbers.push(if !visible(&nulls, row) {
                 0
@@ -312,7 +281,7 @@ pub(super) fn evaluate(
             });
         }
     }
-    Some(if typed_add && date_output {
+    Some(if add && date_output {
         ColumnVector::Date32 {
             data: numbers
                 .into_iter()
@@ -320,15 +289,9 @@ pub(super) fn evaluate(
                 .collect(),
             nulls,
         }
-    } else if typed_add {
+    } else if add {
         ColumnVector::DateTime64 {
             data: numbers,
-            nulls,
-        }
-    } else if add {
-        ColumnVector::Utf8 {
-            data,
-            offsets,
             nulls,
         }
     } else {

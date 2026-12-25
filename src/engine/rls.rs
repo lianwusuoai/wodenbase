@@ -1511,16 +1511,8 @@ fn leakproof_for(table: &TableSchema, expr: &Expr) -> bool {
             )
         })
     };
-    let numeric_value = |expr: &Expr| match expr {
-        Expr::Literal(
-            Literal::Int(_)
-            | Literal::UInt(_)
-            | Literal::Float(_)
-            | Literal::Decimal(_)
-            | Literal::Bool(_)
-            | Literal::Null,
-        ) => true,
-        Expr::BoundValue(value) => matches!(
+    let numeric_binding = |value: &Value| {
+        matches!(
             value,
             Value::Int(_)
                 | Value::UInt(_)
@@ -1531,23 +1523,21 @@ fn leakproof_for(table: &TableSchema, expr: &Expr) -> bool {
                 | Value::Decimal128(..)
                 | Value::DecimalWide(..)
                 | Value::Null
-        ),
-        Expr::Placeholder(index) => crate::engine::params::with_current_param(*index, |value| {
-            matches!(
-                value,
-                Some(
-                    Value::Int(_)
-                        | Value::UInt(_)
-                        | Value::Float(_)
-                        | Value::Double(_)
-                        | Value::Decimal(_)
-                        | Value::DecimalCompact(..)
-                        | Value::Decimal128(..)
-                        | Value::DecimalWide(..)
-                        | Value::Null
-                )
-            )
-        }),
+        )
+    };
+    let numeric_value = |expr: &Expr| match expr {
+        Expr::Literal(
+            Literal::Int(_)
+            | Literal::UInt(_)
+            | Literal::Float(_)
+            | Literal::Decimal(_)
+            | Literal::Bool(_)
+            | Literal::Null,
+        ) => true,
+        Expr::BoundValue(value) => numeric_binding(value),
+        Expr::Placeholder(index) => {
+            crate::planner::with_planning_param(*index, |value| value.is_some_and(numeric_binding))
+        }
         _ => false,
     };
     match expr {

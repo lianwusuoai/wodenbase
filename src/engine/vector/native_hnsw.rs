@@ -284,6 +284,8 @@ struct NativeCsr {
     payloads: Option<NativePayloads>,
     payload_stride: usize,
     payload_width: usize,
+    payload_prefix: usize,
+    squared_norms: Vec<f64>,
     _charge: ControlledMemoryCharge,
 }
 
@@ -1652,10 +1654,45 @@ impl NativeHnsw {
             .saturating_add(packed_upper)
             .saturating_add(std::mem::size_of::<NativeCsr>());
         let limit = super::hnsw_paged::PagedHnsw::query_navigation_limit_bytes();
-        let width = self.quantizer().map_or(0, |quant| quant.record_len());
+        // Typed half payloads share the governed immutable navigation cache.
+        // Align their first element directly; quantized rows align after their header.
+        let prefix = if self.quantizer().is_some() {
+            NATIVE_PAYLOAD_PREFIX
+        } else {
+            0
+        };
+        let width = self.quantizer().map_or_else(
+            || {
+                if !self.quantization_requested
+                    && matches!(
+                        self.datatype,
+                        VectorDataType::Float16 | VectorDataType::BFloat16
+                    )
+                {
+                    self.datatype.payload_len(self.dimension)
+                } else {
+                    0
+                }
+            },
+            |quant| quant.record_len(),
+        );
         let stride = width.next_multiple_of(16);
-        let payload_bytes = native_payload_bytes(width, state.nodes.len());
-        let combined = bytes.saturating_add(payload_bytes);
+        let payload_bytes =
+            native_payload_bytes(width, state.nodes.len()).saturating_sub(if width == 0 {
+                0
+            } else {
+                NATIVE_PAYLOAD_PREFIX - prefix
+            });
+        let cache_norms =
+            !self.quantization_requested && width != 0 && self.metric == Metric::Cosine;
+        let norm_bytes = if cache_norms {
+            state.nodes.len().saturating_mul(8)
+        } else {
+            0
+        };
+        let combined = bytes
+            .saturating_add(payload_bytes)
+            .saturating_add(norm_bytes);
         let headroom = (crate::engine::executor::mem_budget::memory_target_bytes() / 32)
             .clamp(4 * 1024 * 1024, 32 * 1024 * 1024);
         let reserve = |bytes: usize| {
@@ -1707,11 +1744,22 @@ impl NativeHnsw {
                     "native HNSW payload cache allocation failed",
                 )
             })?;
-            payloads.resize(NATIVE_PAYLOAD_PREFIX, 0);
+            payloads.resize(prefix, 0);
             Some(payloads)
         } else {
             None
         };
+        let mut squared_norms = Vec::new();
+        if cache_norms && reserve_payloads {
+            squared_norms
+                .try_reserve_exact(state.nodes.len())
+                .map_err(|_| {
+                    crate::storage::error(
+                        crate::error::catalog::ER_OUTOFMEMORY,
+                        "native HNSW norm cache allocation failed",
+                    )
+                })?;
+        }
         let mut offsets = Vec::new();
         let mut edges = NativeEdges::new(edge_capacity, state.nodes.len(), compact)?;
         offsets
@@ -1809,6 +1857,15 @@ impl NativeHnsw {
                     if bytes.len() != width {
                         return Err(super::persistence::corrupt());
                     }
+                    if cache_norms {
+                        squared_norms.push(super::distance::native_squared_norm(
+                            &crate::vector::VectorRef {
+                                datatype: self.datatype,
+                                dimension: self.dimension,
+                                payload: bytes,
+                            },
+                        ));
+                    }
                     let begin = payloads.len();
                     payloads.extend_from_slice(bytes);
                     if let Some(quant) = self.quantizer() {
@@ -1836,7 +1893,8 @@ impl NativeHnsw {
         }
         let actual = (offsets.capacity() * std::mem::size_of::<usize>()
             + edges.allocated_bytes()
-            + upper.allocated_bytes())
+            + upper.allocated_bytes()
+            + squared_norms.capacity() * std::mem::size_of::<f64>())
         .saturating_add(std::mem::size_of::<NativeCsr>())
         .saturating_add(payload_cache.as_ref().map_or(0, |payloads| match payloads {
             NativePayloads::Resident(bytes) => bytes.capacity(),
@@ -1854,6 +1912,8 @@ impl NativeHnsw {
             payloads: payload_cache,
             payload_stride: stride,
             payload_width: width,
+            payload_prefix: prefix,
+            squared_norms,
             _charge: charge,
         });
         if state
@@ -1888,7 +1948,15 @@ impl NativeHnsw {
             return Ok(None);
         };
         let stride = width.next_multiple_of(16);
-        if writer.write_all(&[0; NATIVE_PAYLOAD_PREFIX]).is_err() {
+        let prefix = if self.quantizer().is_some() {
+            NATIVE_PAYLOAD_PREFIX
+        } else {
+            0
+        };
+        if writer
+            .write_all(&[0; NATIVE_PAYLOAD_PREFIX][..prefix])
+            .is_err()
+        {
             return Ok(None);
         }
         let normalize = self.quantizer().filter(|_| self.metric == Metric::Cosine);
@@ -1971,7 +2039,7 @@ impl NativeHnsw {
             let node = &state.nodes[id];
             if let Some(csr) = &state.csr {
                 if let Some(payloads) = &csr.payloads {
-                    let begin = NATIVE_PAYLOAD_PREFIX + id * csr.payload_stride;
+                    let begin = csr.payload_prefix + id * csr.payload_stride;
                     return quant.navigation_score_payload(
                         &payloads[begin..begin + csr.payload_width],
                         self.file.as_ref(),
@@ -2014,10 +2082,26 @@ impl NativeHnsw {
         if let (Some(quant), Some(csr)) = (self.quantizer(), &state.csr) {
             if let Some(payloads) = &csr.payloads {
                 let rows = ids.map(|id| {
-                    let begin = NATIVE_PAYLOAD_PREFIX + id * csr.payload_stride;
+                    let begin = csr.payload_prefix + id * csr.payload_stride;
                     &payloads[begin..begin + csr.payload_width]
                 });
                 return quant.navigation_scores4(rows, self.file.as_ref(), query, query_code);
+            }
+        }
+        if let (Some(exact), Some(csr)) = (exact, &state.csr) {
+            if let Some(payloads) = &csr.payloads {
+                let rows = ids.map(|id| {
+                    let begin = csr.payload_prefix + id * csr.payload_stride;
+                    crate::vector::VectorRef {
+                        datatype: self.datatype,
+                        dimension: self.dimension,
+                        payload: &payloads[begin..begin + csr.payload_width],
+                    }
+                });
+                return exact.score_batch4_with_squared_norms(
+                    [&rows[0], &rows[1], &rows[2], &rows[3]],
+                    ids.map(|id| csr.squared_norms.get(id).copied()),
+                );
             }
         }
         Ok([
@@ -2033,7 +2117,7 @@ impl NativeHnsw {
             if let Some(payloads) = &csr.payloads {
                 if let Some(begin) = id
                     .checked_mul(csr.payload_stride)
-                    .and_then(|v| v.checked_add(NATIVE_PAYLOAD_PREFIX))
+                    .and_then(|v| v.checked_add(csr.payload_prefix))
                 {
                     if let Some(row) = payloads.get(begin..begin.saturating_add(csr.payload_width))
                     {
@@ -2066,6 +2150,21 @@ impl NativeHnsw {
     ) -> Result<f64, QueryError> {
         if self.quantizer().is_some() {
             return self.navigation_score(state, id, query, None, None);
+        }
+        if let Some(csr) = &state.csr {
+            if let Some(payloads) = &csr.payloads {
+                let begin = csr.payload_prefix + id * csr.payload_stride;
+                let value = crate::vector::VectorRef {
+                    datatype: self.datatype,
+                    dimension: self.dimension,
+                    payload: &payloads[begin..begin + csr.payload_width],
+                };
+                if let Some(exact) = exact {
+                    return exact
+                        .score_with_squared_norm(&value, csr.squared_norms.get(id).copied());
+                }
+                return score_native_candidate(query, &value, self.metric, exact);
+            }
         }
         let node = &state.nodes[id];
         match (&node.value, &self.file) {
@@ -2305,7 +2404,11 @@ impl NativeHnsw {
         if ef == 0 {
             return Ok(Vec::new());
         }
-        let batch_navigation = self.quantizer().is_some();
+        let batch_navigation = self.quantizer().is_some()
+            || (self.metric == Metric::Cosine
+                && state.csr.as_ref().is_some_and(|csr| {
+                    csr.payloads.is_some() && csr.squared_norms.len() == state.nodes.len()
+                }));
         let prefetch_step = if batch_navigation {
             native_prefetch_step()
         } else {
@@ -2994,24 +3097,50 @@ impl NativeHnsw {
             } else {
                 state.nodes[id].links.first().cloned().unwrap_or_default()
             };
-            for neighbor in neighbors {
-                let neighbor = state.groups[state.nodes[neighbor].group].representative;
-                if cursor.hnsw.visited.contains(&(neighbor as u64)) {
-                    continue;
+            let mut position = 0;
+            while position < neighbors.len() {
+                let mut ids = [0usize; 4];
+                let mut length = 0;
+                while position < neighbors.len() && length < 4 {
+                    let neighbor =
+                        state.groups[state.nodes[neighbors[position]].group].representative;
+                    position += 1;
+                    if !cursor.hnsw.visited.contains(&(neighbor as u64))
+                        && !ids[..length].contains(&neighbor)
+                    {
+                        ids[length] = neighbor;
+                        length += 1;
+                    }
                 }
-                let distance = score_node(neighbor)?;
-                cursor.work.distances += 1;
-                let rows = state.groups[state.nodes[neighbor].group]
-                    .members
-                    .iter()
-                    .filter_map(|&i| (!state.nodes[i].deleted).then_some(state.nodes[i].row));
-                cursor.hnsw.discover(
-                    neighbor as u64,
-                    distance,
-                    rows,
-                    cursor.sid,
-                    cursor.selection.as_deref(),
-                )?;
+                let mut distances = [0.0; 4];
+                if length == 4 && self.quantizer().is_none() && cursor.native_prepared.is_some() {
+                    distances = self.navigation_scores4(
+                        &state,
+                        ids,
+                        &cursor.query,
+                        cursor.prepared.as_ref(),
+                        cursor.native_prepared.as_ref(),
+                    )?;
+                } else {
+                    for i in 0..length {
+                        distances[i] = score_node(ids[i])?;
+                    }
+                }
+                for i in 0..length {
+                    let neighbor = ids[i];
+                    cursor.work.distances += 1;
+                    let rows = state.groups[state.nodes[neighbor].group]
+                        .members
+                        .iter()
+                        .filter_map(|&i| (!state.nodes[i].deleted).then_some(state.nodes[i].row));
+                    cursor.hnsw.discover(
+                        neighbor as u64,
+                        distances[i],
+                        rows,
+                        cursor.sid,
+                        cursor.selection.as_deref(),
+                    )?;
+                }
             }
         }
         cursor.resume_work = cursor.hnsw.expanded < effort && !cursor.hnsw.frontier.is_empty();
@@ -3214,6 +3343,86 @@ impl NativeHnsw {
 #[cfg(test)]
 mod duplicate_regressions {
     use super::*;
+
+    #[test]
+    fn typed_payload_cache_preserves_scores_and_invalidates_on_update() {
+        for datatype in [VectorDataType::Float16, VectorDataType::BFloat16] {
+            for metric in [Metric::L2, Metric::Cosine, Metric::Dot] {
+                let graph = NativeHnsw::new(datatype, 3, metric, 4, 32, None).unwrap();
+                for id in 0..32 {
+                    let value =
+                        codec::parse_typed_text(&format!("[{},1,2]", id + 1), datatype).unwrap();
+                    graph
+                        .insert(
+                            RowId {
+                                page_id: 1,
+                                slot_id: id,
+                            },
+                            value,
+                        )
+                        .unwrap();
+                }
+                let query = codec::parse_text("[4.25,1,2]").unwrap();
+                let probe = graph.prepare_exact_probe(&query).unwrap();
+                let expected: Vec<_> = {
+                    let state = graph.state.read();
+                    (0..32)
+                        .map(|id| {
+                            graph
+                                .score(&state, id, &query, Some(&probe.distance))
+                                .unwrap()
+                                .to_bits()
+                        })
+                        .collect()
+                };
+                graph.prepare_csr().unwrap();
+                {
+                    let state = graph.state.read();
+                    let csr = state.csr.as_ref().unwrap();
+                    assert!(csr.payloads.is_some());
+                    assert_eq!(csr.payload_prefix, 0);
+                    for (id, bits) in expected.iter().enumerate() {
+                        assert_eq!(
+                            graph
+                                .score(&state, id, &query, Some(&probe.distance))
+                                .unwrap()
+                                .to_bits(),
+                            *bits
+                        );
+                    }
+                }
+                graph
+                    .insert(
+                        RowId {
+                            page_id: 1,
+                            slot_id: 0,
+                        },
+                        codec::parse_typed_text("[4.25,1,2]", datatype).unwrap(),
+                    )
+                    .unwrap();
+                assert!(graph.state.read().csr.is_none());
+                graph.prepare_csr().unwrap();
+                let state = graph.state.read();
+                let id = state.rows[&RowId {
+                    page_id: 1,
+                    slot_id: 0,
+                }];
+                let expected = super::super::distance::typed_ordering_distance(
+                    &query,
+                    &graph.value(&state, id).unwrap(),
+                    metric,
+                )
+                .unwrap();
+                assert_eq!(
+                    graph
+                        .score(&state, id, &query, Some(&probe.distance))
+                        .unwrap()
+                        .to_bits(),
+                    expected.to_bits()
+                );
+            }
+        }
+    }
 
     #[test]
     fn compact_edge_ids_preserve_order_at_every_width_and_pair_boundary() {

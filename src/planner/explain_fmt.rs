@@ -869,7 +869,21 @@ pub(super) fn collect_explain_rows(
                     }
                 })
             };
-            let extra = format!("Filtered vector Top-K ({algorithm}); strategy={} metric={metric} k={k}; late materialization", strategy.as_str());
+            let mut extra = format!("Filtered vector Top-K ({algorithm}); strategy={} metric={metric} k={k}; late materialization", strategy.as_str());
+            if *strategy != FilteredVectorStrategy::Exact {
+                if let Some(index) = index {
+                    extra.push_str(&format!("; vector index={}", index.name));
+                }
+                if let Some(access) = explain_access::IndexAccess::from_plan(scalar_access) {
+                    extra.push_str(&format!("; scalar index={}", access.index.name));
+                } else {
+                    extra.push_str("; scalar access=scan");
+                }
+                extra.push_str(&format!(
+                    "; scalar rows={:.0}",
+                    super::estimated_rows(scalar_access)
+                ));
+            }
             let scalar_index = (*strategy == FilteredVectorStrategy::Exact)
                 .then(|| explain_access::IndexAccess::from_plan(scalar_access))
                 .flatten();
@@ -1445,7 +1459,11 @@ pub(super) fn collect_explain_rows(
                 alias.clone().unwrap_or_else(|| name.clone()),
                 *estimated_rows as usize,
                 100.0,
-                format!("CTE scan: {}", name),
+                if name.starts_with(crate::engine::executor::cte::INLINE_DERIVED_PREFIX) {
+                    format!("Derived: {}", alias.as_deref().unwrap_or("derived"))
+                } else {
+                    format!("CTE scan: {}", name)
+                },
                 Some(node_id),
             ));
         }

@@ -4222,9 +4222,25 @@ impl HotZoneWatch {
 include!("zone_map_adaptive.rs");
 include!("zone_map_repair.rs");
 
+enum ZoneMaintenanceOutcome {
+    // No conclusion about the failed window (busy, cancelled, hot or incomplete).
+    Deferred,
+    // All summaries in this window were inspected and no repair was needed.
+    Checked,
+    // A rebuild or coverage publication advanced.
+    Progress,
+}
+
+#[derive(Default)]
+struct ZoneMaintenance {
+    // A deferred hot window can rotate past a failed one. A clean check of
+    // another window must not acknowledge that failure.
+    failed_window: u64,
+}
+
 pub(crate) struct ZoneMap {
     feedback: Mutex<ZoneFeedback>,
-    maintenance: parking_lot::Mutex<()>,
+    maintenance: parking_lot::Mutex<ZoneMaintenance>,
     repair: parking_lot::Mutex<ZoneRepairProgress>,
     storage_id: u64,
     zone_pages: u32,
@@ -4323,7 +4339,7 @@ impl ZoneMap {
             columns: RwLock::new(Arc::from([])),
             membership_columns: RwLock::new(Arc::from([])),
             feedback: Mutex::new(ZoneFeedback::default()),
-            maintenance: parking_lot::Mutex::new(()),
+            maintenance: parking_lot::Mutex::default(),
             repair: parking_lot::Mutex::new(ZoneRepairProgress::default()),
             data_gate: RwLock::new(()),
             merge_latches: std::array::from_fn(|_| Mutex::new(())),
@@ -4619,9 +4635,13 @@ impl ZoneMap {
         }
         // A failed reservation before changing a trusted root is ordinary
         // cache pressure. A revoked root or corrupt read requires repair.
-        if !self.store.trusted()
-            || (reading && err.code() != crate::error::catalog::ER_OUTOFMEMORY.code())
-        {
+        // A read callback may run out of scratch while decoding a healthy
+        // summary. Its caller owns the retry. Do not also latch a write error
+        // that only a full repair could acknowledge.
+        if reading && err.is(crate::error::catalog::ER_OUTOFMEMORY) && self.store.trusted() {
+            return;
+        }
+        if reading || !self.store.trusted() {
             self.trusted_base.store(false, Ordering::Release);
             self.invalidation_epoch.fetch_add(1, Ordering::AcqRel);
         }
@@ -5620,11 +5640,47 @@ impl ZoneMap {
     }
 
     fn record_rebuild_error(&self, err: &QueryError) {
-        *self.rebuild_error.lock().unwrap_or_else(|e| e.into_inner()) =
-            Some(err.message().to_string());
+        self.record_maintenance_error(err, 0);
+    }
+
+    fn record_maintenance_error(&self, err: &QueryError, retry_at: u64) {
+        // An explicit rebuild error supersedes any pending automatic retry.
+        {
+            let mut active = self.rebuild_error.lock().unwrap_or_else(|e| e.into_inner());
+            *active = Some(err.message().to_string());
+            self.maintenance_retry_ms.store(retry_at, Ordering::Release);
+        }
         self.error_time.store(now_unix_ms(), Ordering::Release);
         *self.error_history.lock().unwrap_or_else(|e| e.into_inner()) =
             Some(err.message().to_string());
+        self.sync_derived_charge();
+    }
+
+    // A successful inspection is not a rebuild. Only resolve the outstanding
+    // background failure; an independent write error and the history survive.
+    fn acknowledge_maintenance_check(&self, retry_at: u64) {
+        let Ok(_gate) = self.data_gate.read() else {
+            return;
+        };
+        if self.retired.load(Ordering::Acquire)
+            || !self.trusted_base.load(Ordering::Acquire)
+            || !self.store.trusted()
+            || !self.missing_is_empty.load(Ordering::Acquire)
+        {
+            return;
+        }
+        {
+            let mut active = self.rebuild_error.lock().unwrap_or_else(|e| e.into_inner());
+            if self.maintenance_retry_ms.load(Ordering::Acquire) != retry_at {
+                return;
+            }
+            *active = None;
+            self.maintenance_retry_ms.store(0, Ordering::Release);
+            self.rebuild_state.store(0, Ordering::Release);
+            self.rebuild_finished_ms
+                .store(now_unix_ms(), Ordering::Release);
+        }
+        drop(_gate);
         self.sync_derived_charge();
     }
 
@@ -11886,17 +11942,14 @@ impl Database {
         ratio: f64,
         now_ms: u64,
         should_stop: &F,
-    ) -> Result<bool, QueryError>
+    ) -> Result<ZoneMaintenanceOutcome, QueryError>
     where
         F: Fn() -> bool + Sync + ?Sized,
     {
         let started = Instant::now();
         if should_stop() {
-            return Ok(false);
+            return Ok(ZoneMaintenanceOutcome::Deferred);
         }
-        let Some(_maintenance) = map.maintenance.try_lock() else {
-            return Ok(false);
-        };
         map.ensure_repair_base()?;
         // Capture after initialization: reset cannot erase data from a zone
         // that was omitted because its heap pages were allocated meanwhile.
@@ -11911,10 +11964,18 @@ impl Database {
         }
         if should_stop() {
             map.rebuild_state.store(0, Ordering::Release);
-            return Ok(false);
+            return Ok(ZoneMaintenanceOutcome::Deferred);
         }
         if total_zones == 0 {
-            return self.advance_zone_map_coverage(storage_id, map, 0, should_stop);
+            return Ok(
+                if self.advance_zone_map_coverage(storage_id, map, 0, should_stop)? {
+                    ZoneMaintenanceOutcome::Progress
+                } else if !completing_base && !should_stop() {
+                    ZoneMaintenanceOutcome::Checked
+                } else {
+                    ZoneMaintenanceOutcome::Deferred
+                },
+            );
         }
         let first = map
             .maintenance_cursor
@@ -11954,7 +12015,7 @@ impl Database {
         for id in first..end {
             if should_stop() {
                 map.rebuild_state.store(0, Ordering::Release);
-                return Ok(false);
+                return Ok(ZoneMaintenanceOutcome::Deferred);
             }
             let _gate = map.data_gate.read().map_err(|_| {
                 error(
@@ -12024,7 +12085,7 @@ impl Database {
             })?;
             for &column in &required_columns {
                 if should_stop() {
-                    return Ok(false);
+                    return Ok(ZoneMaintenanceOutcome::Deferred);
                 }
                 let mut needed = 0u64;
                 let selected = membership_columns.contains(&column);
@@ -12093,10 +12154,12 @@ impl Database {
             )?;
             if result.is_none() {
                 map.rebuild_state.store(0, Ordering::Release);
-                return Ok(false);
+                return Ok(ZoneMaintenanceOutcome::Deferred);
             }
             true
         };
+        // Keep a failed coverage check on the same window for the retry.
+        let coverage = self.advance_zone_map_coverage(storage_id, map, total_zones, should_stop)?;
         // Rotate even when this entire window is hot. A hot early zone must
         // not keep later cold zones from receiving their bounded repair turn.
         map.maintenance_cursor
@@ -12114,12 +12177,17 @@ impl Database {
                 })
             ));
         }
-        let coverage = self.advance_zone_map_coverage(storage_id, map, total_zones, should_stop)?;
         if !map.missing_is_empty.load(Ordering::Acquire) {
             map.rebuild_state
                 .store(if should_stop() { 0 } else { 1 }, Ordering::Release);
         }
-        Ok(repaired || coverage)
+        Ok(if repaired || coverage {
+            ZoneMaintenanceOutcome::Progress
+        } else if !completing_base && eligible.len() as u64 == end - first && !should_stop() {
+            ZoneMaintenanceOutcome::Checked
+        } else {
+            ZoneMaintenanceOutcome::Deferred
+        })
     }
 
     #[cfg(test)]
@@ -12282,10 +12350,17 @@ impl Database {
                 let Some(map) = self.zone_map_for(storage_id, &table) else {
                     continue;
                 };
+                // Keep the storage maintenance lock through publication of
+                // the outcome so a concurrent repair cannot race this retry.
+                let Some(mut maintenance) = map.maintenance.try_lock() else {
+                    continue;
+                };
                 let now_ms = now_unix_ms();
-                if now_ms < map.maintenance_retry_ms.load(Ordering::Acquire) {
+                let retry_at = map.maintenance_retry_ms.load(Ordering::Acquire);
+                if now_ms < retry_at {
                     continue;
                 }
+                let window = map.maintenance_cursor.load(Ordering::Relaxed);
                 let outcome = self.maintain_zone_map_storage(
                     &table,
                     storage_id,
@@ -12301,21 +12376,26 @@ impl Database {
                     next.push(table.id, storage_id);
                 }
                 match outcome {
-                    Ok(true) => {
+                    Ok(ZoneMaintenanceOutcome::Progress) => {
                         rebuilt += 1;
                         *map.rebuild_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
                         map.maintenance_retry_ms.store(0, Ordering::Release);
                     }
-                    Ok(false) => {}
+                    Ok(ZoneMaintenanceOutcome::Checked) => {
+                        if retry_at != 0 && maintenance.failed_window == window {
+                            map.acknowledge_maintenance_check(retry_at);
+                        }
+                    }
+                    Ok(ZoneMaintenanceOutcome::Deferred) => {}
                     Err(err) => {
-                        map.record_rebuild_error(&err);
+                        maintenance.failed_window = map.maintenance_cursor.load(Ordering::Relaxed);
+                        map.record_maintenance_error(
+                            &err,
+                            now_unix_ms().saturating_add(self.zone_map_maintenance_retry_ms()),
+                        );
                         map.rebuild_state.store(3, Ordering::Release);
                         map.rebuild_finished_ms
                             .store(now_unix_ms(), Ordering::Release);
-                        map.maintenance_retry_ms.store(
-                            now_unix_ms().saturating_add(self.zone_map_maintenance_retry_ms()),
-                            Ordering::Release,
-                        );
                         if first_error.is_none() {
                             first_error = Some(err);
                         }
@@ -15879,6 +15959,117 @@ mod zone_map_tests {
         let zones = map.snapshot_for_tests();
         assert_eq!(zones[&0].columns[&column].state, ZoneMapState::Unknown);
         assert_eq!(zones[&1].columns[&column].state, ZoneMapState::Ready);
+    }
+
+    fn with_ready_zone_map(test: impl FnOnce(&Database, &ZoneMap)) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path()).unwrap();
+        db.create_table("t", vec![zone_map_test_column()], vec!["id".into()], vec![])
+            .unwrap();
+        let txn = db.begin_dml_txn().unwrap();
+        db.insert_rows(txn, "test.t", vec![vec![Value::Int(42)]])
+            .unwrap();
+        db.commit_txn(txn.txn_id).unwrap();
+        let table = db.table("t").unwrap();
+        db.rebuild_zone_map_for_table(&table).unwrap();
+        let map = db.zone_map_for(table.id, &table).unwrap();
+        map.set_zone_mutation(0, ZoneMutation::default()).unwrap();
+        assert_eq!(db.maintain_zone_maps().unwrap(), 0);
+        test(&db, &map);
+    }
+
+    #[test]
+    fn zone_map_retry_after_scratch_pressure_recovers_without_a_rebuild() {
+        with_ready_zone_map(|db, map| {
+            let status = || {
+                db.zone_map_storage_rows_filtered(None, None, Some(map.storage_id))
+                    .unwrap()
+                    .pop()
+                    .unwrap()
+            };
+            let before = status();
+            assert_eq!(before[14], Value::String("READY".into()));
+            let err = {
+                let _deny = ZoneScratchLimitGuard::install(0);
+                db.maintain_zone_maps().unwrap_err()
+            };
+            assert!(err.is(crate::error::catalog::ER_OUTOFMEMORY));
+            let failed = status();
+            assert_eq!(failed[14], Value::String("DEGRADED".into()));
+            assert_eq!(failed[16], Value::String("FAILED".into()));
+            assert_eq!(failed[15], Value::String(err.message().into()));
+            assert!(map.maintenance_retry_ms.load(Ordering::Acquire) > now_unix_ms());
+
+            // Neither the backoff nor a skipped turn constitutes a successful retry.
+            assert_eq!(db.maintain_zone_maps().unwrap(), 0);
+            assert_eq!(status()[15], failed[15]);
+            map.maintenance_retry_ms.store(1, Ordering::Release);
+            {
+                let _busy = map.maintenance.lock();
+                assert_eq!(db.maintain_zone_maps().unwrap(), 0);
+            }
+            assert_eq!(status()[15], failed[15]);
+            assert_eq!(db.maintain_zone_maps().unwrap(), 0);
+            let recovered = status();
+            assert_eq!(recovered[14], Value::String("READY".into()));
+            assert_eq!(recovered[15], Value::Null);
+            assert_eq!(recovered[16], Value::String("IDLE".into()));
+            assert_eq!(recovered[33], Value::UInt(0));
+            assert_eq!(recovered[36], failed[15]); // ERROR_HISTORY
+            assert_eq!(recovered[40], failed[40]); // LAST_ERROR_UNIX_MS
+            assert_eq!(recovered[5], before[5]); // no new generation
+        });
+    }
+
+    #[test]
+    fn zone_map_retry_during_metadata_visit_preserves_independent_errors() {
+        with_ready_zone_map(|db, map| {
+            // Admit planning and the eligibility set but reject the visit
+            // callback's scratch reservation for the first decoded summary.
+            let fail = || {
+                let _limit =
+                    ZoneScratchLimitGuard::install(2 * zone_tree_bytes::<u64, ()>(1) as u64);
+                let err = db.maintain_zone_maps().unwrap_err();
+                assert!(err.is(crate::error::catalog::ER_OUTOFMEMORY));
+            };
+            fail();
+            assert!(map.last_error.lock().unwrap().is_none());
+            map.maintenance_retry_ms.store(1, Ordering::Release);
+            fail();
+            assert!(map.maintenance_retry_ms.load(Ordering::Acquire) > now_unix_ms());
+            map.maintenance_retry_ms.store(1, Ordering::Release);
+
+            // Deferral of a hot zone is not a successful inspection.
+            map.set_zone_mutation(
+                0,
+                ZoneMutation {
+                    epoch: 1,
+                    last_ms: now_unix_ms(),
+                },
+            )
+            .unwrap();
+            assert_eq!(db.maintain_zone_maps().unwrap(), 0);
+            assert!(map.rebuild_error.lock().unwrap().is_some());
+            assert_eq!(map.maintenance_retry_ms.load(Ordering::Acquire), 1);
+            map.set_zone_mutation(0, ZoneMutation::default()).unwrap();
+
+            map.record_write_error(&ZoneMap::access_error("separate write failure"));
+            assert_eq!(db.maintain_zone_maps().unwrap(), 0);
+            assert!(map.rebuild_error.lock().unwrap().is_none());
+            assert_eq!(
+                map.last_error.lock().unwrap().as_deref(),
+                Some("separate write failure")
+            );
+            assert_eq!(map.maintenance_retry_ms.load(Ordering::Acquire), 0);
+
+            // A quiet pass must not mask an explicit rebuild failure.
+            map.record_rebuild_error(&ZoneMap::access_error("explicit rebuild failed"));
+            assert_eq!(db.maintain_zone_maps().unwrap(), 0);
+            assert_eq!(
+                map.rebuild_error.lock().unwrap().as_deref(),
+                Some("explicit rebuild failed")
+            );
+        });
     }
 
     #[test]

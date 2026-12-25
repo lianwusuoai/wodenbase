@@ -1,6 +1,11 @@
 # LLM and Embedding Calls
 
-wodenbase calls text-generation and text/image embedding services through SQL. It supports
+Use `AI_GENERATE` to summarize customer messages or extract structured data,
+and `AI_EMBED` to turn text or images into searchable vectors. Start with
+[Ollama](#configure-ollama) or [try vector search with sample data](../README.md#try-vector-retrieval-and-returning)
+before choosing a model.
+
+wodenbase calls external services through SQL. Supported providers include
 Ollama, OpenAI Responses, OpenAI Chat Completions-compatible deployments,
 OpenAI Embeddings-compatible deployments, DashScope multimodal embeddings, and
 vLLM Chat Embeddings deployments. Model weights and inference processes

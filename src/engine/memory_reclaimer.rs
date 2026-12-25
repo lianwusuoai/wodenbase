@@ -78,6 +78,19 @@ static SAMPLE_ERRORS: AtomicU64 = AtomicU64::new(0);
 static HOST_AVAILABLE: AtomicU64 = AtomicU64::new(0);
 static PENDING_GROWTH: AtomicU64 = AtomicU64::new(0);
 static HARD_DEFICIT: AtomicUsize = AtomicUsize::new(0);
+// Back off speculative and low-priority work before the hard physical
+// gate trips. Re-evaluate on pressure samples, without OS reads on hot paths.
+static BACKOFF: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn pressure_backoff() -> bool {
+    BACKOFF.load(Ordering::Relaxed)
+}
+
+fn needs_backoff(used: u64, limit: u64, active: bool) -> bool {
+    // Enter with <=5% remaining, resume only with more than 12.5% free.
+    used >= limit.saturating_sub(limit / if active { 8 } else { 20 })
+}
+
 static HOST_CRITICAL: AtomicBool = AtomicBool::new(false);
 const PRESSURE_INTERVAL_MS: u64 = 1_000;
 static PHYSICAL_PRESSURE_REJECTIONS: AtomicU64 = AtomicU64::new(0);
@@ -1040,6 +1053,16 @@ pub(crate) fn refresh_pressure_if_due() {
     }
 }
 
+#[test]
+fn backoff_uses_physical_pressure_and_hysteresis() {
+    assert!(!needs_backoff(949, 1000, false));
+    assert!(needs_backoff(950, 1000, false));
+    assert!(needs_backoff(875, 1000, true));
+    assert!(!needs_backoff(874, 1000, true));
+    assert!(needs_backoff(0, 0, false));
+    assert!(needs_backoff(u64::MAX, u64::MAX, false));
+}
+
 pub(crate) fn periodic_deficit() -> usize {
     HARD_DEFICIT.swap(0, Ordering::AcqRel)
 }
@@ -1243,6 +1266,10 @@ fn sample_pressure(
     #[cfg(not(target_os = "linux"))]
     let (used, cache) = (host.footprint, None);
     if !critical {
+        BACKOFF.store(
+            needs_backoff(used, limits.0, pressure_backoff()),
+            Ordering::Relaxed,
+        );
         HARD_DEFICIT.store(
             used.saturating_sub(limits.0).min(usize::MAX as u64) as usize,
             Ordering::Release,
@@ -1525,7 +1552,9 @@ fn wait_for_quiet_period<'a>(
 }
 
 fn above_trigger() -> bool {
-    let Some(current) = current_pressure_footprint_bytes() else {
+    // Idle allocator sweeps cannot return clean filesystem cache. Use the
+    // same non-reclaimable pressure as the statement headroom check.
+    let Some(current) = current_nonreclaimable_pressure_bytes() else {
         return false;
     };
     let target = crate::engine::executor::mem_budget::memory_target_bytes() as u64;
@@ -2218,6 +2247,7 @@ pub(crate) fn release_allocator_cached_memory() -> bool {
     {
         let completed = WORKER_RECLAIM_COMPLETED.load(Ordering::Acquire);
         WORKER_RECLAIM_EPOCH.fetch_add(1, Ordering::AcqRel);
+        crate::util::connection_dispatch::request_reactor_reclaim();
         let workers = crate::util::blocking_pool::wake_for_allocator_reclaim();
         // Only the physical-pressure slow path waits. A busy peer may hold
         // the resource this caller needs, so acknowledgements are bounded.
@@ -2257,6 +2287,13 @@ pub(crate) fn reclaim_bulk_operation_pressure() {
 #[inline]
 fn bulk_operation_exceeds_pressure_limit(current: u64, target: u64) -> bool {
     target != 0 && current > target.saturating_mul(85) / 100
+}
+
+/// Reactor requests have independent completion accounting. They must
+/// never satisfy the bounded blocking-pool acknowledgement wait.
+pub(crate) fn collect_reactor_heap() {
+    #[cfg(feature = "fast-alloc")]
+    allocator_pressure_relief();
 }
 
 #[cfg(feature = "fast-alloc")]

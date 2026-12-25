@@ -1,11 +1,8 @@
 # Build, Release, and Correctness Scripts
 
-This directory contains versioned build and release tools, code generators,
-compatibility oracles, benchmark inputs, and the regressions wired into CI.
-CI and Docker builds require only public files. Private machine-local experiments,
-profiling prototypes, and historical audit drivers normally live in the ignored
-`scripts-internal/` directory. Maintained public tools and integration-driver
-exceptions are listed below; private tools are optional in a public checkout.
+Build release packages, run compatibility tests and reproduce benchmark
+workloads using the scripts in this checkout. For installation instructions
+and ready-to-run packages, see the [quick start](../README.md#quick-start).
 
 Scripts run locally by default. Temporary databases, caches, logs, and samples
 belong under `/tmp/mydb`. Protocol tests may create or rebuild dedicated databases;
@@ -16,15 +13,16 @@ runtime and offline test dependencies are pinned in `scripts/requirements.txt`.
 Use Python 3.12 or later.
 
 Release archives use `wodenbase-VERSION-macos-arm64.tar.gz`,
-`wodenbase-VERSION-linux-x86_64.tar.gz`, and `wodenbase-VERSION-windows-x86_64.zip`.
+`wodenbase-VERSION-linux-x86_64.tar.gz`, `wodenbase-VERSION-linux-arm64.tar.gz`
+and `wodenbase-VERSION-windows-x86_64.zip`.
 Each archive contains a single directory matching its filename without the archive
 extension. `release_archive.py` shares naming and layout between native and portable
 Linux builds; `verify_release_package.py` checks this layout before extraction.
 The release workflows also prefix downloadable GitHub Actions artifact names
 with `wodenbase-`.
 Runtime archives contain the three executables, a short `README.md`, `LICENSE`,
-and `third-party/`; Linux archives also include `install-systemd.sh`. These are
-locally generated wodenbase packages. Platform `*.build-manifest.json`, Linux `*.abi.json`, and
+and `third-party/`. Linux archives include `install-systemd.sh` and Windows
+archives include `install-windows-service.ps1`. For local builds, platform `*.build-manifest.json`, Linux `*.abi.json`, and
 `wodenbase-VERSION.Cargo.lock` and `wodenbase-VERSION-cli.Cargo.lock` are separate attachments;
 `SHA256SUMS` covers the archives and build evidence. The verifier reads the matching
 manifest and lockfiles beside the archive. Use `--files-only` for another platform's
@@ -57,7 +55,9 @@ archive; native execution checks remain enabled by default.
 | Replication consistency under load | `run_repl_tpcc_consistency.sh`, `run_mysql_repl_tpcc_consistency.sh`, `run_wb_master_mysql_replica.sh`, `check_benchmarksql_consistency.sql` |
 | Client tooling compatibility | `run_client_compat_matrix.sh`; see [client examples](../examples/README.md) |
 | MySQL 8.0 capture, diff, and generated catalogs | `capture_mysql80_*.py`, `mysql80_*_diff.*`, `generate_mysql80_*.py` |
-| Public documentation links and heading anchors | `check_docs.py`; rejects links requiring private files |
+| Public documentation links and heading anchors | `check_docs.py` |
+| SQL reference and API contracts | `check_documentation_contracts.py` and `generate_system_help.py --check` |
+| Public examples against a local server | `test_documentation_examples.py --binary target/debug/wodenbase` |
 | Function and collation coverage | `check_function_test_coverage.py`, `generate_legacy_general_weights.py`, `generate_uca9_weights.py` |
 | Function/expression performance comparison | `function_expression_bench.py`, `function_expression_report.py` |
 | Local pagination performance comparison | `pagination_query_bench.py --directory /tmp/mydb/pagination-run`; isolated wodenbase and MySQL 8.0, result checks, plans, and latency samples |
@@ -78,6 +78,12 @@ or default correctness runs. `test_lifecycle_audit_1031.py` is a retained standa
 Unix process/protocol integration driver: run it explicitly with `--binary` on a
 disposable local instance. It declares no unittest classes and is excluded from
 `run_script_tests.py`. It remains public to retain those process-boundary checks.
+
+`test_pre_release_audit_202612_protocol.py` and
+`test_release_wal_audit_20261207.py` remain public shared harnesses for maintained
+JSON_UNQUOTE and binlog regressions. Keep these dependencies available in public
+checkouts even though their filenames retain historical audit dates.
+
 Use `test_backup_recovery.py` for backup acceptance and native
 `wodenbase-backup restore` for physical backup and WAL recovery; see the
 [backup and recovery guide](../docs/backup-and-recovery.md).

@@ -487,6 +487,50 @@ fn number_to_datetime(nr: i64, micros: u32) -> Option<DateTimeParts> {
     })
 }
 
+/// Parse undelimited character fields without the numeric parser's implicit
+/// leading zero padding. A character date needs year, month and day fields;
+/// MySQL chooses a four-digit year for 8/14 digits, otherwise two digits.
+/// Calendar and zero-component policy remains with the assignment layer.
+pub(crate) fn parse_compact_datetime_string(s: &str) -> Option<DateTimeParts> {
+    let (digits, micros) = split_numeric_string(s)?;
+    if !(5..=14).contains(&digits.len()) {
+        return None;
+    }
+    let year_width = if matches!(digits.len(), 8 | 14) { 4 } else { 2 };
+    let mut year: u32 = digits[..year_width].parse().ok()?;
+    if year_width == 2 {
+        year += if year < YY_PART_YEAR as u32 {
+            2000
+        } else {
+            1900
+        };
+    }
+    let mut fields = [0u32; 5];
+    let mut offset = year_width;
+    for field in &mut fields {
+        if offset == digits.len() {
+            break;
+        }
+        let end = (offset + 2).min(digits.len());
+        *field = digits[offset..end].parse().ok()?;
+        offset = end;
+    }
+    let [month, day, hour, minute, second] = fields;
+    if offset != digits.len() || month > 12 || day > 31 || hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
+    Some(DateTimeParts {
+        year,
+        month,
+        day,
+        hour,
+        minute,
+        second,
+        micros,
+        is_datetime: digits.len() > year_width + 4,
+    })
+}
+
 /// Parse a value that may be a compact numeric date/datetime, from a string
 /// rendering (`str_value`). Accepts all-digit strings (optionally with a
 /// fractional `.f` part) such as `"20200101"`, `"20200101123045"`,

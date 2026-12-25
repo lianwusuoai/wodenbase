@@ -44,11 +44,27 @@ impl DateFormatPlan {
     }
 
     pub(crate) fn max_format_bytes(format: &str) -> u32 {
+        Self::format_width(format, spec_width)
+    }
+
+    /// The display size is not an allocation bound: week years can
+    /// exceed four digits and abbreviations are locale dependent.
+    pub(crate) fn display_width(format: &str) -> u32 {
+        Self::format_width(format, |c| match c {
+            'Y' | 'X' | 'x' => 4,
+            'a' | 'b' => 32,
+            'H' | 'k' => 7,
+            'w' => 1,
+            _ => known_spec_width(c).unwrap_or(c.len_utf8() as u32),
+        })
+    }
+
+    fn format_width(format: &str, spec: impl Fn(char) -> u32) -> u32 {
         let mut chars = format.chars();
         let mut width = 0u32;
         while let Some(ch) = chars.next() {
             width = width.saturating_add(if ch == '%' {
-                chars.next().map_or(1, spec_width)
+                chars.next().map_or(1, &spec)
             } else {
                 ch.len_utf8() as u32
             });
@@ -205,7 +221,11 @@ fn number(out: &mut String, value: u32, width: usize) {
 }
 
 fn spec_width(spec: char) -> u32 {
-    match spec {
+    known_spec_width(spec).unwrap_or(1 + spec.len_utf8() as u32)
+}
+
+fn known_spec_width(spec: char) -> Option<u32> {
+    Some(match spec {
         'a' | 'W' | 'b' | 'M' => 64,
         'Y' | 'X' | 'x' => 5,
         'f' => 6,
@@ -216,6 +236,6 @@ fn spec_width(spec: char) -> u32 {
         '%' => 1,
         'y' | 'm' | 'c' | 'd' | 'e' | 'H' | 'k' | 'h' | 'I' | 'l' | 'i' | 's' | 'S' | 'w' | 'p'
         | 'U' | 'u' | 'V' | 'v' => 2,
-        other => 1 + other.len_utf8() as u32,
-    }
+        _ => return None,
+    })
 }

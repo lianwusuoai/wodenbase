@@ -132,6 +132,102 @@ fn recover_from_wal(
     recover_from_wal_with_options(data_dir, durability, false, RecoveryContext::default())
 }
 
+// A native base copy starts without source WAL. Only the installed seed
+// position, paired with the same timeline, can explain an empty replica log.
+// Restore workspaces have a separate manifest range check.
+fn validate_retained_wal(
+    data_dir: &Path,
+    scan: &mut ReplayScan,
+    physical_replica: bool,
+) -> Result<(), QueryError> {
+    if !crate::storage::control::Control::load(data_dir)?.is_some_and(|c| c.initialized) {
+        return Ok(());
+    }
+    let invalid = |detail: &str| error(crate::error::catalog::ER_GET_ERRNO,
+        format!("missing WAL for initialized database ({detail}); preserve the directory and restore a verified backup"));
+    if physical_replica {
+        if let Some(progress) = crate::repl::replica::load_progress(data_dir).map_err(io_err)? {
+            if scan.records.len() == 0 {
+                let role = crate::repl::role::load(data_dir).map_err(io_err)?
+                    .ok_or_else(|| invalid("missing replica role"))?;
+                let seed = progress.durable_applied_lsn;
+                let bound = !role.timeline_uuid.is_empty()
+                    && role.timeline_uuid == progress.timeline_uuid
+                    && role.cluster_uuid == progress.cluster_uuid
+                    && role.fork_lsn == seed;
+                // Embedded users may install the role after the base copy.
+                // Only the original, untouched seed progress can supply its
+                // boundary before the receiver binds the local timeline.
+                let unbound = role.timeline_uuid.is_empty()
+                    && role.cluster_uuid.is_empty()
+                    && role.fork_lsn == 0
+                    && progress.last_update_ms == 0
+                    && progress.statistics.is_none()
+                    && !progress.last_master_uuid.is_empty()
+                    && !progress.timeline_uuid.is_empty()
+                    && !progress.cluster_uuid.is_empty();
+                if role.role == crate::repl::role::Role::Replica
+                    && (bound || unbound)
+                    && seed == progress.durable_lsn
+                    && seed == progress.applied_lsn
+                    && seed == progress.received_lsn
+                {
+                    scan.next_lsn = seed.checked_add(1)
+                        .ok_or_else(|| invalid("invalid seed position"))?;
+                    return Ok(());
+                }
+            } else if scan.next_lsn <= progress.durable_applied_lsn.max(progress.durable_lsn) {
+                return Err(invalid("replica durable progress exceeds local WAL"));
+            }
+        }
+    }
+    if scan.records.len() == 0 {
+        return Err(invalid("no records"));
+    }
+    let first = scan.records.header(0)?.lsn;
+    let mut covered = first == 1;
+    let mut ledger = if physical_replica {
+        None
+    } else {
+        crate::storage::temporal::ledger_tail_commit_scn(data_dir)?
+    };
+    // Walk backwards so a recent commit and the latest checkpoint usually
+    // suffice. Reserved but unused LSNs are legal.
+    for i in (0..scan.records.len()).rev() {
+        if covered && ledger.is_none() {
+            break;
+        }
+        use crate::wal::WalRecordType as T;
+        let kind = scan.records.header(i)?.record_type;
+        if kind != T::CheckpointEnd && !(ledger.is_some() && kind == T::CommitTxn) {
+            continue;
+        }
+        match scan.records.record(i)?.payload {
+            WalPayload::CheckpointEnd { redo_lsn, next_scn, .. } => {
+                covered |= redo_lsn >= first;
+                ledger = ledger.filter(|scn| *scn >= next_scn);
+            }
+            WalPayload::CommitTxn { commit_scn, .. } => {
+                ledger = ledger.filter(|scn| *scn > commit_scn);
+            }
+            _ => {}
+        }
+    }
+    if !covered {
+        // Native receivers can start from a base and prune at restartpoints.
+        // A promoted receiver can also retain this prefix until its checkpoint.
+        if !physical_replica && !crate::repl::replica::load_progress(data_dir)
+            .map_err(io_err)?.is_some_and(|p| p.durable_applied_lsn >= first.saturating_sub(1))
+        {
+            return Err(invalid("no covering checkpoint or replica baseline"));
+        }
+    }
+    if ledger.is_some() {
+        return Err(invalid("commit ledger is ahead of the retained WAL"));
+    }
+    Ok(())
+}
+
 fn recover_from_wal_with_options(
     data_dir: &Path,
     durability: DurabilityMode,
@@ -154,6 +250,10 @@ fn recover_from_wal_with_options(
     }
     let mut scan = LogManager::scan_replay_with_mode(data_dir, context.wal_read_mode())?;
     context.validate_source_range(&scan.records)?;
+    let physical_replica = crate::repl::role::physical_replica_on_disk(data_dir);
+    if !context.is_restore() {
+        validate_retained_wal(data_dir, &mut scan, physical_replica)?;
+    }
     summary.scanned_records = scan.records.len();
     if startup_progress_logging_enabled() {
         log_startup_debug(format_args!(
@@ -174,7 +274,6 @@ fn recover_from_wal_with_options(
             crate::engine::executor::mem_budget::ControlledMemoryCategory::StorageScratch,
             scan.records.len().saturating_mul(32).saturating_add(4096),
         )?;
-    let physical_replica = crate::repl::role::physical_replica_on_disk(data_dir);
     let mut redo_cutoff = 0;
     let mut all_txns = RecoveryTxnSet::for_scan(&scan);
     let sparse_txns = all_txns.sparse();
@@ -277,15 +376,8 @@ fn recover_from_wal_with_options(
     )?;
     let has_index_redo = !index_partitions.is_empty();
     let partition_count = heap_partitions.len();
-    let parallel = recovery_parallel_enabled() && partition_count > 1;
-    let parallelism = if parallel {
-        crate::util::thread_spawn::available_parallelism()
-            .map(|p| p.get())
-            .unwrap_or(2)
-            .min(partition_count)
-    } else {
-        1
-    };
+    let parallelism = recovery_worker_count(partition_count);
+    let parallel = parallelism > 1;
     if startup_progress_logging_enabled() {
         log_startup_debug(format_args!(
             "wodenbase recovery: starting REDO phase ({} records, {} data files, parallelism={}, index_redo={})",
@@ -381,7 +473,8 @@ fn recover_from_wal_with_options(
     // --- Pass 2: index redo, ordered per file and parallel across files ---
     let mut recovery_log: Option<Arc<crate::wal::LogMutex>> = None;
     if has_index_redo {
-        let index_parallel = recovery_parallel_enabled() && index_partitions.len() > 1;
+        let worker_count = recovery_worker_count(index_partitions.len());
+        let index_parallel = worker_count > 1;
         if !index_parallel {
             let log = Arc::new(parking_lot::Mutex::new(LogManager::open_from_replay(
                 data_dir, &scan,
@@ -417,10 +510,7 @@ fn recover_from_wal_with_options(
             )?));
             shared_log.lock().set_local_recovery(context.is_restore());
             let work = index_partitions.values().collect::<Vec<_>>();
-            let worker_count = crate::util::thread_spawn::available_parallelism()
-                .map(|value| value.get())
-                .unwrap_or(2)
-                .min(work.len());
+
             let next = std::sync::atomic::AtomicUsize::new(0);
             let first_err = std::sync::Mutex::new(None::<QueryError>);
             let redone_total = std::sync::atomic::AtomicUsize::new(0);
@@ -1688,6 +1778,38 @@ fn existing_file_generation_covers_lsn_with_context(
     let mut page = vec![0; PAGE_SIZE];
     file.read_exact(&mut page).map_err(io_err)?;
     Ok(recovery_page_valid(&page) && page_lsn(&page) >= record_lsn)
+}
+
+// Leave half of unowned admission capacity for WAL decoding, coordinator
+// state and index repair. Each worker can own a 16 MiB page cache, a 4 MiB
+// decode pool, a stack and an active decoded record. Recompute between phases.
+fn recovery_workers_for_headroom(partitions: usize, cpus: usize, headroom: usize) -> usize {
+    const WORKER_ENVELOPE: usize = 32 * 1024 * 1024;
+    partitions.min(cpus).min(headroom / 2 / WORKER_ENVELOPE).max(1)
+}
+
+fn recovery_worker_count(partitions: usize) -> usize {
+    if !recovery_parallel_enabled() {
+        return 1;
+    }
+    use crate::engine::executor::mem_budget;
+    let used = mem_budget::controlled_memory_snapshot().0;
+    let headroom = mem_budget::operational_memory_limit_bytes().saturating_sub(used);
+    recovery_workers_for_headroom(
+        partitions,
+        crate::util::thread_spawn::available_parallelism().map(|p| p.get()).unwrap_or(2),
+        headroom,
+    )
+}
+
+#[test]
+fn recovery_parallelism_reserves_progress_headroom() {
+    let mb = 1024 * 1024;
+    assert_eq!(recovery_workers_for_headroom(20, 12, 100 * mb), 1);
+    assert_eq!(recovery_workers_for_headroom(20, 12, 192 * mb), 3);
+    assert_eq!(recovery_workers_for_headroom(2, 12, 1024 * mb), 2);
+    assert_eq!(recovery_workers_for_headroom(20, 4, 1024 * mb), 4);
+    assert_eq!(recovery_workers_for_headroom(20, 12, 0), 1);
 }
 
 /// Whether parallel redo is enabled (`WB_RECOVERY_PARALLEL`, default

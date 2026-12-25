@@ -11,6 +11,7 @@ use std::{
 #[derive(Clone, Debug)]
 pub(super) enum Extension {
     SampleSeed(Box<SqlExpr>),
+    JsonTableColumn(Box<adapter::json_table::CharacterColumn>),
     EmptyRow,
     Rrf(std::sync::Arc<adapter::rrf::ParsedRrf>),
     GraphTable(std::sync::Arc<adapter::graph_table::Fragment>),

@@ -15,6 +15,8 @@ use std::cell::Cell;
 use crate::parser::{ForeignKeyDef, ReferentialActionDef};
 
 thread_local! {
+    #[cfg(test)]
+    static FK_PANIC_NEXT_VISIT: Cell<bool> = const { Cell::new(false) };
     /// Recursion depth of the current cascade chain. Retained as a
     /// secondary safety net for runaway recursion; the primary
     /// short-circuit is now the [`FK_CASCADE_VISITED`] set, which detects
@@ -41,7 +43,12 @@ thread_local! {
 /// visited (caller skips). Always called inside [`Database::fk_with_depth`]
 /// so we observe the same outermost-exit cleanup that depth tracking does.
 pub(crate) fn fk_mark_visited(table_id: u64, row_id: RowId, fk_disc: u64) -> bool {
-    FK_CASCADE_VISITED.with(|set| set.borrow_mut().insert((table_id, row_id, fk_disc)))
+    let inserted = FK_CASCADE_VISITED.with(|set| set.borrow_mut().insert((table_id, row_id, fk_disc)));
+    #[cfg(test)]
+    if inserted && FK_PANIC_NEXT_VISIT.with(|flag| flag.replace(false)) {
+        panic!("injected FK cascade panic after visited insertion");
+    }
+    inserted
 }
 
 /// Stable per-statement discriminator for one inbound FK edge, so a child
@@ -730,6 +737,13 @@ fn fk_child_violation_err(child: &TableSchema, fk: &ForeignKeySchema) -> QueryEr
             fk_constraint_clause(child, fk)
         ),
     )
+    .with_table(&child.database, &child.name)
+    .with_details(|details| {
+        details.constraint = Some(fk.name.clone());
+        if let [column] = fk.columns.as_slice() {
+            details.column = Some(column.clone());
+        }
+    })
 }
 
 fn fk_parent_violation_err(child: &TableSchema, inbound: &InboundFk) -> QueryError {
@@ -743,6 +757,10 @@ fn fk_parent_violation_err(child: &TableSchema, inbound: &InboundFk) -> QueryErr
         crate::error::catalog::ER_ROW_IS_REFERENCED_2,
         format!("Cannot delete or update a parent row: a foreign key constraint fails {clause}"),
     )
+    .with_table(&child.database, &child.name)
+    .with_details(|details| {
+        details.constraint = Some(inbound.fk_name.clone());
+    })
 }
 
 // ===========================================================================
@@ -1028,7 +1046,23 @@ impl Database {
             c.set(d);
             d
         });
-        let result = if depth > fk_max_depth() {
+        // Declared after the binlog guard so cascade state is restored first,
+        // including when a worker catches a panic and reuses this thread.
+        struct CascadeExit;
+        impl Drop for CascadeExit {
+            fn drop(&mut self) {
+                let outer = FK_CASCADE_DEPTH.with(|c| {
+                    let d = c.get().saturating_sub(1);
+                    c.set(d);
+                    d
+                });
+                if outer == 0 {
+                    FK_CASCADE_VISITED.with(|set| set.borrow_mut().clear());
+                }
+            }
+        }
+        let _exit = CascadeExit;
+        if depth > fk_max_depth() {
             Err(error(
                 crate::error::catalog::ER_FK_DEPTH_EXCEEDED,
                 format!(
@@ -1038,16 +1072,7 @@ impl Database {
             ))
         } else {
             f()
-        };
-        let outer = FK_CASCADE_DEPTH.with(|c| {
-            let d = c.get().saturating_sub(1);
-            c.set(d);
-            d
-        });
-        if outer == 0 {
-            FK_CASCADE_VISITED.with(|set| set.borrow_mut().clear());
         }
-        result
     }
 
     // =======================================================================
@@ -2316,4 +2341,9 @@ impl Database {
         }
         Ok(())
     }
+}
+
+#[cfg(test)]
+pub(crate) fn fk_panic_next_visit_for_test() {
+    FK_PANIC_NEXT_VISIT.with(|flag| flag.set(true));
 }

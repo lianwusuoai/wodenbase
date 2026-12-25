@@ -1404,6 +1404,7 @@ pub(super) fn execute_multi_update(
     // disjoint assignments and let the first table alias own overlapping
     // columns, independently of hash iteration. Triggers and writes run once.
     struct PlannedUpdate {
+        input_row: usize,
         participant: usize,
         aliases: smallvec::SmallVec<[usize; 2]>,
         old: Vec<Value>,
@@ -1414,12 +1415,15 @@ pub(super) fn execute_multi_update(
     }
     let mut plan_memory = super::mem_budget::ScopedCharge::tracked();
     let mut planned: HashMap<(u64, RowId), PlannedUpdate> = HashMap::new();
+    // Physical lock ordering must not renumber the joined input rows.
+    let mut input_row = 0;
     enumerate_joined(
         &ctx,
         &join_types,
         &join_conditions,
         selection.as_ref(),
         |_combined, indices| {
+            input_row += 1;
             for &p_idx in assignments_per_participant.keys() {
                 let row_idx = indices[p_idx];
                 if row_idx == OUTER_NULL_PARTICIPANT {
@@ -1438,6 +1442,7 @@ pub(super) fn execute_multi_update(
                 let entry = planned
                     .entry((row.storage_id, row.row_id))
                     .or_insert_with(|| PlannedUpdate {
+                        input_row,
                         participant: p_idx,
                         aliases: smallvec::SmallVec::new(),
                         old: Vec::new(),
@@ -1506,6 +1511,7 @@ pub(super) fn execute_multi_update(
         memory: super::mem_budget::ScopedCharge::tracked(),
     };
     for ((sid, rid), update) in &mut planned {
+        let _diagnostic_row = crate::engine::api::DiagnosticInputRow::enter(update.input_row);
         let participant = &ctx.participants[update.participant];
         let current = db.dml_candidate_row_at_for_write(
             &participant.schema,
@@ -1564,6 +1570,7 @@ pub(super) fn execute_multi_update(
     }
     drop(current_cache);
     for ((storage_id, row_id), update) in planned {
+        let _diagnostic_row = crate::engine::api::DiagnosticInputRow::enter(update.input_row);
         if update.user_columns.is_empty() {
             continue;
         }
@@ -1651,6 +1658,7 @@ pub(super) fn execute_multi_update(
                 row_id,
                 Some(&trigger_changed),
                 Some(&trigger_changed),
+                true,
                 |current| {
                     Ok(patch_changed_columns(
                         current,

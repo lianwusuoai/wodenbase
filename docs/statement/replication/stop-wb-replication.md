@@ -13,11 +13,12 @@ Stops the native replica receiver.
 ## Behavior, Prerequisites, and Limitations
 
 - Stopping preserves progress and the master endpoint, so replication can be started again later.
-- It waits a bounded time for the receiver to wind down and persist its progress.
+- On shutdown, the receiver attempts to flush and save its latest progress. STOP can succeed even if the final save fails. After START, check that `Durable_Applied_LSN` catches up.
+- Use `Receiver_Running` to check whether the receiver has exited. `Last_Status` can still show the last connection message.
 
 ## Privileges, Results, and Operational Details
 
-Requires SYSTEM_VARIABLES_ADMIN. The SQL stop waits up to 10 seconds for the receiver to exit; timeout returns an explicit stopping error and prevents a role transition/new overlapping START until the old apply work exits. It retains progress/endpoint and does not make a physical replica writable. Inspect Receiver_Running and Last_Status after a timeout rather than interpreting request delivery as quiescence.
+Requires `SYSTEM_VARIABLES_ADMIN`. STOP waits up to 10 seconds for the receiver to exit. A timeout returns an error. Wait for the old apply task to exit before changing roles or starting another receiver. The replica remains read-only.
 
 ## Examples
 

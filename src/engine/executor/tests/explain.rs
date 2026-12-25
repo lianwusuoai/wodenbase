@@ -7857,3 +7857,34 @@ fn explain_analyze_ranked_rollup_keeps_consumer_bound_and_single_loop() {
         "rank hint leaked into next statement: {unbounded}"
     );
 }
+
+#[test]
+fn topk_before_unique_left_joins_defers_wide_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    for sql in [
+        "CREATE TABLE events (id INT PRIMARY KEY, tenant INT, ref_id INT, ts INT, payload VARCHAR(500), note TEXT, a INT, b INT, c INT)",
+        "CREATE TABLE info (tenant INT, id INT, msg VARCHAR(40), UNIQUE KEY ux(tenant,id))",
+        "INSERT INTO events SELECT n, MOD(n,4), n, MOD(n,100), REPEAT('x',200), 'test', 1,2,3 FROM generate_series(1,3000) g(n)",
+        "INSERT INTO info SELECT MOD(n,4), n, 'found' FROM generate_series(1,2000) g(n)",
+        "ANALYZE TABLE events", "ANALYZE TABLE info",
+    ] {
+        engine.execute(sql).unwrap();
+    }
+    let joins = "FROM events e LEFT JOIN info i ON e.ref_id=i.id AND i.tenant=e.tenant LEFT JOIN info j ON j.id=i.id AND i.tenant=j.tenant";
+    let plan = explain_single_text(&engine, &format!("EXPLAIN ANALYZE SELECT e.*,i.msg,j.msg {joins} WHERE e.ts > 1 ORDER BY e.ts DESC,e.id LIMIT 2,5"));
+    assert!(
+        plan.find("left join").unwrap() < plan.find("TopK").unwrap(),
+        "{plan}"
+    );
+    assert!(plan.contains("deferred_sort_rows=7"), "{plan}");
+    for query in [
+        format!("SELECT e.*,i.msg,j.msg {joins} WHERE j.msg IS NULL ORDER BY e.ts LIMIT 5"),
+        format!("SELECT e.*,i.msg,j.msg {joins} ORDER BY j.msg LIMIT 5"),
+        "SELECT e.*,i.msg FROM events e LEFT JOIN info i ON i.tenant=e.tenant ORDER BY e.ts LIMIT 5".into(),
+        "SELECT e.*,i.msg FROM events e INNER JOIN info i ON i.tenant=e.tenant AND i.id=e.ref_id ORDER BY e.ts LIMIT 5".into(),
+    ] {
+        let plan = explain_tree_text(&engine, &format!("EXPLAIN FORMAT=TREE {query}"));
+        assert!(plan.find("TopK").unwrap() < plan.to_ascii_lowercase().find("join").unwrap(), "{plan}");
+    }
+}

@@ -72,8 +72,7 @@ SELECT i, LAG(v) IGNORE NULLS OVER (ORDER BY i),
 FROM t;
 ```
 
-Multi-argument COUNT(DISTINCT ...) is unavailable with OVER. GROUP_CONCAT and ST_COLLECT
-have no window form. ANY_VALUE alone preserves input row count. In grouped
+Multi-argument COUNT(DISTINCT ...) is unavailable with OVER. GROUP_CONCAT has no window form. [ST_COLLECT](st_collect.md) accepts OVER and uses spatial equality for DISTINCT in each frame. ANY_VALUE alone preserves input row count. In grouped
 queries, the row supplying its sample value is unspecified.
 
 For the partition's final value, specify a full frame explicitly:

@@ -1083,6 +1083,40 @@ fn sort_cost(input: &Cost, cpu: f64, emit: f64, memory: f64, writes: f64) -> Cos
     }
 }
 
+/// The child already includes the chosen scan topology. Only the local
+/// blocking work is shared. The leader merges at most P * K candidates
+/// for TopK, or the complete input for a full sort. Keep aggregate work
+/// counters separate from the elapsed cost.
+pub(crate) fn parallel_order(
+    ctx: &CboContext,
+    child: &Cost,
+    rows: f64,
+    width: f64,
+    keys: SortKeys,
+    k: Option<usize>,
+    degree: u32,
+) -> Cost {
+    let serial = match k {
+        Some(k) => top_k_with_keys(ctx, child, rows, k as f64, width, keys),
+        None => ordered_sort(ctx, child, rows, width, keys, None),
+    };
+    if degree <= 1 || rows <= 0.0 || k == Some(0) {
+        return serial;
+    }
+    let p = degree as f64;
+    let merge_rows = k.map_or(rows, |k| rows.min(k as f64 * p));
+    let setup = p * ctx.model.parallel_setup_cost;
+    let merge = merge_rows * p.log2() * ctx.model.cpu_operator_cost;
+    let local = (serial.startup - child.total).max(0.0);
+    let startup = child.total + setup + local / p + merge;
+    Cost {
+        startup,
+        total: startup + (serial.total - serial.startup),
+        cpu_units: serial.cpu_units + setup + merge,
+        ..serial
+    }
+}
+
 pub fn sort(ctx: &CboContext, input: &Cost, rows: f64, width: f64) -> Cost {
     ordered_sort(ctx, input, rows, width, SortKeys::fixed(1), None)
 }
@@ -1588,6 +1622,28 @@ mod tests {
         assert!(with_qual.total > no_qual.total);
         // IO unchanged.
         assert_eq!(with_qual.io_seq_pages, no_qual.io_seq_pages);
+    }
+
+    #[test]
+    fn parallel_order_preserves_child_latency_and_bounds_the_merge() {
+        let ctx = ctx();
+        let child = Cost::from_components(150., 8000., 700., 10., 20000., 0., 0.);
+        let price = |input: &Cost, k, degree| {
+            parallel_order(&ctx, input, 1_000_000., 48., SortKeys::fixed(2), k, degree)
+        };
+        for k in [Some(8), None] {
+            let parallel = price(&child, k, 4);
+            let serial = price(&child, k, 1);
+            assert!(parallel.is_valid() && parallel.startup >= child.total);
+            assert!(parallel.total < serial.total);
+            assert_eq!(parallel.io_seq_pages, serial.io_seq_pages);
+            assert_eq!(parallel.io_rnd_pages, serial.io_rnd_pages);
+            let slower = price(&child.with_added_total(3000.), k, 4);
+            assert!((slower.total - parallel.total - 3000.).abs() < 1e-6);
+        }
+        let small = price(&child, Some(8), 4);
+        let large = price(&child, Some(16), 4);
+        assert!(small.total < large.total && large.total < price(&child, None, 4).total);
     }
 
     #[test]

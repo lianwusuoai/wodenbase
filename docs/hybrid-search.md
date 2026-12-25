@@ -1,14 +1,20 @@
 # Hybrid search with reciprocal rank fusion
 
-Reciprocal rank fusion (RRF) is a core hybrid search feature in wodenbase. The SQL
-`RRF` query expression combines independently ordered retrieval lists. It
-supports weighted fusion, composite identities, prepared statements, CTEs,
-relational consumers, and optional per-branch explanations.
-The `RRF` syntax is a wodenbase extension available over the MySQL wire protocol.
+Combine keyword matches, vector neighbors, graph results and business rankings
+in a single SQL query. wodenbase uses reciprocal rank fusion (`RRF`) to combine
+positions from independently ranked lists, so each search can keep its own
+scoring scale. Start with a [four-branch example](../examples/graph-rag/fused.sql)
+or [add a graph branch](#fuse-a-live-graph-branch) to an existing search.
+
+`RRF` is a wodenbase extension available through MySQL clients. It supports
+weights, composite identities, prepared statements, CTEs, joins and optional
+per-branch explanations.
 
 ## Query and schema
 
-Create ordinary tables and indexes. Generate embeddings outside the database.
+Create ordinary tables and indexes. Generate embeddings in your application
+or with [AI_EMBED](ai.md) before executing the retrieval query. Pass the
+query vector as a parameter. RRF branches cannot call external models directly.
 All vectors in a COSINE index must satisfy its dimension, datatype, and nonzero
 domain constraints. Model version identifiers use a binary, NO PAD collation
 so case and trailing spaces cannot join incompatible embedding spaces. An `embedding_ready` flag does not exempt a row from those

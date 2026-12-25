@@ -205,12 +205,70 @@ pub(crate) struct TemporalBaseline {
 #[derive(Debug, Default)]
 struct TimelineState {
     by_scn: Vec<CommitLedgerEntry>,
+    // Running maximum timestamp at the end of each complete SCN block.
+    // Raw timestamps remain unchanged for the ledger and transaction lookups.
+    block_max_us: Vec<u64>,
     by_txn: HashMap<u64, CommitLedgerEntry>,
     persisted_txns: HashSet<u64>,
     /// Conservative governor reservations made by commits in this process.
     /// Startup entries are covered by the initial capacity charge instead.
     reservation_bytes: HashMap<u64, usize>,
     baseline: Option<TemporalBaseline>,
+}
+
+impl TimelineState {
+    const BLOCK: usize = 64;
+
+    fn rebuild_time_index(&mut self) {
+        self.block_max_us.clear();
+        self.index_blocks_from(0);
+    }
+
+    fn index_blocks_from(&mut self, index: usize) {
+        let first = index / Self::BLOCK;
+        self.block_max_us.truncate(first);
+        let mut max = self.block_max_us.last().copied().unwrap_or(0);
+        for block in self.by_scn[first * Self::BLOCK..].chunks_exact(Self::BLOCK) {
+            for entry in block {
+                max = max.max(entry.commit_unix_us);
+            }
+            self.block_max_us.push(max);
+        }
+    }
+
+    // A higher SCN with an earlier WAL timestamp is still invisible until
+    // every preceding SCN is visible. Search only monotone block summaries,
+    // then stop at the first blocking commit in the remaining block.
+    fn prefix_len(&self, accepts: impl Fn(u64) -> bool) -> usize {
+        let first = self.block_max_us.partition_point(|&t| accepts(t)) * Self::BLOCK;
+        first
+            + self.by_scn[first..]
+                .iter()
+                .take_while(|e| accepts(e.commit_unix_us))
+                .count()
+    }
+
+    fn insert_commit(&mut self, entry: CommitLedgerEntry) {
+        let index = if self
+            .by_scn
+            .last()
+            .is_none_or(|e| e.commit_scn < entry.commit_scn)
+        {
+            self.by_scn.len()
+        } else {
+            match self
+                .by_scn
+                .binary_search_by_key(&entry.commit_scn, |e| e.commit_scn)
+            {
+                Ok(_) => return,
+                Err(index) => index,
+            }
+        };
+        self.by_scn.insert(index, entry);
+        if index + 1 != self.by_scn.len() || self.by_scn.len().is_multiple_of(Self::BLOCK) {
+            self.index_blocks_from(index);
+        }
+    }
 }
 
 /// Durable commit ledger and SCN timeline. The fixed-width file is a startup
@@ -275,6 +333,7 @@ impl TemporalHistory {
         let loaded_entries = state.by_scn.len();
         state.by_scn.dedup_by_key(|entry| entry.commit_scn);
         ledger_changed |= state.by_scn.len() != loaded_entries;
+        state.rebuild_time_index();
 
         let history_path = data_dir.join("system/history-index.v1");
         let (mut history, mut history_changed) = if durability == DurabilityMode::Memory {
@@ -513,7 +572,8 @@ impl TemporalHistory {
         txn_id: u64,
         history_payload_bytes: usize,
     ) -> Result<(), QueryError> {
-        let bytes = 160usize.saturating_add(history_payload_bytes.saturating_mul(4));
+        // Includes capacity slack for the sparse timestamp summaries.
+        let bytes = 161usize.saturating_add(history_payload_bytes.saturating_mul(4));
         let mut state = self
             .state
             .write()
@@ -734,6 +794,10 @@ impl TemporalHistory {
             }
             let changed = old_len != timeline.by_scn.len() || old_baseline != timeline.baseline;
             if changed {
+                if old_len != timeline.by_scn.len() {
+                    timeline.rebuild_time_index();
+                    timeline.block_max_us.shrink_to_fit();
+                }
                 timeline.by_scn.shrink_to_fit();
                 timeline.by_txn.shrink_to_fit();
                 timeline.persisted_txns.shrink_to_fit();
@@ -839,10 +903,27 @@ impl TemporalHistory {
         txn: TxnView,
         table_id: u64,
         index_name: &str,
-        mut key_matches: impl FnMut(&IndexKey) -> bool,
+        key_matches: impl FnMut(&IndexKey) -> bool,
     ) -> Vec<(IndexKey, RowId)> {
+        let mut rows = Vec::new();
+        self.visit_history_entries(txn, table_id, index_name, key_matches, |key, row| {
+            rows.push((key.clone(), row));
+            Ok::<_, std::convert::Infallible>(())
+        })
+        .unwrap();
+        rows
+    }
+
+    pub(crate) fn visit_history_entries<E>(
+        &self,
+        txn: TxnView,
+        table_id: u64,
+        index_name: &str,
+        mut key_matches: impl FnMut(&IndexKey) -> bool,
+        mut visit: impl FnMut(&IndexKey, RowId) -> Result<(), E>,
+    ) -> Result<(), E> {
         if self.history_index_degraded() {
-            return Vec::new();
+            return Ok(());
         }
         let index_name = index_name.to_ascii_lowercase();
         let start = IndexRepairKey {
@@ -854,18 +935,20 @@ impl TemporalHistory {
             .history
             .read()
             .unwrap_or_else(|poison| poison.into_inner());
-        history
+        for (key, versions) in history
             .by_key
             .range(start..)
             .take_while(|(key, _)| key.table_id == table_id && key.index_name == index_name)
-            .filter(|(key, _)| key_matches(&key.key))
-            .flat_map(|(key, versions)| {
-                versions.iter().filter_map(|version| {
-                    (version.commit_scn > txn.snapshot_scn)
-                        .then(|| (key.key.clone(), version.row_id))
-                })
-            })
-            .collect()
+        {
+            if key_matches(&key.key) {
+                for v in versions {
+                    if v.commit_scn > txn.snapshot_scn {
+                        visit(&key.key, v.row_id)?;
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Exact-key counterpart of `history_index_entries`. Keep this separate
@@ -977,13 +1060,7 @@ impl TemporalHistory {
                 .unwrap_or_else(|poison| poison.into_inner());
             if !state.by_txn.contains_key(&entry.txn_id) {
                 state.by_txn.insert(entry.txn_id, entry);
-                match state
-                    .by_scn
-                    .binary_search_by_key(&entry.commit_scn, |candidate| candidate.commit_scn)
-                {
-                    Ok(_) => {}
-                    Err(index) => state.by_scn.insert(index, entry),
-                }
+                state.insert_commit(entry);
             }
         }
         self.history
@@ -1121,24 +1198,40 @@ impl TemporalHistory {
             .unwrap_or_else(|poison| poison.into_inner());
         let baseline = state
             .baseline
-            .filter(|baseline| target_unix_us >= baseline.available_unix_us);
-        let mut running_max_time = baseline.map_or(0, |baseline| baseline.available_unix_us);
-        let mut result = baseline.map(|baseline| baseline.snapshot_scn.min(visible_scn));
-        for entry in &state.by_scn {
-            if entry.commit_scn > visible_scn {
-                break;
-            }
-            if baseline.is_some_and(|baseline| entry.commit_scn <= baseline.snapshot_scn) {
-                continue;
-            }
-            running_max_time = running_max_time.max(entry.commit_unix_us);
-            if running_max_time <= target_unix_us {
-                result = Some(entry.commit_scn);
-            } else {
-                break;
-            }
+            .filter(|b| target_unix_us >= b.available_unix_us);
+        let floor = baseline.map_or(0, |b| b.snapshot_scn);
+        let mut end = state.prefix_len(|t| t <= target_unix_us);
+        if state.by_scn.get(end).is_some_and(|e| e.commit_scn <= floor) {
+            // After re-enabling tracking a pre-baseline timestamp can be
+            // ahead of the wall clock. Those commits are already covered.
+            let start = state.by_scn.partition_point(|e| e.commit_scn <= floor);
+            end = start
+                + state.by_scn[start..]
+                    .iter()
+                    .take_while(|e| e.commit_unix_us <= target_unix_us)
+                    .count();
         }
-        result
+        let prefix = &state.by_scn[..end];
+        let visible = if prefix.last().is_some_and(|e| e.commit_scn > visible_scn) {
+            prefix.partition_point(|e| e.commit_scn <= visible_scn)
+        } else {
+            end
+        };
+        prefix[..visible]
+            .last()
+            .map(|e| e.commit_scn)
+            .into_iter()
+            .chain(baseline.map(|b| b.snapshot_scn.min(visible_scn)))
+            .max()
+    }
+
+    pub(crate) fn has_commit_through(&self, scn: u64) -> bool {
+        self.state
+            .read()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .by_scn
+            .first()
+            .is_some_and(|entry| entry.commit_scn <= scn)
     }
 
     pub(crate) fn txn_commit(&self, txn_id: u64) -> Option<CommitLedgerEntry> {
@@ -1150,34 +1243,38 @@ impl TemporalHistory {
             .copied()
     }
 
-    pub(crate) fn txn_ids_committed_since(&self, unix_us: u64) -> HashSet<u64> {
-        self.state
+    pub(crate) fn extend_retained_txns(&self, unix_us: u64, retained: &mut HashSet<u64>) {
+        let state = self
+            .state
             .read()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .by_scn
-            .iter()
-            .filter(|entry| entry.commit_unix_us >= unix_us)
-            .map(|entry| entry.txn_id)
-            .collect()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let first = state.prefix_len(|t| t < unix_us);
+        retained.extend(state.by_scn[first..].iter().map(|e| e.txn_id));
     }
 
     pub(crate) fn txn_ids_committed_since_for(
         &self,
         unix_us: u64,
         creator_ids: &[u64],
+        oldest_snapshot_scn: u64,
     ) -> HashSet<u64> {
+        if creator_ids.is_empty() {
+            return HashSet::new();
+        }
         let state = self
             .state
             .read()
             .unwrap_or_else(|poison| poison.into_inner());
+        let first = state.prefix_len(|t| t < unix_us);
+        let first_retained = state.by_scn.get(first).map(|entry| entry.commit_scn);
         creator_ids
             .iter()
             .copied()
             .filter(|txn_id| {
-                state
-                    .by_txn
-                    .get(txn_id)
-                    .is_some_and(|entry| entry.commit_unix_us >= unix_us)
+                state.by_txn.get(txn_id).is_some_and(|entry| {
+                    entry.commit_scn > oldest_snapshot_scn
+                        || first_retained.is_some_and(|scn| entry.commit_scn >= scn)
+                })
             })
             .collect()
     }
@@ -1275,6 +1372,12 @@ fn temporal_capacity_bytes(timeline: &TimelineState, history: &HistoryIndexState
         .by_scn
         .capacity()
         .saturating_mul(std::mem::size_of::<CommitLedgerEntry>())
+        .saturating_add(
+            timeline
+                .block_max_us
+                .capacity()
+                .saturating_mul(std::mem::size_of::<u64>()),
+        )
         .saturating_add(
             timeline
                 .by_txn
@@ -1540,6 +1643,46 @@ fn load_history_index(path: &Path) -> Result<(HistoryIndexState, bool), QueryErr
         offset = end;
     }
     Ok((state, changed))
+}
+
+/// Inspect only the last complete record before recovery can write undo or
+/// truncate a tail. Concurrent appends need not be ordered by SCN, so this
+/// supplies a lower bound, never proof that the entire suffix survived.
+pub(crate) fn ledger_tail_commit_scn(data_dir: &Path) -> Result<Option<u64>, QueryError> {
+    use std::io::{Seek, SeekFrom};
+    let path = data_dir.join("system/commit-ledger.v1");
+    let mut file = match File::open(&path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(ledger_io_error(&path, err)),
+    };
+    let io = |err| ledger_io_error(&path, err);
+    let mut header = [0; HEADER_LEN];
+    file.read_exact(&mut header).map_err(io)?;
+    if !temporal_header_valid(&path, &header, LEDGER_MAGIC, LEDGER_VERSION)? {
+        return Err(ledger_error(&path, "invalid header"));
+    }
+    let count = file
+        .metadata()
+        .map_err(io)?
+        .len()
+        .saturating_sub(HEADER_LEN as u64)
+        / RECORD_LEN as u64;
+    if count == 0 {
+        return Ok(None);
+    }
+    file.seek(SeekFrom::Start(
+        HEADER_LEN as u64 + (count - 1) * RECORD_LEN as u64,
+    ))
+    .map_err(io)?;
+    let mut record = [0; RECORD_LEN];
+    file.read_exact(&mut record).map_err(io)?;
+    if crc32fast::hash(&record[..24]) != u32::from_le_bytes(record[24..28].try_into().unwrap()) {
+        return Err(ledger_error(&path, "record checksum mismatch"));
+    }
+    let time = u64::from_le_bytes(record[16..24].try_into().unwrap());
+    Ok((time & BASELINE_TIME_MARKER == 0)
+        .then(|| u64::from_le_bytes(record[8..16].try_into().unwrap())))
 }
 
 fn load_ledger(path: &Path) -> Result<(TimelineState, bool), QueryError> {
@@ -2047,5 +2190,92 @@ mod tests {
 
         assert!(history.txn_commit(7).is_none());
         assert!(history.earliest_time().is_none());
+    }
+
+    #[test]
+    fn temporal_prefix_keeps_delayed_commits_and_pinned_readers() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = TemporalHistory::open(dir.path(), DurabilityMode::Memory, &[]).unwrap();
+        for (scn, time) in [(1, 100), (3, 200), (2, 400), (4, 400), (5, 500)] {
+            history.note_commit(CommitLedgerEntry {
+                txn_id: scn,
+                commit_scn: scn,
+                commit_unix_us: time,
+            });
+        }
+        assert_eq!(history.scn_as_of(350, 5), Some(1));
+        assert_eq!(history.scn_as_of(400, 5), Some(4));
+        assert_eq!(history.scn_as_of(400, 3), Some(3));
+        for cutoff in [350, 400] {
+            let mut restored = HashSet::from([9]);
+            history.extend_retained_txns(cutoff, &mut restored);
+            assert_eq!(restored, HashSet::from([2, 3, 4, 5, 9]));
+            assert_eq!(
+                history.txn_ids_committed_since_for(cutoff, &[1, 2, 3, 4, 5], 5),
+                HashSet::from([2, 3, 4, 5])
+            );
+        }
+        assert_eq!(
+            history.txn_ids_committed_since_for(600, &[1, 2, 3, 4, 5], 2),
+            HashSet::from([3, 4, 5])
+        );
+        assert!(history
+            .txn_ids_committed_since_for(600, &[1, 2, 3, 4, 5], 5)
+            .is_empty());
+    }
+
+    #[test]
+    fn temporal_prefix_matches_linear_oracle_across_blocks_and_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut history = TemporalHistory::open(dir.path(), DurabilityMode::Relaxed, &[]).unwrap();
+        let mut entries = Vec::new();
+        for i in 1..=257 {
+            let scn = (i * 47 % 257) + 1;
+            let time = if scn == 64 { 900 } else { scn * 5 };
+            history
+                .persist_commit(CommitLedgerEntry {
+                    txn_id: scn,
+                    commit_scn: scn,
+                    commit_unix_us: time,
+                })
+                .unwrap();
+            entries.push((scn, time));
+            entries.sort_unstable();
+            for target in [0, 315, 320, 640, 899, 900, 1280, u64::MAX] {
+                let expected = entries
+                    .iter()
+                    .take_while(|(_, t)| *t <= target)
+                    .last()
+                    .map(|(s, _)| *s);
+                assert_eq!(history.scn_as_of(target, u64::MAX), expected);
+            }
+        }
+        drop(history);
+        history = TemporalHistory::open(dir.path(), DurabilityMode::Relaxed, &[]).unwrap();
+        assert_eq!(history.scn_as_of(899, 257), Some(63));
+        assert_eq!(history.scn_as_of(900, 257), Some(180));
+        history
+            .establish_baseline(TemporalBaseline {
+                first_tracked_txn_id: 81,
+                snapshot_scn: 80,
+                available_unix_us: 405,
+            })
+            .unwrap();
+        assert_eq!(history.scn_as_of(460, 257), Some(92));
+        assert_eq!(history.scn_as_of(460, 70), Some(70));
+        history
+            .compact_history_index(
+                Some(180),
+                Some(TemporalBaseline {
+                    first_tracked_txn_id: 258,
+                    snapshot_scn: 180,
+                    available_unix_us: 900,
+                }),
+                false,
+            )
+            .unwrap();
+        assert_eq!(history.scn_as_of(1200, 257), Some(240));
+        history.compact_history_index(None, None, true).unwrap();
+        assert_eq!(history.scn_as_of(u64::MAX, u64::MAX), None);
     }
 }

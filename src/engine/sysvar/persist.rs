@@ -93,6 +93,22 @@ impl PersistedVariables {
         }
     }
 
+    /// Recovery needs this value before a Database exists. Use the same
+    /// canonical name and conversion as the later GLOBAL registry write.
+    /// Invalid entries are diagnosed by apply_persisted_on_startup.
+    pub(crate) fn undo_retention_ms(&self) -> Option<u64> {
+        let name = "wb_undo_retention_ms";
+        // The file loader already canonicalized keys. Do not initialize the
+        // SQL registry for an empty store on a storage-only open.
+        let raw = self.entries.lock().unwrap().get(name)?.value.clone();
+        let var = super::registry().get(name)?;
+        var.def
+            .data_type
+            .coerce(name, SysVarValue::String(raw))
+            .ok()?
+            .as_u64()
+    }
+
     /// Open (or create) the persisted file. Missing file → empty map.
     /// Returns the loaded store; corrupt file is reported as an error so
     /// the operator can intervene rather than silently dropping persisted

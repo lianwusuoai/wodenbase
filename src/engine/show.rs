@@ -795,12 +795,9 @@ pub(crate) fn show_index(
                         expr.nullable,
                     )
                 } else {
-                    let nullable = table
-                        .columns
-                        .iter()
-                        .find(|col| col.name.eq_ignore_ascii_case(column))
-                        .is_some_and(|col| col.nullable);
-                    (Value::String(column.clone()), Value::Null, nullable)
+                    let (name, nullable) =
+                        super::information_schema::index_column_metadata(&table, column);
+                    (name, Value::Null, nullable)
                 };
             rows.push(vec![
                 Value::String(table.name.clone()),

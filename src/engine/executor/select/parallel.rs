@@ -2178,6 +2178,7 @@ fn read_index_range_row_ids_with_heap(
             &mut seen,
             chunk,
             projection,
+            usize::MAX,
         )?;
     }
     Ok(rows)

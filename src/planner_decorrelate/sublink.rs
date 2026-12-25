@@ -24,7 +24,7 @@
 use crate::parser::boolean::collect_expr_conjuncts as split_conjuncts;
 use std::collections::HashSet;
 
-use crate::parser::{BinaryOp, Expr, QuantifiedComparisonRight, Select, SelectItem};
+use crate::parser::{BinaryOp, Expr, Select, SelectItem};
 
 /// Sublink categories (analogous to PostgreSQL's `SubLinkType`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -479,85 +479,26 @@ fn collect_outer_refs_in_select(
 }
 
 fn expr_references_inner(expr: &Expr, outer: &Scope, inner: &Scope) -> bool {
-    match expr {
-        Expr::Identifier(name) => {
-            let lc = name.to_ascii_lowercase();
-            inner.columns.contains(&lc)
-                || (!outer.columns.contains(&lc) && !inner.columns.contains(&lc))
-        }
-        Expr::CompoundIdentifier(parts) if parts.len() >= 2 => {
-            let qualifier = parts[parts.len() - 2].to_ascii_lowercase();
-            inner.tables.contains(&qualifier)
-        }
-        Expr::CompoundIdentifier(_) => false,
-        Expr::Wildcard
-        | Expr::Literal(_)
-        | Expr::Placeholder(_)
-        | Expr::BoundValue(_)
-        | Expr::Default(_)
-        | Expr::DefaultQualified(_)
-        | Expr::Grouping(_)
-        | Expr::UserVariable(_)
-        | Expr::SystemVariable { .. } => false,
-        Expr::Tuple(items) => items
-            .iter()
-            .any(|item| expr_references_inner(item, outer, inner)),
-        Expr::GroupKeyRef { expr, .. } => expr_references_inner(expr, outer, inner),
-        Expr::Unary { expr, .. } | Expr::IsNull(expr) | Expr::IsNotNull(expr) => {
-            expr_references_inner(expr, outer, inner)
-        }
-        Expr::Binary { left, right, .. } => {
-            expr_references_inner(left, outer, inner) || expr_references_inner(right, outer, inner)
-        }
-        Expr::InList { expr, list, .. } => {
-            expr_references_inner(expr, outer, inner)
-                || list.iter().any(|e| expr_references_inner(e, outer, inner))
-        }
-        Expr::InSubquery { expr, .. } => expr_references_inner(expr, outer, inner),
-        Expr::QuantifiedComparison { left, right, .. } => {
-            expr_references_inner(left, outer, inner)
-                || match right {
-                    QuantifiedComparisonRight::Subquery(_) => false,
-                    QuantifiedComparisonRight::List(list) => {
-                        list.iter().any(|e| expr_references_inner(e, outer, inner))
-                    }
-                }
-        }
-        Expr::Subquery(_) | Expr::Exists { .. } => false,
-        Expr::Between {
-            expr, low, high, ..
-        } => {
-            expr_references_inner(expr, outer, inner)
-                || expr_references_inner(low, outer, inner)
-                || expr_references_inner(high, outer, inner)
-        }
-        Expr::Like { expr, pattern, .. } => {
-            expr_references_inner(expr, outer, inner)
-                || expr_references_inner(pattern, outer, inner)
-        }
-        Expr::Case {
-            operand,
-            conditions,
-            results,
-            else_result,
-        } => {
-            operand
-                .as_ref()
-                .is_some_and(|o| expr_references_inner(o, outer, inner))
-                || conditions
-                    .iter()
-                    .any(|c| expr_references_inner(c, outer, inner))
-                || results
-                    .iter()
-                    .any(|r| expr_references_inner(r, outer, inner))
-                || else_result
-                    .as_ref()
-                    .is_some_and(|e| expr_references_inner(e, outer, inner))
-        }
-        Expr::Function { args, .. } | Expr::WindowFunction { args, .. } => {
-            args.iter().any(|a| expr_references_inner(a, outer, inner))
-        }
-    }
+    crate::parser::visit::any_expr_matching(
+        expr,
+        |node| match node {
+            Expr::Identifier(name) => {
+                let lc = name.to_ascii_lowercase();
+                inner.columns.contains(&lc)
+                    || (!outer.columns.contains(&lc) && !inner.columns.contains(&lc))
+            }
+            Expr::CompoundIdentifier(parts) if parts.len() >= 2 => {
+                let qualifier = parts[parts.len() - 2].to_ascii_lowercase();
+                inner.tables.contains(&qualifier)
+            }
+            // Window definitions have a different binding scope.
+            Expr::WindowFunction { args, .. } => args
+                .iter()
+                .any(|arg| expr_references_inner(arg, outer, inner)),
+            _ => false,
+        },
+        |node| !matches!(node, Expr::WindowFunction { .. }),
+    )
 }
 
 /// True when the body is structurally simple enough for the Semi/Anti-join
@@ -613,59 +554,23 @@ fn expr_contains_aggregate_or_window(
     check_aggregate: bool,
     check_window: bool,
 ) -> bool {
-    match expr {
-        Expr::Function { name, .. } if check_aggregate => is_aggregate_function(name),
-        Expr::WindowFunction { .. } if check_window => true,
-        Expr::Unary { expr, .. } | Expr::IsNull(expr) | Expr::IsNotNull(expr) => {
-            expr_contains_aggregate_or_window(expr, check_aggregate, check_window)
-        }
-        Expr::Binary { left, right, .. } => {
-            expr_contains_aggregate_or_window(left, check_aggregate, check_window)
-                || expr_contains_aggregate_or_window(right, check_aggregate, check_window)
-        }
-        Expr::InList { expr, list, .. } => {
-            expr_contains_aggregate_or_window(expr, check_aggregate, check_window)
-                || list
-                    .iter()
-                    .any(|e| expr_contains_aggregate_or_window(e, check_aggregate, check_window))
-        }
-        Expr::Between {
-            expr, low, high, ..
-        } => {
-            expr_contains_aggregate_or_window(expr, check_aggregate, check_window)
-                || expr_contains_aggregate_or_window(low, check_aggregate, check_window)
-                || expr_contains_aggregate_or_window(high, check_aggregate, check_window)
-        }
-        Expr::Like { expr, pattern, .. } => {
-            expr_contains_aggregate_or_window(expr, check_aggregate, check_window)
-                || expr_contains_aggregate_or_window(pattern, check_aggregate, check_window)
-        }
-        Expr::Case {
-            operand,
-            conditions,
-            results,
-            else_result,
-        } => {
-            operand.as_ref().is_some_and(|e| {
-                expr_contains_aggregate_or_window(e, check_aggregate, check_window)
-            }) || conditions
-                .iter()
-                .any(|c| expr_contains_aggregate_or_window(c, check_aggregate, check_window))
-                || results
-                    .iter()
-                    .any(|r| expr_contains_aggregate_or_window(r, check_aggregate, check_window))
-                || else_result.as_ref().is_some_and(|e| {
-                    expr_contains_aggregate_or_window(e, check_aggregate, check_window)
-                })
-        }
-        Expr::Function { args, .. } => args
-            .iter()
-            .any(|a| expr_contains_aggregate_or_window(a, check_aggregate, check_window)),
-        Expr::WindowFunction { args, .. } => args
-            .iter()
-            .any(|a| expr_contains_aggregate_or_window(a, check_aggregate, check_window)),
-        _ => false,
-    }
+    crate::parser::visit::any_expr_matching(
+        expr,
+        |node| match node {
+            Expr::Function { name, .. } if check_aggregate => is_aggregate_function(name),
+            Expr::WindowFunction { args, .. } => {
+                check_window
+                    || args.iter().any(|arg| {
+                        expr_contains_aggregate_or_window(arg, check_aggregate, check_window)
+                    })
+            }
+            _ => false,
+        },
+        |node| {
+            crate::parser::visit::scalar_expr_children(node)
+                && !(check_aggregate && matches!(node, Expr::Function { .. }))
+        },
+    )
 }
 
 /// Reuse the parser's aggregate registry when deciding query-block ownership.
@@ -709,6 +614,9 @@ mod tests {
             json_table: None,
             derived: None,
             no_merge: false,
+            pruned_join_wildcard: false,
+            inlined_cte: false,
+            merged_output: None,
             straight_join: false,
             for_update: false,
             lock_clause: None,

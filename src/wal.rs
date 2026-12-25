@@ -5,6 +5,8 @@ mod checksum;
 mod clock;
 mod heap_fpi;
 mod ordered_time;
+#[cfg(test)]
+mod recovery_checks;
 pub(crate) use clock::{persist_source_clock, read_source_clock};
 mod replay;
 use crate::platform::file::{File, OpenOptions};
@@ -47,6 +49,8 @@ use crate::types::QueryError;
 pub(crate) enum WalReadMode {
     #[default]
     Recovery,
+    /// Determine a recoverable prefix without modifying its segment files.
+    RecoveryPreview,
     Strict,
     ReadOnly,
 }
@@ -1595,6 +1599,13 @@ fn discover_segments(dir: &Path) -> Result<Vec<(u64, PathBuf)>, QueryError> {
         segments.retain(|(id, _)| *id >= first_id);
         break;
     }
+    if segments
+        .windows(2)
+        .any(|pair| pair[0].0.checked_add(1) != Some(pair[1].0))
+    {
+        return Err(error(crate::error::catalog::ER_GET_ERRNO,
+            "missing WAL segment in retained sequence; preserve the data directory and restore a verified backup"));
+    }
     Ok(segments)
 }
 
@@ -1707,6 +1718,8 @@ impl LogManager {
             if read_only {
                 return Err(crate::storage::image_io::read_only_error());
             }
+            let next_lsn = next_lsn.max(FIRST_LSN);
+            let durable_lsn = next_lsn.saturating_sub(1);
             let path = segment_path(&dir, 1);
             initialize_segment(&path, 1, 0, SegmentFill::Reserve)?;
             // Open in plain read+write mode (not append): preallocation
@@ -1726,15 +1739,18 @@ impl LogManager {
             let active_info = WalSegmentInfo {
                 segment_id: 1,
                 path,
-                first_lsn: FIRST_LSN,
-                last_lsn: FIRST_LSN.saturating_sub(1),
+                first_lsn: next_lsn,
+                last_lsn: durable_lsn,
                 size_bytes,
                 status: WalSegmentStatus::Active,
             };
-            let (new_lsn_tx, _) = watch::channel(0);
-            let (durable_lsn_tx, _) = watch::channel(0);
+            let (new_lsn_tx, _) = watch::channel(durable_lsn);
+            let (durable_lsn_tx, _) = watch::channel(durable_lsn);
             let state_atomics = Arc::new(LogStateAtomics::default());
-            state_atomics.next_lsn.store(FIRST_LSN, Ordering::Release);
+            state_atomics.next_lsn.store(next_lsn, Ordering::Release);
+            state_atomics
+                .durable_lsn
+                .store(durable_lsn, Ordering::Release);
             state_atomics
                 .active_size_bytes
                 .store(active_info.size_bytes, Ordering::Release);
@@ -1751,8 +1767,8 @@ impl LogManager {
                 active_info,
                 active_file: Arc::new(file),
                 segments: Vec::new(),
-                next_lsn: FIRST_LSN,
-                durable_lsn: 0,
+                next_lsn,
+                durable_lsn,
                 sync_gate: Arc::new(parking_lot::Mutex::new(())),
                 write_gate: Arc::new(parking_lot::Mutex::new(())),
                 writer_wake: None,
@@ -1883,6 +1899,22 @@ impl LogManager {
         if !read_only && end_offset > 0 {
             let len = fs::metadata(&active_path).map_err(io_err)?.len();
             if len > end_offset {
+                if wal_force_recover_enabled() {
+                    let backup = active_path.with_extension(format!(
+                        "log.force-recover-{}-{}.bak",
+                        std::process::id(),
+                        end_offset
+                    ));
+                    let mut saved = OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&backup)
+                        .map_err(io_err)?;
+                    std::io::copy(&mut File::open(&active_path).map_err(io_err)?, &mut saved)
+                        .map_err(io_err)?;
+                    saved.sync_all().map_err(io_err)?;
+                    crate::platform::fs::sync_path(&dir).map_err(io_err)?;
+                }
                 let file = OpenOptions::new()
                     .write(true)
                     .open(&active_path)
@@ -2598,6 +2630,12 @@ impl LogManager {
             .unwrap_or(0)
             .saturating_add(1)
             .max(FIRST_LSN);
+        if records.windows(2).any(|pair| pair[0].lsn >= pair[1].lsn) {
+            return Err(error(
+                crate::error::catalog::ER_GET_ERRNO,
+                "non-increasing WAL LSN in retained history; restore a verified backup",
+            ));
+        }
         Ok(WalScan {
             records,
             next_lsn,
@@ -5640,11 +5678,9 @@ fn segment_header_valid(header: &[u8]) -> bool {
 fn ensure_segment_header(path: &Path, segment_id: u64) -> Result<(), QueryError> {
     let metadata = fs::metadata(path).map_err(io_err)?;
     if metadata.len() == 0 {
-        // Empty file — happens when a previous boot saw a zero-byte
-        // segment (e.g. created but not yet flushed). Re-initialise
-        // without preallocation; the active-segment open path will
-        // reapply the extent reservation once the LogManager is built.
-        return initialize_segment(path, segment_id, 0, SegmentFill::Reserve);
+        return Err(error(crate::error::catalog::ER_GET_ERRNO, format!(
+            "empty WAL segment '{}'; refusing to replace possibly acknowledged history; restore a verified backup", path.display()
+        )));
     }
     if metadata.len() < WAL_HEADER_LEN as u64 {
         return Err(error(crate::error::catalog::ER_GET_ERRNO, format!(
@@ -5870,7 +5906,8 @@ fn visit_segment_records_located_from(
         ));
     }
     ensure_segment_header(path, segment_id)?;
-    let truncate_tail = truncate_tail && mode == WalReadMode::Recovery;
+    let recovery_mode = matches!(mode, WalReadMode::Recovery | WalReadMode::RecoveryPreview);
+    let truncate_tail = truncate_tail && recovery_mode;
     // `recover` = we are allowed to physically truncate the segment at the
     // first bad byte. True for the normal active-segment tail-trim
     // (`truncate_tail`), and also when the operator set
@@ -5878,13 +5915,13 @@ fn visit_segment_records_located_from(
     // otherwise sealed segment. `forced` is the force-recover sub-case,
     // distinguished only so we emit a loud warning (a normal preallocated
     // tail trim is routine and silent).
-    let recover = mode == WalReadMode::Recovery
+    let recover = recovery_mode
         && (truncate_tail || wal_force_recover_enabled())
         && !crate::storage::image_io::immutable_path(path);
     let forced = recover && wal_force_recover_enabled();
     let mut file = OpenOptions::new()
         .read(true)
-        .write(recover)
+        .write(recover && mode == WalReadMode::Recovery)
         .open(path)
         .map_err(io_err)?;
     // Buffered reader: scan is purely sequential, so a 64 KiB read-ahead
@@ -5931,7 +5968,7 @@ fn visit_segment_records_located_from(
                         path.display(), offset, $reason
                     )));
                 }
-                if forced {
+                if forced && mode == WalReadMode::Recovery {
                     let backup = path.with_extension(format!("log.force-recover-{}-{}.bak", std::process::id(), offset));
                     let mut output = OpenOptions::new().write(true).create_new(true).open(&backup).map_err(io_err)?;
                     std::io::copy(&mut File::open(path).map_err(io_err)?, &mut output).map_err(io_err)?;
@@ -5949,12 +5986,14 @@ fn visit_segment_records_located_from(
                         path.display()
                     ));
                 }
-                crate::util::logging::log_message(format_args!(
-                    "WARNING: WAL tail truncation: {} at {} in {}; discarded {} bytes (forced={})",
-                    $reason, offset, path.display(), len - offset, forced
-                ));
-                reader.get_mut().set_len(offset).map_err(io_err)?;
-                reader.get_mut().sync_all().map_err(io_err)?;
+                if mode == WalReadMode::Recovery {
+                    crate::util::logging::log_message(format_args!(
+                        "WARNING: WAL tail truncation: {} at {} in {}; discarded {} bytes (forced={})",
+                        $reason, offset, path.display(), len - offset, forced
+                    ));
+                    reader.get_mut().set_len(offset).map_err(io_err)?;
+                    reader.get_mut().sync_all().map_err(io_err)?;
+                }
                 break;
             }
         }};
@@ -5989,7 +6028,7 @@ fn visit_segment_records_located_from(
                     path.display()
                 )));
             }
-            if recover {
+            if recover && mode == WalReadMode::Recovery {
                 #[cfg(test)]
                 BEFORE_RECOVERY_TAIL_TRUNCATE.with(|hook| {
                     if let Some(hook) = hook.borrow_mut().take() {
@@ -7908,17 +7947,54 @@ fn default_wal_sync_method(strict: bool) -> WalSyncMethod {
 }
 
 /// Resolve and pin the process-wide WAL sync method. `WB_WAL_SYNC_METHOD`
-/// always wins; otherwise a platform-correct default is chosen from the
-/// durability strictness. Called once when the `Database` opens.
-pub fn configure_wal_sync_method(strict: bool) {
+/// selects the method subject to the strict durability constraint; otherwise
+/// use the platform default. The guard reserves that constraint until drop.
+pub fn configure_wal_sync_method(strict: bool) -> Result<WalSyncPolicyGuard, QueryError> {
     let method = wal_sync_method_from_env().unwrap_or_else(|| default_wal_sync_method(strict));
+    let mut strict_databases = WAL_STRICT_DATABASES.lock();
+    validate_wal_sync_method(method, strict || *strict_databases > 0)?;
     WAL_SYNC_METHOD.store(method.to_u8(), Ordering::Release);
+    if strict {
+        *strict_databases += 1;
+    }
+    Ok(WalSyncPolicyGuard { strict })
 }
 
-/// Override the pinned method at runtime (the `wb_wal_sync_method`
-/// sysvar `SET GLOBAL` path).
-pub fn set_wal_sync_method(method: WalSyncMethod) {
+// The method is process-wide, so a relaxed database must not disable sync for
+// another live strict database. This lock is used only at open/drop/SET time.
+static WAL_STRICT_DATABASES: parking_lot::Mutex<usize> = parking_lot::Mutex::new(0);
+
+/// Keeps strict synchronization mandatory until its database has finished teardown.
+#[must_use]
+#[derive(Debug)]
+pub struct WalSyncPolicyGuard {
+    strict: bool,
+}
+
+impl Drop for WalSyncPolicyGuard {
+    fn drop(&mut self) {
+        if self.strict {
+            *WAL_STRICT_DATABASES.lock() -= 1;
+        }
+    }
+}
+
+fn validate_wal_sync_method(method: WalSyncMethod, strict: bool) -> Result<(), QueryError> {
+    if strict && method == WalSyncMethod::Nosync {
+        return Err(error(
+            crate::error::catalog::ER_WRONG_VALUE_FOR_VAR,
+            "wb_wal_sync_method='nosync' is incompatible with durability=strict; choose a synchronizing WAL method or explicitly use relaxed durability",
+        ));
+    }
+    Ok(())
+}
+
+/// Override the process-wide method while honoring every live strict database.
+pub fn set_wal_sync_method(method: WalSyncMethod) -> Result<(), QueryError> {
+    let strict_databases = WAL_STRICT_DATABASES.lock();
+    validate_wal_sync_method(method, *strict_databases > 0)?;
     WAL_SYNC_METHOD.store(method.to_u8(), Ordering::Release);
+    Ok(())
 }
 
 /// The method `sync_wal_file` will use. Before `configure_wal_sync_method`

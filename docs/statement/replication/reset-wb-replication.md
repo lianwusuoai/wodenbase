@@ -2,7 +2,7 @@
 
 ## Description
 
-Clears native replication progress, source configuration, and resync markers, restoring a non-master node to standalone.
+Stops the native receiver and clears its progress, stored source endpoint, and resync marker. The node keeps its role. A physical replica remains read-only.
 
 ## Syntax
 
@@ -12,12 +12,13 @@ Clears native replication progress, source configuration, and resync markers, re
 
 ## Behavior, Prerequisites, and Limitations
 
-- Not allowed on a node in the master role; the command stops the receiver first.
-- High-impact operation: to serve as a replica again later, reconfiguration or a base backup is usually required.
+- A master rejects RESET. On a replica, RESET leaves the data in place and keeps the event scheduler disabled. Only an explicit [promotion](promote-to-master.md) can make the replica writable.
+- To pause replication and keep the endpoint and progress, use [STOP WB REPLICATION](stop-wb-replication.md) alone.
+- To keep an existing replica detached after RESET, remove `WB_REPL_MASTER_HOST` and any equivalent startup source setting before restarting. With a source configured and progress missing, startup can replace local data with a new base backup, even with `WB_REPL_AUTO_START=OFF`.
 
 ## Privileges, Results, and Operational Details
 
-Requires SYSTEM_VARIABLES_ADMIN and is rejected on the master role. The receiver is stopped before clearing progress/source/resync state; underlying business data is retained. It also clears the engine physical-replica flag, restoring standalone write eligibility. Reconfiguring the node as a replica again requires reseeding when source/role history cannot safely continue. This does not delete the old master's retention slot; manage that slot separately.
+Requires `SYSTEM_VARIABLES_ADMIN`. A subsequent [CHANGE WB MASTER TO](change-wb-master.md) marks the replica for a new base backup. RESET leaves the old master's retention slot intact. Manage that slot separately.
 
 ## Examples
 

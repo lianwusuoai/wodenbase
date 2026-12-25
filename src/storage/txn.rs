@@ -1328,9 +1328,73 @@ impl IndexRepairState {
         index_name: &str,
         low: Option<&IndexBound>,
         high: Option<&IndexBound>,
-        mut key_matches: impl FnMut(&IndexKey) -> bool,
+        key_matches: impl FnMut(&IndexKey) -> bool,
         since: u64,
     ) -> (Vec<IndexRepairCandidate>, u64) {
+        let mut out = Vec::new();
+        let watermark = self
+            .visit_retirements(
+                table_id,
+                index_name,
+                low,
+                high,
+                key_matches,
+                since,
+                |key, entry| {
+                    out.push(IndexRepairCandidate {
+                        key: key.clone(),
+                        row_id: entry.row_id,
+                        writer: entry.txn_id,
+                        creator: entry.creator,
+                    });
+                    Ok::<_, std::convert::Infallible>(())
+                },
+            )
+            .unwrap();
+        if out.len() > 1 {
+            out.sort_by(|a, b| a.key.cmp(&b.key));
+        }
+        (out, watermark)
+    }
+
+    /// Copy only row identities into caller-governed storage. No heap
+    /// lookup or transaction directory access while holding a shard lease.
+    pub(crate) fn visit_retired_rows(
+        &self,
+        table_id: u64,
+        index_name: &str,
+        key_matches: impl FnMut(&IndexKey) -> bool,
+        mut visit: impl FnMut(RowId) -> Result<(), QueryError>,
+    ) -> Result<(), QueryError> {
+        let mut count = 0usize;
+        self.visit_retirements(
+            table_id,
+            index_name,
+            None,
+            None,
+            key_matches,
+            0,
+            |_, entry| {
+                if count % 256 == 0 {
+                    crate::engine::cancel::check_cancelled()?;
+                }
+                count += 1;
+                visit(entry.row_id)
+            },
+        )
+        .map(|_| ())
+    }
+
+    fn visit_retirements<E>(
+        &self,
+        table_id: u64,
+        index_name: &str,
+        low: Option<&IndexBound>,
+        high: Option<&IndexBound>,
+        mut key_matches: impl FnMut(&IndexKey) -> bool,
+        since: u64,
+        mut visit: impl FnMut(&IndexKey, &IndexRepairEntry) -> Result<(), E>,
+    ) -> Result<u64, E> {
         #[cfg(test)]
         if let Some(hook) = index_repair_cleanup_test_hook::BEFORE_CANDIDATE_SCAN
             .with(|hook| hook.borrow_mut().take())
@@ -1344,7 +1408,6 @@ impl IndexRepairState {
             index_name,
             key: low.map_or_else(|| IndexKey::from(Vec::new()), |bound| bound.key.clone()),
         };
-        let mut out = Vec::new();
         let first = Self::index_shard_start(table_id, &start.index_name);
         for shard in &self.entry_shards[first..first + Self::SHARDS_PER_INDEX] {
             let shard = shard.read();
@@ -1357,18 +1420,12 @@ impl IndexRepairState {
                 {
                     continue;
                 }
-                out.extend(entries.since(since).map(|entry| IndexRepairCandidate {
-                    key: key.key.clone(),
-                    row_id: entry.row_id,
-                    writer: entry.txn_id,
-                    creator: entry.creator,
-                }));
+                for entry in entries.since(since) {
+                    visit(&key.key, entry)?;
+                }
             }
         }
-        if out.len() > 1 {
-            out.sort_by(|a, b| a.key.cmp(&b.key));
-        }
-        (out, watermark)
+        Ok(watermark)
     }
 
     /// Collect suspect rows within a candidate-sized work budget. Count

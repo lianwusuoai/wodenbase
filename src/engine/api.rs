@@ -672,6 +672,22 @@ impl DiagnosticInputRow {
     pub(crate) fn enter(row: usize) -> Self {
         Self(DIAGNOSTIC_INPUT_ROW.with(|current| current.replace(row)))
     }
+
+    /// INSERT IGNORE and LOAD may submit a logical row as a one-row batch.
+    /// Keep its outer ordinal when descending into storage.
+    pub(crate) fn enter_storage(row: usize) -> Self {
+        let outer = DIAGNOSTIC_INPUT_ROW.get();
+        Self::enter(if outer == 0 { row } else { outer })
+    }
+
+    /// Column conversion errors bypass the warning collector in strict mode.
+    #[cold]
+    pub(crate) fn annotate_error(error: QueryError) -> QueryError {
+        match DIAGNOSTIC_INPUT_ROW.with(|current| current.get()) {
+            0 => error,
+            row => error.with_input_row_number(row),
+        }
+    }
 }
 
 impl Drop for DiagnosticInputRow {
@@ -717,6 +733,46 @@ fn capture_probe_warning() -> bool {
     false
 }
 
+// A conversion may emit multiple warnings deep in type-specific helpers.
+// Keep only those warnings local until we can attach the borrowed target.
+// The empty buffer never allocates and nested conversions restore their caller.
+type ConversionWarnings = Vec<(
+    crate::error::ConditionLevel,
+    crate::error::ErrorSpec,
+    String,
+)>;
+thread_local! {
+    static CONVERSION_WARNINGS: std::cell::Cell<Option<ConversionWarnings>> = const { std::cell::Cell::new(None) };
+}
+
+pub(crate) fn with_column_diagnostics<T>(
+    schema: &str,
+    table: &str,
+    column: &str,
+    convert: impl FnOnce() -> Result<T, QueryError>,
+) -> Result<T, QueryError> {
+    struct Restore(Option<ConversionWarnings>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CONVERSION_WARNINGS.set(self.0.take());
+        }
+    }
+    let restore = Restore(CONVERSION_WARNINGS.replace(Some(Vec::new())));
+    let result = convert();
+    let warnings = CONVERSION_WARNINGS.take().unwrap_or_default();
+    drop(restore);
+    let annotate = |error: QueryError| {
+        DiagnosticInputRow::annotate_error(error.with_table(schema, table).with_column(column))
+    };
+    for (level, spec, message) in warnings {
+        push_sql_warning(SqlWarning::from_error(
+            level,
+            &annotate(spec.error(message)),
+        ));
+    }
+    result.map_err(annotate)
+}
+
 pub(crate) fn push_statement_warning(
     level: crate::error::ConditionLevel,
     spec: crate::error::ErrorSpec,
@@ -734,7 +790,12 @@ pub(crate) fn push_statement_warning(
     if !crate::engine::expr::expression_warning_should_publish(spec.code().get(), &message) {
         return;
     }
-    push_sql_warning(SqlWarning::known(level, spec, message));
+    if let Some(mut warnings) = CONVERSION_WARNINGS.take() {
+        warnings.push((level, spec, message));
+        CONVERSION_WARNINGS.set(Some(warnings));
+    } else {
+        push_sql_warning(SqlWarning::known(level, spec, message));
+    }
 }
 
 pub(crate) fn push_statement_condition(
@@ -1415,6 +1476,12 @@ impl std::fmt::Debug for ResultBatch {
 }
 
 pub trait ResultCursor: Send + std::fmt::Debug {
+    /// The next pull can start a different operator or a costly new input.
+    /// Publish the first row before asking for more, then resume batching.
+    fn flush_first_row(&self) -> bool {
+        false
+    }
+
     /// Preserved across EXECUTE/FETCH without retaining an active permit.
     fn workload_ticket(&self) -> Option<Arc<crate::util::workload::Ticket>> {
         None
@@ -1494,6 +1561,10 @@ struct TimestampLocalizingCursor {
 }
 
 impl ResultCursor for TimestampLocalizingCursor {
+    fn flush_first_row(&self) -> bool {
+        self.inner.flush_first_row()
+    }
+
     fn workload_ticket(&self) -> Option<Arc<crate::util::workload::Ticket>> {
         self.inner.workload_ticket()
     }
@@ -1635,6 +1706,10 @@ impl ChainedCursor {
 }
 
 impl ResultCursor for ChainedCursor {
+    fn flush_first_row(&self) -> bool {
+        true
+    }
+
     fn external_io(&self) -> bool {
         self.current
             .iter()
@@ -1649,9 +1724,15 @@ impl ResultCursor for ChainedCursor {
     }
     fn next_row(&mut self) -> Result<Option<Vec<Value>>, QueryError> {
         while let Some(cursor) = self.current.as_mut() {
-            match cursor.next_row()? {
-                Some(row) => return Ok(Some(row)),
-                None => {
+            match cursor.next_row() {
+                Ok(Some(row)) => return Ok(Some(row)),
+                Err(error) => {
+                    self.warnings.append(&mut cursor.take_warnings());
+                    self.current = None;
+                    self.remaining.clear();
+                    return Err(error);
+                }
+                Ok(None) => {
                     self.warnings.append(&mut cursor.take_warnings());
                     self.current = self.remaining.pop_front();
                 }
@@ -1789,6 +1870,38 @@ impl QueryResponse {
     pub fn materialize(self) -> Result<Self, QueryError> {
         let mut response = self.materialize_preserving_precision()?;
         if let QueryResponse::ResultSet(result) = &mut response {
+            // The public materialized result presents string-domain temporal
+            // functions as text. Internal consumers retain the exact payload
+            // through materialize_preserving_precision instead.
+            let text_temporals: Vec<_> = result
+                .columns
+                .iter()
+                .enumerate()
+                .filter(|(_, column)| {
+                    matches!(
+                        column.column_type,
+                        crate::types::ColumnType::VarString | crate::types::ColumnType::Blob
+                    )
+                })
+                .map(|(index, column)| {
+                    (
+                        index,
+                        column.source.decimals.filter(|fsp| *fsp <= 6).unwrap_or(6),
+                    )
+                })
+                .collect();
+            for row in &mut result.rows {
+                for &(index, fsp) in &text_temporals {
+                    if let Some(value) = row.get_mut(index) {
+                        if matches!(value, Value::DateTime(us) | Value::Timestamp(us) if us.rem_euclid(1_000_000) != 0)
+                        {
+                            result.memory.grow(32)?;
+                            *value =
+                                crate::engine::expr::temporal_string_value(value.clone(), fsp)?;
+                        }
+                    }
+                }
+            }
             let decimals: Vec<_> = result
                 .columns
                 .iter()
@@ -1884,6 +1997,33 @@ impl QueryResponse {
     }
 }
 
+/// Optional handle-local proof for reusing just the selectivity suffix.
+/// These values never supply execution bindings or enter the shared plan.
+pub(crate) struct SelectivitySample {
+    pub(crate) catalog_epoch: u64,
+    pub(crate) suffix_start: usize,
+    pub(crate) bindings: Vec<Value>,
+    pub(crate) _charge: crate::engine::executor::mem_budget::ControlledMemoryCharge,
+}
+
+impl std::fmt::Debug for SelectivitySample {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SelectivitySample")
+            .field("catalog_epoch", &self.catalog_epoch)
+            .field("arity", &self.bindings.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// A direct SELECT binding. Result columns and numeric parameter domains
+/// come from the same catalog and expression scope.
+pub struct PreparedSelectBinding {
+    pub(crate) initial_memo: Option<Arc<PreparedSelectMemo>>,
+    pub(crate) parsed: Arc<Statement>,
+    pub(crate) columns: Vec<Column>,
+    pub(crate) numeric: Option<PreparedNumericContext>,
+}
+
 /// Per-prepared-handle L0 memo. It borrows the immutable cross-session
 /// compiled plan and retains only handle-local presentation plus its last
 /// authorized catalog epoch. Privilege/MDL recipes live on the shared plan;
@@ -1922,6 +2062,9 @@ pub struct PreparedSelectMemo {
     /// `presentation_select`; valid for as long as the memo's catalog
     /// dependencies, which are revalidated first on every EXECUTE.
     pub(crate) selectivity_static: std::sync::OnceLock<bool>,
+    /// A shortcut starts unbound. Populate once with this handle's own
+    /// first validated sample, never with a different client's values.
+    pub(crate) selectivity_sample: std::sync::OnceLock<Option<Box<SelectivitySample>>>,
     /// `has_vector_cost_dependency(presentation_select)`, memoized for the
     /// per-EXECUTE selectivity signature.
     pub(crate) selectivity_vector_dependency: std::sync::OnceLock<bool>,
@@ -2397,6 +2540,18 @@ pub trait QueryEngine: Send + Sync + 'static {
         Ok(())
     }
 
+    /// Prepare a text shape while allowing storage engines to share
+    /// immutable qualified syntax. Execution state stays handle-local.
+    fn prepare_text_template(
+        &self,
+        session: &mut SessionContext,
+        sql: &str,
+        parsed: &Statement,
+    ) -> Result<Arc<Statement>, QueryError> {
+        self.prepare_statement_template(session, sql, parsed.clone())
+            .map(Arc::new)
+    }
+
     fn prepare_statement_template(
         &self,
         _session: &mut SessionContext,
@@ -2423,6 +2578,29 @@ pub trait QueryEngine: Send + Sync + 'static {
         _sql: &str,
         _expected_param_count: usize,
     ) -> Option<Result<(Arc<Statement>, Vec<Column>), QueryError>> {
+        None
+    }
+
+    /// Offer an eligible closed handle's plan as a weak lookup shortcut.
+    fn remember_direct_select(
+        &self,
+        _sql: &Arc<str>,
+        _parsed: &Arc<Statement>,
+        _memo: &PreparedSelectMemo,
+        _bytes: usize,
+    ) {
+    }
+
+    /// Optional bounded SELECT preparation from the parser cache. The
+    /// caller can offer a plan for the identical SQL and parser context.
+    /// Decline stale plans or any source requiring general name resolution.
+    fn try_prepare_direct_select(
+        &self,
+        _session: &mut SessionContext,
+        _sql: &str,
+        _param_count: usize,
+        _previous: Option<&PreparedSelectMemo>,
+    ) -> Option<Result<PreparedSelectBinding, QueryError>> {
         None
     }
 
@@ -2911,6 +3089,9 @@ pub struct SessionContext {
     pub x509_issuer: Option<String>,
     pub user_variables: super::user_variables::UserVariables,
     pub(crate) expression_registry: Option<std::sync::Weak<super::SessionRegistry>>,
+    /// Streaming SELECT workers clone the session but do not inherit the
+    /// dispatch thread's database scope. Never keep an engine alive here.
+    pub(crate) expression_database: std::sync::Weak<Database>,
     /// Execution-local PREPARE binding; never replaces the live sysvar.
     pub(crate) prepared_div_precision_increment: Option<u8>,
     pub(crate) prepared_numeric_parameter_types: Option<Arc<PreparedNumericParameters>>,
@@ -3126,6 +3307,9 @@ pub struct SessionContext {
     pub(crate) dropped_temp_table_not_rollbackable: bool,
     pub(crate) explicit_table_locks: HashMap<String, SessionTableLock>,
     pub(crate) view_security_overrides: Vec<ViewSecurityOverride>,
+    pub(crate) derived_text: Option<Arc<crate::engine::executor::workload_execution::DerivedText>>,
+    pub(crate) extremum_projection:
+        Option<Arc<crate::engine::executor::select::extremum_join::Projection>>,
     pub(crate) cte_result_cache: std::sync::Arc<std::sync::Mutex<SessionCteResultCache>>,
     /// MySQL 8.0 CLIENT_SESSION_TRACK: pending `SESSION_TRACK_SCHEMA`
     /// entry queued by a `USE <db>` / COM_INIT_DB / `DROP DATABASE` that
@@ -3301,6 +3485,8 @@ pub struct SessionSysVarState {
     pub(crate) default_collation_for_utf8mb4: &'static str,
     /// `div_precision_increment` — extra decimal scale for `/`.
     pub div_precision_increment: u64,
+    /// Avoid inverse aggregation of approximate window values by default.
+    pub windowing_use_high_precision: bool,
     /// `transaction_alloc_block_size` — advisory.
     pub transaction_alloc_block_size: u64,
     /// `transaction_prealloc_size` — advisory.
@@ -3455,6 +3641,7 @@ impl Default for SessionSysVarState {
             character_set_server: server_charset.to_string(),
             default_collation_for_utf8mb4: crate::charset::DEFAULT_COLLATION,
             div_precision_increment: 4,
+            windowing_use_high_precision: true,
             transaction_alloc_block_size: 8192,
             transaction_prealloc_size: 4096,
             completion_type: 0,
@@ -3961,6 +4148,7 @@ impl SessionContext {
             x509_issuer: None,
             user_variables: super::user_variables::UserVariables::default(),
             expression_registry: None,
+            expression_database: std::sync::Weak::new(),
             prepared_div_precision_increment: None,
             prepared_numeric_parameter_types: None,
             xml_parameter_binding: 0,
@@ -4036,6 +4224,8 @@ impl SessionContext {
             dropped_temp_table_not_rollbackable: false,
             explicit_table_locks: HashMap::new(),
             view_security_overrides: Vec::new(),
+            derived_text: None,
+            extremum_projection: None,
             cte_result_cache: std::sync::Arc::new(std::sync::Mutex::new(
                 SessionCteResultCache::default(),
             )),

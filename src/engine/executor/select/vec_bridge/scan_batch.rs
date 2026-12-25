@@ -29,16 +29,22 @@ impl ScanBatchBuilder {
     pub(super) fn finish_row(&mut self) -> Result<(), QueryError> {
         self.rows += 1;
         if self.rows == self.batch_rows {
-            let next = self
-                .schema
-                .fields()
-                .iter()
-                .map(|field| ColumnAccumulator::for_field(field, self.batch_rows))
-                .collect();
-            let finished = std::mem::replace(&mut self.columns, next);
-            self.publish(finished)?;
+            self.flush_full_batch()?;
         }
         Ok(())
+    }
+
+    // Keep allocation and publication outside the per-row callback.
+    #[inline(never)]
+    fn flush_full_batch(&mut self) -> Result<(), QueryError> {
+        let next = self
+            .schema
+            .fields()
+            .iter()
+            .map(|field| ColumnAccumulator::for_field(field, self.batch_rows))
+            .collect();
+        let finished = std::mem::replace(&mut self.columns, next);
+        self.publish(finished)
     }
 
     fn publish(&mut self, columns: Vec<ColumnAccumulator>) -> Result<(), QueryError> {

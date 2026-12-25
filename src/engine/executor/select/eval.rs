@@ -1952,6 +1952,106 @@ fn common_in_subquery_hash_class(values: &[Value]) -> Option<InSubqueryHashClass
         .then_some(class)
 }
 
+/// Tuple membership hashes only homogeneous SQL equality domains. NULL or
+/// mixed-domain probes retain the row comparator as the semantic oracle.
+struct TupleInSet {
+    result: Arc<ResultSet>,
+    keys: hashbrown::HashSet<Vec<ValueKey>, ahash::RandomState>,
+    classes: Vec<Option<InSubqueryHashClass>>,
+    collations: Vec<Option<u16>>,
+    null_rows: Vec<usize>,
+}
+impl std::ops::Deref for TupleInSet {
+    type Target = ResultSet;
+    fn deref(&self) -> &ResultSet {
+        &self.result
+    }
+}
+impl AllocatedBytes for Arc<TupleInSet> {
+    fn allocated_bytes(&self) -> usize {
+        self.result.allocated_bytes()
+            + crate::engine::executor::memory_footprint::hash_table_capacity_bytes::<Vec<ValueKey>>(
+                self.keys.capacity(),
+            )
+            + self
+                .keys
+                .iter()
+                .map(AllocatedBytes::allocated_bytes)
+                .sum::<usize>()
+            + self.classes.capacity() * std::mem::size_of::<Option<InSubqueryHashClass>>()
+            + self.collations.capacity() * std::mem::size_of::<Option<u16>>()
+            + self.null_rows.capacity() * std::mem::size_of::<usize>()
+    }
+}
+impl TupleInSet {
+    fn new(result: ResultSet, collations: Vec<Option<u16>>) -> Result<Self, QueryError> {
+        let width = result.columns.len();
+        let mut construction = crate::engine::executor::mem_budget::ScopedCharge::tracked();
+        construction.add_non_spillable(result.rows.len().saturating_mul(
+            std::mem::size_of::<Vec<ValueKey>>() + width * (std::mem::size_of::<ValueKey>() + 32),
+        ))?;
+        let classes = (0..width)
+            .map(|i| {
+                let mut values = result
+                    .rows
+                    .iter()
+                    .map(|r| &r[i])
+                    .filter(|v| !matches!(v, Value::Null));
+                let class = in_subquery_hash_class(values.next()?)?;
+                values
+                    .all(|v| in_subquery_hash_class(v) == Some(class))
+                    .then_some(class)
+            })
+            .collect::<Vec<_>>();
+        let mut keys = hashbrown::HashSet::with_hasher(ahash::RandomState::new());
+        let mut null_rows = Vec::new();
+        if classes.iter().all(Option::is_some) {
+            for (index, row) in result.rows.iter().enumerate() {
+                if index & 1023 == 0 {
+                    crate::engine::cancel::check_cancelled()?;
+                }
+                if row.iter().any(|v| matches!(v, Value::Null)) {
+                    null_rows.push(index);
+                } else {
+                    let key: Vec<ValueKey> = row
+                        .iter()
+                        .enumerate()
+                        .map(|(i, v)| ValueKey::from_with_collation(v, collations[i]))
+                        .collect();
+                    let payload = key.iter().map(AllocatedBytes::allocated_bytes).sum();
+                    construction.add_non_spillable(payload)?;
+                    if !keys.insert(key) {
+                        construction.release_bytes(payload);
+                    }
+                }
+            }
+        }
+        Ok(Self {
+            result: Arc::new(result),
+            keys,
+            classes,
+            collations,
+            null_rows,
+        })
+    }
+    fn hash_probe(&self, left: &[Value]) -> Option<bool> {
+        if left.len() != self.classes.len()
+            || !left
+                .iter()
+                .zip(&self.classes)
+                .all(|(v, class)| class.is_some() && in_subquery_hash_class(v) == *class)
+        {
+            return None;
+        }
+        let key = left
+            .iter()
+            .enumerate()
+            .map(|(i, v)| ValueKey::from_with_collation(v, self.collations[i]))
+            .collect::<smallvec::SmallVec<[ValueKey; 4]>>();
+        Some(self.keys.contains(key.as_slice()))
+    }
+}
+
 type SubqueryMemo<V> = hashbrown::HashMap<SubqueryCacheKey, V, ahash::RandomState>;
 
 /// Soft cap on entries per cache map. Each `EvalQueryContext` lives only
@@ -2111,6 +2211,7 @@ pub(super) struct EvalQueryContext {
     in_subqueries: SubqueryMemo<InSubqueryValueSet>,
     in_literal_projections: hashbrown::HashMap<usize, bool, ahash::RandomState>,
     tuple_in_subqueries: SubqueryMemo<Arc<ResultSet>>,
+    tuple_in_sets: SubqueryMemo<Arc<TupleInSet>>,
     quantified_subqueries: SubqueryMemo<Vec<Value>>,
     scalar_subqueries: SubqueryMemo<Value>,
     row_subqueries: SubqueryMemo<(Vec<Value>, Vec<Option<u16>>)>,
@@ -2547,6 +2648,7 @@ fn eval_plan_expr_with_db_inner(
                     .map(|item| eval_plan_expr_with_db(db, txn, item, row, eval_ctx))
                     .collect::<Result<Vec<_>, _>>()?;
                 let call = prepare_subquery_call(db, txn, eval_ctx, subquery, row)?;
+                let is_uncorrelated = call.outer_binding().is_empty();
                 let numeric = comparison_columns(&left);
                 let mut key = (
                     subquery.as_ref() as *const Select as usize,
@@ -2556,7 +2658,7 @@ fn eval_plan_expr_with_db_inner(
                     && (subquery_cache_enabled() || call.outer_binding().is_empty());
                 in_comparison_key(&mut key.1, &numeric);
                 let result = if let Some(result) = cacheable
-                    .then(|| eval_ctx.tuple_in_subqueries.get(&key))
+                    .then(|| eval_ctx.tuple_in_sets.get(&key))
                     .flatten()
                 {
                     Arc::clone(result)
@@ -2569,19 +2671,43 @@ fn eval_plan_expr_with_db_inner(
                     if result.columns.len() != items.len() {
                         return Err(crate::engine::expr::operand_columns_error(items.len()));
                     }
-                    let result = Arc::new(result);
+                    let collations = (0..items.len())
+                        .map(|i| {
+                            plan_expr_collation(&items[i], row)
+                                .map(|c| c.id)
+                                .or(result.columns[i].source.collation_id)
+                        })
+                        .collect();
+                    let result = Arc::new(TupleInSet::new(result, collations)?);
                     if cacheable {
                         eval_ctx.memo_budget.insert(
-                            &mut eval_ctx.tuple_in_subqueries,
+                            &mut eval_ctx.tuple_in_sets,
                             key,
                             Arc::clone(&result),
-                            false,
+                            is_uncorrelated,
                         )?;
                     }
                     result
                 };
+                let hashed = result.hash_probe(&left);
+                if hashed == Some(true) {
+                    return Ok(Value::Int(!*negated as i64));
+                }
                 let mut unknown = false;
-                for right in &result.rows {
+                let full = if hashed.is_none() {
+                    result.rows.as_slice()
+                } else {
+                    &[]
+                };
+                let null_rows = if hashed == Some(false) {
+                    result.null_rows.as_slice()
+                } else {
+                    &[]
+                };
+                for right in full
+                    .iter()
+                    .chain(null_rows.iter().map(|&i| &result.rows[i]))
+                {
                     match crate::engine::expr::eval_row_compare_collated(
                         &left,
                         BinaryOp::Eq,
@@ -2758,9 +2884,12 @@ fn eval_plan_expr_with_db_inner(
             let result = in_subquery_result_3vl(&values, &value, *negated, expr, subquery)?;
             if use_cache {
                 drop((construction, buckets));
-                eval_ctx
-                    .memo_budget
-                    .insert(&mut eval_ctx.in_subqueries, key, values, false)?;
+                eval_ctx.memo_budget.insert(
+                    &mut eval_ctx.in_subqueries,
+                    key,
+                    values,
+                    is_uncorrelated,
+                )?;
             }
             if is_uncorrelated {
                 eval_ctx.uncorrelated_subqueries.insert(sub_ptr);
@@ -4029,6 +4158,15 @@ fn plan_temporal_arithmetic_operand(expr: &Expr, value: Value, row: &PlanRow) ->
         Value::Time(_) | Value::DateTime(_) | Value::Timestamp(_)
     ) {
         return value;
+    }
+    // Keep the declared string domain before replacing its exact temporal
+    // payload. Otherwise this adapter turns fractional date arithmetic into
+    // DECIMAL before the shared arithmetic kernel can apply real semantics.
+    if matches!(
+        super::plan::plan_bound_expr_type(expr, row).kind,
+        crate::engine::expr_type::ExprTypeKind::String { .. }
+    ) {
+        return crate::engine::expr::temporal_string_arithmetic_operand(&value).unwrap_or(value);
     }
     let column = match expr {
         Expr::Identifier(name) => resolve_plan_field(row, None, name).ok(),

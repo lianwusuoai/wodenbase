@@ -245,7 +245,7 @@ fn source_column_type(
         return Some(schema.live_column(name)?.data_type.column_type());
     }
     let slot = table
-        .columns
+        .columns()
         .iter()
         .position(|c| c.eq_ignore_ascii_case(name))?;
     let (source, derived) = if index == 0 {

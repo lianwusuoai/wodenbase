@@ -370,9 +370,10 @@ on distance evaluations or physical page reads.
 
 The default IVF `nprobe` is 8, and both re-ranking multipliers default to 4.
 Minimum pool sizes and memory budgets also affect candidate retention, so
-`rerank_mult * k` alone does not describe every effective pool. Hints can
-bypass the small-table heuristic, but cannot make an incompatible or
-pending-training index usable.
+`rerank_mult * k` alone does not describe every effective pool. Algorithm-specific effort hints also
+bypass automatic exact selection for selective filters. Use a session effort
+setting without a query hint to preserve that choice. Hints cannot make an
+incompatible or pending-training index usable.
 
 Use the same query with `NO_VECTOR_INDEX` as an exact baseline:
 

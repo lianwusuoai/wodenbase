@@ -8,6 +8,7 @@ pub(crate) mod sampling;
 pub(crate) use eval::aggregate_function_result_type;
 mod explain;
 pub(super) mod external_sort;
+pub(crate) mod extremum_join;
 pub(crate) mod fulltext_context;
 pub(crate) mod fulltext_functions;
 pub(crate) mod fulltext_row;
@@ -15,6 +16,7 @@ pub(crate) mod generate_series;
 pub(crate) mod grace;
 pub(crate) mod hybrid;
 pub(crate) mod join_stream;
+mod json_lateral;
 pub(crate) mod loser_tree;
 pub(crate) mod mrr_lru;
 pub(crate) mod parallel;
@@ -216,6 +218,7 @@ fn expression_column_source_for_expr(
         source.decimals = Some(31);
     }
     if matches!(expr, Expr::Function { name, .. } if name.eq_ignore_ascii_case("GROUP_CONCAT")) {
+        source.group_concat = true;
         let max_len = self::aggregate::group_concat_max_len().min(u32::MAX as usize) as u32;
         source.length = Some(if max_len <= 512 {
             let max_bytes_per_character = source
@@ -329,8 +332,18 @@ fn expression_column_source_for_expr(
         }
         _ => {}
     }
+    if is_temporal_cast(expr, &descriptor) {
+        source.collation_id = None;
+    }
     source.dynamic_parameter |= crate::engine::expr::xml::parameter_dependent_result(expr);
     source
+}
+
+fn is_temporal_cast(expr: &Expr, descriptor: &crate::engine::expr_type::ExprType) -> bool {
+    matches!(
+        descriptor.kind,
+        crate::engine::expr_type::ExprTypeKind::Temporal { .. }
+    ) && matches!(expr,Expr::Function{name,..} if name.eq_ignore_ascii_case("CAST"))
 }
 
 fn context_free_expr_descriptor(expr: &Expr) -> crate::engine::expr_type::ExprType {
@@ -385,10 +398,11 @@ fn execute_select_with_cte_joins(
 fn execute_select_with_cte_joins_inner(
     db: &Arc<Database>,
     txn: TxnView,
-    stmt: Select,
+    mut stmt: Select,
     registry: &SessionRegistry,
 ) -> Result<QueryResponse, QueryError> {
     let mut join_charge = super::mem_budget::ScopedCharge::new(0);
+    let mut out_rows = Vec::new();
     // Materialise FROM[0] and each join target, then evaluate the joins.
     // When every join is a plain comma/CROSS join (no ON, not lateral) and a
     // WHERE clause is present, route through the equi-join-aware greedy path:
@@ -402,13 +416,23 @@ fn execute_select_with_cte_joins_inner(
     let (mut current_rows, all_sources) = match try_greedy_equi_join(db, txn, &stmt, registry)? {
         Some(joined) => joined,
         None => {
+            let scan_filter = json_lateral::take_scan_filter(db, &mut stmt);
             let primary = stmt.from.first().ok_or_else(|| {
                 error(
                     crate::error::catalog::ER_NOT_SUPPORTED_YET,
                     "SELECT with no FROM",
                 )
             })?;
-            let primary_source = if stmt.joins.is_empty()
+            let primary_source = if json_lateral::can_stream(&stmt, primary) {
+                let star = join_base_select(primary, scan_filter);
+                let response = execute_select(db, txn, star, registry)?;
+                match json_lateral::open(db, txn, &stmt, primary, response)? {
+                    json_lateral::Open::Stream(stream) => {
+                        return Ok(QueryResponse::StreamingResultSet(stream))
+                    }
+                    json_lateral::Open::Materialized(source) => source,
+                }
+            } else if stmt.joins.is_empty()
                 && is_system_table_query(&primary.name)
                 && stmt.selection.is_some()
             {
@@ -419,12 +443,13 @@ fn execute_select_with_cte_joins_inner(
                     txn,
                     primary,
                     stmt.derived.as_ref(),
+                    scan_filter,
                     registry,
                 )?
             };
             let mut current_rows = source_to_plan_rows(&primary_source)?;
             let mut all_sources: Vec<MaterializedSource> = vec![primary_source];
-            for join in &stmt.joins {
+            for (index, join) in stmt.joins.iter().enumerate() {
                 let _previous_charge =
                     std::mem::replace(&mut join_charge, super::mem_budget::ScopedCharge::new(0));
                 if join.lateral {
@@ -437,6 +462,43 @@ fn execute_select_with_cte_joins_inner(
                             ));
                         }
                     };
+                    if !current_rows.is_empty()
+                        && matches!(
+                            join.join_type,
+                            crate::parser::JoinType::Inner
+                                | crate::parser::JoinType::Cross
+                                | crate::parser::JoinType::Left
+                        )
+                    {
+                        if let Some(json) = json_lateral::JsonLateral::prepare(
+                            db,
+                            &join.table,
+                            derived,
+                            &current_rows[0],
+                        )? {
+                            // Only the final join may emit finished result rows.
+                            // Column metadata and DISTINCT still use the common path.
+                            let terminal = (index + 1 == stmt.joins.len()
+                                && join.condition.is_none()
+                                && stmt.selection.is_none()
+                                && stmt.having.is_none()
+                                && stmt.group_by.is_empty()
+                                && stmt.order_by.is_empty()
+                                && stmt.limit.is_none()
+                                && stmt.offset.is_none())
+                            .then_some((&stmt.projection[..], &mut out_rows));
+                            let (joined, right) = json.join(
+                                current_rows,
+                                join.join_type,
+                                join.condition.as_ref(),
+                                &mut join_charge,
+                                terminal,
+                            )?;
+                            current_rows = joined;
+                            all_sources.push(right);
+                            continue;
+                        }
+                    }
                     let (joined_rows, right_source) = nested_loop_lateral_join(
                         db,
                         txn,
@@ -458,6 +520,7 @@ fn execute_select_with_cte_joins_inner(
                     txn,
                     &join.table,
                     join.derived.as_ref(),
+                    None,
                     registry,
                 )?;
                 current_rows = nested_loop_join(
@@ -483,116 +546,7 @@ fn execute_select_with_cte_joins_inner(
         }
         current_rows = kept;
     }
-    // Compute output columns from projection.
-    let mut out_columns: Vec<Column> = Vec::new();
-    if let Some(sample) = current_rows.first() {
-        for item in &stmt.projection {
-            if let SelectItem::Expr {
-                expr: Expr::Function { name, args, .. },
-                ..
-            } = item
-            {
-                if name.eq_ignore_ascii_case("GREATEST") || name.eq_ignore_ascii_case("LEAST") {
-                    self::eval::validate_plan_string_combinator(args, sample)?;
-                }
-            }
-        }
-    }
-    for item in &stmt.projection {
-        match item {
-            SelectItem::Wildcard => {
-                for src in &all_sources {
-                    for col in &src.columns {
-                        out_columns.push(col.clone());
-                    }
-                }
-            }
-            SelectItem::QualifiedWildcard(qualifier) => {
-                let src = all_sources
-                    .iter()
-                    .find(|s| s.alias.eq_ignore_ascii_case(qualifier))
-                    .ok_or_else(|| {
-                        error(
-                            crate::error::catalog::ER_BAD_FIELD_ERROR,
-                            format!("unknown table qualifier '{qualifier}'"),
-                        )
-                    })?;
-                for col in &src.columns {
-                    out_columns.push(col.clone());
-                }
-            }
-            SelectItem::Expr { expr, alias } => {
-                let descriptor = infer_expr_descriptor(expr, &all_sources);
-                let origin = source_column_for_expr(expr, &all_sources);
-                let name = crate::engine::expr::result_column_name(
-                    expr,
-                    alias.as_deref(),
-                    origin.and_then(|column| {
-                        crate::engine::expr::metadata_column_name(&column.name, &column.source)
-                    }),
-                );
-                let column_type = if matches!(
-                    descriptor.kind,
-                    crate::engine::expr_type::ExprTypeKind::Unknown
-                ) {
-                    infer_expr_type(expr, &all_sources)
-                } else {
-                    descriptor.column_type()
-                };
-                let mut source = origin
-                    .map(|column| column.source.clone())
-                    .unwrap_or_else(|| {
-                        expression_column_source_for_expr(
-                            infer_expr_unsigned(expr, &all_sources),
-                            expr,
-                            descriptor,
-                        )
-                    });
-                if origin.is_none() {
-                    source.canonical_metadata_name |= all_sources.iter().any(|source| {
-                        source
-                            .columns
-                            .iter()
-                            .any(|column| column.source.canonical_metadata_name)
-                    });
-                }
-                if origin.is_none()
-                    && !matches!(
-                        descriptor.kind,
-                        crate::engine::expr_type::ExprTypeKind::Unknown
-                    )
-                {
-                    descriptor.apply_to_source(&mut source);
-                }
-                if let Expr::Function { name, args, .. } = expr {
-                    if matches!(name.to_ascii_uppercase().as_str(), "SUM" | "AVG") {
-                        if let Some(column) = args
-                            .first()
-                            .and_then(|arg| source_column_for_expr(arg, &all_sources))
-                            .filter(|column| {
-                                matches!(column.column_type, ColumnType::Float | ColumnType::Double)
-                            })
-                        {
-                            source.decimals = column.source.decimals.map(|scale| {
-                                if name.eq_ignore_ascii_case("AVG") && scale != 0x1f {
-                                    scale.saturating_add(
-                                        crate::engine::expr::session_div_precision_increment(),
-                                    )
-                                } else {
-                                    scale
-                                }
-                            });
-                        }
-                    }
-                }
-                out_columns.push(Column {
-                    source,
-                    name,
-                    column_type,
-                });
-            }
-        }
-    }
+    let out_columns = join_output_columns(&stmt, &all_sources, current_rows.first())?;
 
     // GROUP BY / HAVING / aggregation. Required for unmodified TPC-H Q15.
     // When GROUP BY is non-empty, partition the joined rows by the
@@ -614,7 +568,6 @@ fn execute_select_with_cte_joins_inner(
         )
     });
 
-    let mut out_rows: Vec<Vec<Value>> = Vec::new();
     if aggregating {
         // Phase A: accumulator-based grouping. Stream the joined rows
         // through per-group accumulators; never retain the input rows
@@ -952,6 +905,125 @@ fn execute_select_with_cte_joins_inner(
     }))
 }
 
+fn join_output_columns(
+    stmt: &Select,
+    all_sources: &[MaterializedSource],
+    sample: Option<&PlanRow>,
+) -> Result<Vec<Column>, QueryError> {
+    // Compute output columns from projection.
+    let mut out_columns: Vec<Column> = Vec::new();
+    if let Some(sample) = sample {
+        for item in &stmt.projection {
+            if let SelectItem::Expr {
+                expr: Expr::Function { name, args, .. },
+                ..
+            } = item
+            {
+                if name.eq_ignore_ascii_case("GREATEST") || name.eq_ignore_ascii_case("LEAST") {
+                    self::eval::validate_plan_string_combinator(args, sample)?;
+                }
+            }
+        }
+    }
+    for item in &stmt.projection {
+        match item {
+            SelectItem::Wildcard => {
+                for src in all_sources {
+                    for col in &src.columns {
+                        out_columns.push(col.clone());
+                    }
+                }
+            }
+            SelectItem::QualifiedWildcard(qualifier) => {
+                let src = all_sources
+                    .iter()
+                    .find(|s| s.alias.eq_ignore_ascii_case(qualifier))
+                    .ok_or_else(|| {
+                        error(
+                            crate::error::catalog::ER_BAD_FIELD_ERROR,
+                            format!("unknown table qualifier '{qualifier}'"),
+                        )
+                    })?;
+                for col in &src.columns {
+                    out_columns.push(col.clone());
+                }
+            }
+            SelectItem::Expr { expr, alias } => {
+                let descriptor = infer_expr_descriptor(expr, all_sources);
+                let origin = source_column_for_expr(expr, all_sources);
+                let name = crate::engine::expr::result_column_name(
+                    expr,
+                    alias.as_deref(),
+                    origin.and_then(|column| {
+                        crate::engine::expr::metadata_column_name(&column.name, &column.source)
+                    }),
+                );
+                let column_type = if matches!(
+                    descriptor.kind,
+                    crate::engine::expr_type::ExprTypeKind::Unknown
+                ) {
+                    infer_expr_type(expr, all_sources)
+                } else {
+                    descriptor.column_type()
+                };
+                let mut source = origin
+                    .map(|column| column.source.clone())
+                    .unwrap_or_else(|| {
+                        expression_column_source_for_expr(
+                            infer_expr_unsigned(expr, all_sources),
+                            expr,
+                            descriptor,
+                        )
+                    });
+                if origin.is_none() {
+                    source.canonical_metadata_name |= all_sources.iter().any(|source| {
+                        source
+                            .columns
+                            .iter()
+                            .any(|column| column.source.canonical_metadata_name)
+                    });
+                }
+                if origin.is_none()
+                    && !matches!(
+                        descriptor.kind,
+                        crate::engine::expr_type::ExprTypeKind::Unknown
+                    )
+                {
+                    descriptor.apply_to_source(&mut source);
+                }
+                if let Expr::Function { name, args, .. } = expr {
+                    if matches!(name.to_ascii_uppercase().as_str(), "SUM" | "AVG") {
+                        if let Some(column) = args
+                            .first()
+                            .and_then(|arg| source_column_for_expr(arg, all_sources))
+                            .filter(|column| {
+                                matches!(column.column_type, ColumnType::Float | ColumnType::Double)
+                            })
+                        {
+                            source.decimals = column.source.decimals.map(|scale| {
+                                if name.eq_ignore_ascii_case("AVG") && scale != 0x1f {
+                                    scale.saturating_add(
+                                        crate::engine::expr::session_div_precision_increment(),
+                                    )
+                                } else {
+                                    scale
+                                }
+                            });
+                        }
+                    }
+                }
+                out_columns.push(Column {
+                    source,
+                    name,
+                    column_type,
+                });
+            }
+        }
+    }
+
+    Ok(out_columns)
+}
+
 fn materialize_filtered_system_source(
     db: &Arc<Database>,
     table_ref: &TableRef,
@@ -1153,6 +1225,7 @@ fn materialize_join_source_with_derived(
     txn: TxnView,
     table_ref: &TableRef,
     derived: Option<&SubQuery>,
+    scan_filter: Option<Expr>,
     registry: &SessionRegistry,
 ) -> Result<MaterializedSource, QueryError> {
     // The `table_ref.name` carries the `database.table` qualifier that
@@ -1178,10 +1251,10 @@ fn materialize_join_source_with_derived(
         // Set only missing metadata so catalog-backed and explicitly supplied
         // protocol sources remain authoritative.
         annotate_derived_column_collations(sub, &mut rs.columns);
-        crate::planner::apply_derived_column_aliases(
-            table_ref,
-            rs.columns.iter_mut().map(|column| &mut column.name),
-        )?;
+        if table_ref.name == "$nested_join_preserve" {
+            planner::shared_alias::restore_join_leaves(db, sub, &mut rs.columns)?;
+        }
+        publish_derived_columns(table_ref, sub, &[], &mut rs.columns)?;
         return Ok(MaterializedSource {
             alias: alias.clone(),
             // Keep the internal nested-join marker.  `source_to_plan_rows`
@@ -1247,18 +1320,7 @@ fn materialize_join_source_with_derived(
             rows: SourceRows::Owned(rs.rows),
         });
     }
-    // 3) JOIN <catalog table>
-    let star = Select {
-        rls_security_context: None,
-        rls_expression_settings: None,
-        projection: vec![SelectItem::Wildcard],
-        table: Some(table_ref.name.clone()),
-        from: vec![TableRef {
-            alias: None,
-            ..table_ref.clone()
-        }],
-        ..Select::default()
-    };
+    let star = join_base_select(table_ref, scan_filter);
     let response = execute_select(db, txn, star, registry)?.materialize()?;
     let QueryResponse::ResultSet(rs) = response else {
         return Err(error(
@@ -1272,6 +1334,23 @@ fn materialize_join_source_with_derived(
         columns: rs.columns,
         rows: SourceRows::Owned(rs.rows),
     })
+}
+
+fn join_base_select(table_ref: &TableRef, scan_filter: Option<Expr>) -> Select {
+    // Keep the SQL qualifier visible when binding a pushed predicate.
+    let mut base = table_ref.clone();
+    if scan_filter.is_none() {
+        base.alias = None;
+    }
+    Select {
+        rls_security_context: None,
+        rls_expression_settings: None,
+        projection: vec![SelectItem::Wildcard],
+        table: Some(table_ref.name.clone()),
+        from: vec![base],
+        selection: scan_filter,
+        ..Select::default()
+    }
 }
 
 fn materialize_lateral_join_source_for_row(
@@ -1314,10 +1393,7 @@ fn materialize_lateral_join_source_for_row(
             format!("could not materialise lateral derived JOIN '{alias}'"),
         ));
     };
-    crate::planner::apply_derived_column_aliases(
-        table_ref,
-        rs.columns.iter_mut().map(|column| &mut column.name),
-    )?;
+    publish_derived_columns(table_ref, derived, &[], &mut rs.columns)?;
     Ok(MaterializedSource {
         alias: alias.clone(),
         table_name: alias,
@@ -1412,10 +1488,7 @@ fn compile_scalar_lateral_projection(
         validate_select_static_collations(bound)?;
     }
     let mut columns = describe_subquery_columns(db, &bound)?;
-    crate::planner::apply_derived_column_aliases(
-        table,
-        columns.iter_mut().map(|column| &mut column.name),
-    )?;
+    publish_derived_columns(table, derived, &[], &mut columns)?;
     Ok(Some((columns, program)))
 }
 
@@ -1460,7 +1533,7 @@ fn nested_loop_lateral_join(
         // Bind types and names only. A synthetic NULL row is not an invocation.
         let bound = eval::bind_correlated_subquery_tree(db, derived, &null_left);
         let mut columns = describe_subquery_columns(db, &bound)?;
-        planner::apply_derived_column_aliases(table_ref, columns.iter_mut().map(|c| &mut c.name))?;
+        publish_derived_columns(table_ref, derived, &[], &mut columns)?;
         return Ok((
             Vec::new(),
             MaterializedSource {
@@ -1501,10 +1574,7 @@ fn nested_loop_lateral_join(
             let QueryResponse::ResultSet(mut rs) = response else {
                 unreachable!("materialized lateral SELECT must return rows");
             };
-            crate::planner::apply_derived_column_aliases(
-                table_ref,
-                rs.columns.iter_mut().map(|column| &mut column.name),
-            )?;
+            publish_derived_columns(table_ref, derived, &[], &mut rs.columns)?;
             MaterializedSource {
                 alias: alias.clone(),
                 table_name: alias.clone(),
@@ -2521,6 +2591,7 @@ fn try_greedy_equi_join(
         txn,
         primary,
         stmt.derived.as_ref(),
+        None,
         registry,
     )?);
     for j in &stmt.joins {
@@ -2529,6 +2600,7 @@ fn try_greedy_equi_join(
             txn,
             &j.table,
             j.derived.as_ref(),
+            None,
             registry,
         )?);
     }
@@ -2747,102 +2819,44 @@ fn mark_sources_by_column(col: &str, sources: &[MaterializedSource], mask: &mut 
 }
 
 fn expr_source_mask_walk(expr: &Expr, sources: &[MaterializedSource], mask: &mut u64) {
-    match expr {
-        Expr::Identifier(name) => mark_sources_by_column(name, sources, mask),
-        Expr::CompoundIdentifier(parts) => {
-            let col = parts.last().map(|s| s.as_str()).unwrap_or("");
-            if parts.len() >= 2 {
-                let q = parts[parts.len() - 2].as_str();
-                let mut matched = false;
-                for (i, s) in sources.iter().enumerate() {
-                    let bare = s
-                        .table_name
-                        .rsplit_once('.')
-                        .map(|(_, t)| t)
-                        .unwrap_or(s.table_name.as_str());
-                    if s.alias.eq_ignore_ascii_case(q) || bare.eq_ignore_ascii_case(q) {
-                        *mask |= 1u64 << i;
-                        matched = true;
+    crate::parser::visit::inspect_value_expr(
+        expr,
+        |expr| {
+            match expr {
+                Expr::Identifier(name) => mark_sources_by_column(name, sources, mask),
+                Expr::CompoundIdentifier(parts) => {
+                    let col = parts.last().map(|s| s.as_str()).unwrap_or("");
+                    if parts.len() >= 2 {
+                        let q = parts[parts.len() - 2].as_str();
+                        let mut matched = false;
+                        for (i, s) in sources.iter().enumerate() {
+                            let bare = s
+                                .table_name
+                                .rsplit_once('.')
+                                .map(|(_, t)| t)
+                                .unwrap_or(s.table_name.as_str());
+                            if s.alias.eq_ignore_ascii_case(q) || bare.eq_ignore_ascii_case(q) {
+                                *mask |= 1u64 << i;
+                                matched = true;
+                            }
+                        }
+                        if !matched {
+                            mark_sources_by_column(col, sources, mask);
+                        }
+                    } else {
+                        mark_sources_by_column(col, sources, mask);
                     }
                 }
-                if !matched {
-                    mark_sources_by_column(col, sources, mask);
-                }
-            } else {
-                mark_sources_by_column(col, sources, mask);
+                _ => {}
             }
-        }
-        Expr::Unary { expr, .. }
-        | Expr::IsNull(expr)
-        | Expr::IsNotNull(expr)
-        | Expr::GroupKeyRef { expr, .. } => expr_source_mask_walk(expr, sources, mask),
-        Expr::Binary { left, right, .. } => {
-            expr_source_mask_walk(left, sources, mask);
-            expr_source_mask_walk(right, sources, mask);
-        }
-        Expr::Between {
-            expr, low, high, ..
-        } => {
-            expr_source_mask_walk(expr, sources, mask);
-            expr_source_mask_walk(low, sources, mask);
-            expr_source_mask_walk(high, sources, mask);
-        }
-        Expr::InList { expr, list, .. } => {
-            expr_source_mask_walk(expr, sources, mask);
-            for e in list {
-                expr_source_mask_walk(e, sources, mask);
-            }
-        }
-        Expr::Like { expr, pattern, .. } => {
-            expr_source_mask_walk(expr, sources, mask);
-            expr_source_mask_walk(pattern, sources, mask);
-        }
-        Expr::Case {
-            operand,
-            conditions,
-            results,
-            else_result,
-        } => {
-            if let Some(o) = operand {
-                expr_source_mask_walk(o, sources, mask);
-            }
-            for c in conditions {
-                expr_source_mask_walk(c, sources, mask);
-            }
-            for r in results {
-                expr_source_mask_walk(r, sources, mask);
-            }
-            if let Some(e) = else_result {
-                expr_source_mask_walk(e, sources, mask);
-            }
-        }
-        Expr::Function { args, .. } | Expr::Tuple(args) => {
-            for a in args {
-                expr_source_mask_walk(a, sources, mask);
-            }
-        }
-        Expr::WindowFunction { args, spec, .. } => {
-            let crate::parser::WindowSpec {
-                partition_by,
-                order_by,
-                ..
-            } = spec.as_ref();
-
-            for a in args {
-                expr_source_mask_walk(a, sources, mask);
-            }
-            for p in partition_by {
-                expr_source_mask_walk(p, sources, mask);
-            }
-            for o in order_by {
-                expr_source_mask_walk(&o.expr, sources, mask);
-            }
-        }
-        // Literals, params, user variables, and subquery-bearing nodes
-        // contribute no source dependency here (subquery predicates are
-        // excluded from push-down by the caller).
-        _ => {}
-    }
+            // Subquery predicates are excluded from pushdown by the caller.
+            !matches!(
+                expr,
+                Expr::InSubquery { .. } | Expr::QuantifiedComparison { .. }
+            )
+        },
+        |_| {},
+    );
 }
 
 /// True when `e` is an `=` predicate that cleanly connects the already-joined
@@ -3436,6 +3450,14 @@ pub(super) fn prepare_select_for_planning(
     db: &Arc<Database>,
     stmt: &mut Select,
 ) -> Result<(), QueryError> {
+    prepare_select_for_read(db, stmt, false)
+}
+
+fn prepare_select_for_read(
+    db: &Arc<Database>,
+    stmt: &mut Select,
+    consistent_read: bool,
+) -> Result<(), QueryError> {
     crate::engine::params::validate_limit(stmt.limit.as_ref())?;
     crate::engine::params::validate_limit(stmt.offset.as_ref())?;
     let _preparing = crate::engine::cancel::enter_process_stage(
@@ -3498,6 +3520,7 @@ pub(super) fn prepare_select_for_planning(
                 .error("FULL JOIN LATERAL requires an independent SELECT on the right"));
         }
     }
+    planner::shared_alias::bind(db, stmt)?;
     planner::resolve_wildcard_order_ordinals(db, stmt)?;
     planner::resolve_join_using_natural(db, stmt)?;
     // GROUP BY alias references must be substituted on the executed
@@ -3544,15 +3567,11 @@ pub(super) fn prepare_select_for_planning(
             crate::parser::expr_to_sql(expr)
         )));
     }
-    if crate::engine::expr::session_only_full_group_by() {
-        planner::check_only_full_group_by(db, stmt)?;
-    }
-    if !select_references_system_table(stmt)
+    let check_columns = !select_references_system_table(stmt)
         && stmt.json_table.is_none()
-        && (stmt.table.is_some() || stmt.derived.is_some())
-    {
-        planner::validate_select_column_references(db, stmt)?;
-    } else if stmt.table.is_none()
+        && (stmt.table.is_some() || stmt.derived.is_some());
+    planner::validate_select_for_execution(db, stmt, check_columns)?;
+    if stmt.table.is_none()
         && stmt.from.is_empty()
         && stmt.derived.is_none()
         && stmt.values.is_none()
@@ -3578,7 +3597,11 @@ pub(super) fn prepare_select_for_planning(
     crate::planner::rewrite_enum_set_numeric_semantics(db, stmt);
     crate::planner::normalize_select_predicates(db, stmt);
     if crate::planner::decorrelate_enabled_external() {
+        crate::planner_decorrelate::derived::merge_join_inputs(db, stmt);
         crate::planner_decorrelate::scalar::decorrelate_scalar_subqueries(db, stmt);
+        if consistent_read {
+            crate::planner_decorrelate::derived::optimize_grouped_inputs(db, stmt);
+        }
         crate::planner_decorrelate::derived::pushdown_derived_predicates_with_db(db, stmt);
         crate::planner_decorrelate::anti::rewrite_not_in_to_anti(db, stmt);
     }
@@ -3695,7 +3718,10 @@ pub(super) fn validate_cached_temporal_literals(
     })
 }
 
-fn validate_single_base_select_exprs(db: &Database, stmt: &Select) -> Result<(), QueryError> {
+pub(crate) fn validate_single_base_select_exprs(
+    db: &Database,
+    stmt: &Select,
+) -> Result<(), QueryError> {
     if !stmt.joins.is_empty() || stmt.derived.is_some() {
         return validate_scoped_temporal_literals(db, stmt);
     }
@@ -3723,7 +3749,15 @@ fn validate_scoped_temporal_literals(db: &Database, stmt: &Select) -> Result<(),
     // Column-only predicates have no literal/conversion operand to validate;
     // keep ordinary name/collation validation, but avoid that metadata work.
     let needs_resolver = std::cell::Cell::new(false);
+    let needs_columns = std::cell::Cell::new(false);
     validate_select_collations_with(stmt, |expr| {
+        if !needs_columns.get()
+            && crate::parser::visit::any_expr(expr, |e| {
+                matches!(e, Expr::Identifier(_) | Expr::CompoundIdentifier(_))
+            })
+        {
+            needs_columns.set(true);
+        }
         if crate::parser::visit::any_expr(expr, |node| {
             !matches!(
                 node,
@@ -3767,7 +3801,10 @@ fn validate_scoped_temporal_literals(db: &Database, stmt: &Select) -> Result<(),
                 .iter()
                 .map(|join| (&join.table, join.derived.as_ref())),
         );
-    for (source, derived) in sources {
+    // A constant-only projection such as COUNT(1) has no source types
+    // to resolve. Still run the literal validators below, without costing
+    // every derived input just to build an unused column descriptor.
+    for (source, derived) in sources.filter(|_| needs_columns.get()) {
         // A CTE shadows a catalog table with the same name.
         let cte = derived
             .is_none()
@@ -4023,6 +4060,7 @@ pub(super) fn execute_select(
             crate::engine::session_registry::ProcessState::RemovingDuplicates,
         )
     });
+    let shared_aliases = planner::shared_alias::bind(db, &mut stmt)?;
     // Some physical routes replace the projection with synthetic fields.
     // Retain result precision provenance from the SQL projection at entry.
     let decimal_outputs: smallvec::SmallVec<[usize; 4]> = if stmt
@@ -4046,7 +4084,7 @@ pub(super) fn execute_select(
     let mut response = with_session_registry(registry.clone(), || {
         self::eval::with_subquery_context(db, txn, || execute_select_inner(db, txn, stmt, registry))
     })?;
-    if !decimal_outputs.is_empty() {
+    if !decimal_outputs.is_empty() || !shared_aliases.is_empty() {
         let columns = match &mut response {
             QueryResponse::ResultSet(result) => Some(result.columns.as_mut_slice()),
             QueryResponse::SharedResultSet(result) => Some(Arc::make_mut(&mut result.columns)),
@@ -4054,6 +4092,7 @@ pub(super) fn execute_select(
             _ => None,
         };
         if let Some(columns) = columns {
+            planner::shared_alias::publish(columns, &shared_aliases);
             for index in decimal_outputs {
                 if let Some(column) = columns.get_mut(index) {
                     column.source.round_decimal_result = true;
@@ -4103,14 +4142,36 @@ fn execute_select_inner(
     let _temporal_scope = temporal_context.map(|context| super::temporal::enter(Some(context)));
     // Normalize WHERE / HAVING / JOIN-ON before planning and execution so
     // every physical executor observes the same rewritten predicate tree.
-    prepare_select_for_planning(db, &mut stmt)?;
-    if crate::engine::expr::session_join_size_limit().is_some() {
+    prepare_select_for_read(db, &mut stmt, !txn.dirty_read)?;
+    // Derived sources are planned by the materialization route below. Each
+    // executable physical plan validates its own intermediate cardinalities.
+    if crate::engine::expr::session_join_size_limit().is_some()
+        && stmt.derived.is_none()
+        && stmt.joins.iter().all(|join| join.derived.is_none())
+        && stmt
+            .from
+            .iter()
+            .chain(stmt.joins.iter().map(|join| &join.table))
+            .all(|table| !super::cte::has_cte(&table.name))
+    {
         let planned = planner::plan_select(db, &stmt)?;
         plan::validate_join_size(&planned.physical)?;
     }
     bind_single_table_metadata_inspection_collations(db, &mut stmt);
     let _snapshot_guard =
         (!txn.snapshot_registered).then(|| db.register_statement_snapshot(txn.snapshot_scn));
+    // Derive the row bound from this execution's bindings and read schema.
+    // A template must never retain the first execution's offset or keys.
+    let page_origin = if !txn.dirty_read {
+        crate::planner_decorrelate::derived::bound_left_join_driver(
+            db,
+            &mut stmt,
+            Some(txn),
+            refresh_stats_on_select(),
+        )?
+    } else {
+        None
+    };
     if !txn.dirty_read {
         if let Some(shared) = shared_aggregate::factor(db, &stmt) {
             // Use the caller's exact TxnView for both producer and consumers;
@@ -4192,7 +4253,14 @@ fn execute_select_inner(
         return execute_select_with_cte_joins(db, txn, stmt, registry);
     }
     if stmt.derived.is_some() {
-        return execute_derived_select(db, txn, stmt, derived_frequency_spec, registry);
+        return execute_derived_select(
+            db,
+            txn,
+            stmt,
+            derived_frequency_spec,
+            page_origin.as_ref(),
+            registry,
+        );
     }
     // `FROM generate_series(...)` as the sole source (no JOIN): route through
     // the planner so it emits a `PhysicalPlan::GenerateSeries` leaf;
@@ -4305,13 +4373,25 @@ fn execute_select_inner(
         .clone()
         .or_else(|| stmt.from.first().map(|source| source.name.clone()))
     else {
-        return execute_const_select(db, txn, &stmt);
+        let response = execute_const_select(db, txn, &stmt)?;
+        return Ok(plan::apply_merged_output(&stmt, response));
     };
     if !from_is_cte && !is_system_table_query(&table_name) {
         inject_order_limit_lower_bound(db, &mut stmt, &table_name)?;
     }
+    // A producer or an uncached prepared execution may have bindings
+    // without an owner cache key. Supply domains only for plan construction.
+    let plan_uncached = || {
+        crate::engine::params::with_current_params(|values, _| {
+            let build = || planner::plan_prepared_physical_select(db, &stmt);
+            match values {
+                Some(params) if !params.is_empty() => planner::with_planning_params(params, build),
+                _ => build(),
+            }
+        })
+    };
     if from_is_cte && !cte_lookup_cache_candidate(&stmt) {
-        let physical = planner::plan_prepared_physical_select(db, &stmt)?;
+        let physical = plan_uncached()?;
         return execute_physical_select(db, txn, &stmt, &physical);
     }
     // Take the hint exactly once per SELECT, so nested subqueries don't
@@ -4336,7 +4416,7 @@ fn execute_select_inner(
         !db.read_definition_changed_since(txn) && !generate_series::needs_runtime_description(&stmt)
     });
     if from_is_cte && plan_hint.is_none() {
-        let physical = planner::plan_prepared_physical_select(db, &stmt)?;
+        let physical = plan_uncached()?;
         return execute_physical_select(db, txn, &stmt, &physical);
     }
     if let Some(hint) = plan_hint {
@@ -4430,7 +4510,7 @@ fn execute_select_inner(
 
     let compiled = crate::engine::cache::CompiledSelectPlan::new(
         Arc::new(stmt.clone()),
-        Arc::new(planner::plan_prepared_physical_select(db, &stmt)?),
+        Arc::new(plan_uncached()?),
         smallvec::SmallVec::new(),
         smallvec::SmallVec::new(),
         0,
@@ -4760,12 +4840,48 @@ pub(super) fn try_flatten_simple_derived_select(select: &Select) -> Option<Selec
     let alias_map = derived_projection_alias_map(&inner.projection)?;
     let derived_ref = select.from.first()?;
     let derived_qualifier = derived_ref.alias.as_deref().unwrap_or(&derived_ref.name);
+    if !derived_ref.column_aliases.is_empty() || derived_ref.has_no_merge_hint(&select.query_hints)
+    {
+        return None;
+    }
     let mut flat = inner.clone();
+    // Flattening removes the table reference. Retain the origin of each
+    // direct output for compiled execution, including explicitly aliased slots.
+    let publish = planner::derived_publishes_names(select.derived.as_ref()?);
+    let mut slots = Vec::new();
     flat.projection = select
         .projection
         .iter()
-        .map(|item| rewrite_select_item_for_derived(item, &alias_map, derived_qualifier))
+        .enumerate()
+        .map(|(index, item)| {
+            let SelectItem::Expr { expr, alias } = item else {
+                return None;
+            };
+            let rewritten = rewrite_expr_for_derived(expr, &alias_map, derived_qualifier)?;
+            let mut label = alias.clone();
+            if let Some(reference) =
+                derived_column_reference_name(expr, &alias_map, derived_qualifier)
+            {
+                let (_, name) = alias_map.get(&reference.to_ascii_lowercase())?;
+                label.get_or_insert_with(|| if publish { name.to_string() } else { reference });
+                if !inner.inlined_cte {
+                    slots.push((index, Arc::clone(name)));
+                }
+            }
+            Some(SelectItem::Expr {
+                expr: rewritten,
+                alias: label,
+            })
+        })
         .collect::<Option<Vec<_>>>()?;
+    if !slots.is_empty() {
+        flat.merged_output = Some(Arc::from([crate::parser::MergedOutput {
+            inner_table: None,
+            table: derived_qualifier.to_owned(),
+            publish,
+            slots,
+        }]));
+    }
     flat.selection = combine_optional_filters(
         inner.selection.clone(),
         rewrite_optional_expr_for_derived(
@@ -4803,8 +4919,10 @@ pub(super) fn try_flatten_simple_derived_select(select: &Select) -> Option<Selec
     Some(flat)
 }
 
-fn derived_projection_alias_map(projection: &[SelectItem]) -> Option<HashMap<String, Expr>> {
-    let mut map = HashMap::new();
+type DerivedAliases<'a> = HashMap<String, (&'a Expr, Arc<str>)>;
+
+fn derived_projection_alias_map(projection: &[SelectItem]) -> Option<DerivedAliases<'_>> {
+    let mut map = DerivedAliases::new();
     for item in projection {
         let SelectItem::Expr { expr, alias } = item else {
             return None;
@@ -4813,9 +4931,9 @@ fn derived_projection_alias_map(projection: &[SelectItem]) -> Option<HashMap<Str
         let key = name.to_ascii_lowercase();
         match map.entry(key) {
             Entry::Vacant(slot) => {
-                slot.insert(expr.clone());
+                slot.insert((expr, Arc::from(name)));
             }
-            Entry::Occupied(existing) if expr_semantically_eq(existing.get(), expr) => {}
+            Entry::Occupied(existing) if expr_semantically_eq(existing.get().0, expr) => {}
             Entry::Occupied(_) => return None,
         }
     }
@@ -4826,27 +4944,9 @@ fn derived_projection_alias_map(projection: &[SelectItem]) -> Option<HashMap<Str
     }
 }
 
-fn rewrite_select_item_for_derived(
-    item: &SelectItem,
-    alias_map: &HashMap<String, Expr>,
-    derived_qualifier: &str,
-) -> Option<SelectItem> {
-    let SelectItem::Expr { expr, alias } = item else {
-        return None;
-    };
-    let rewritten = rewrite_expr_for_derived(expr, alias_map, derived_qualifier)?;
-    let alias = alias
-        .clone()
-        .or_else(|| derived_column_reference_name(expr, alias_map, derived_qualifier));
-    Some(SelectItem::Expr {
-        expr: rewritten,
-        alias,
-    })
-}
-
 fn derived_column_reference_name(
     expr: &Expr,
-    alias_map: &HashMap<String, Expr>,
+    alias_map: &DerivedAliases<'_>,
     derived_qualifier: &str,
 ) -> Option<String> {
     match expr {
@@ -4881,7 +4981,7 @@ fn combine_optional_filters(left: Option<Expr>, right: Option<Expr>) -> Option<E
 
 fn rewrite_optional_expr_for_derived(
     expr: Option<&Expr>,
-    alias_map: &HashMap<String, Expr>,
+    alias_map: &DerivedAliases<'_>,
     derived_qualifier: &str,
 ) -> Option<Option<Expr>> {
     match expr {
@@ -4896,13 +4996,13 @@ fn rewrite_optional_expr_for_derived(
 
 fn rewrite_expr_for_derived(
     expr: &Expr,
-    alias_map: &HashMap<String, Expr>,
+    alias_map: &DerivedAliases<'_>,
     derived_qualifier: &str,
 ) -> Option<Expr> {
     crate::parser::visit::try_map_value_expr(expr, &mut |node| match node {
         Expr::Identifier(name) => alias_map
             .get(&name.to_ascii_lowercase())
-            .cloned()
+            .map(|(expr, _)| (*expr).clone())
             .map(Some)
             .ok_or(()),
         Expr::CompoundIdentifier(parts)
@@ -4910,7 +5010,7 @@ fn rewrite_expr_for_derived(
         {
             alias_map
                 .get(&parts[1].to_ascii_lowercase())
-                .cloned()
+                .map(|(expr, _)| (*expr).clone())
                 .map(Some)
                 .ok_or(())
         }
@@ -4962,8 +5062,8 @@ fn derived_inner_expr_unsafe(expr: &Expr) -> bool {
 /// assignment once per input row even though the outer aggregate does not
 /// consume the projected value.
 fn expr_has_observable_side_effect(expr: &Expr) -> bool {
-    match expr {
-        Expr::Function { name, args, .. } => {
+    crate::parser::visit::any_expr(expr, |expr| match expr {
+        Expr::Function { name, .. } => {
             crate::engine::http::is_function(name)
                 || crate::engine::expr::function_has_external_effect(name)
                 || matches!(
@@ -4980,83 +5080,17 @@ fn expr_has_observable_side_effect(expr: &Expr) -> bool {
                         | "RELEASE_ALL_LOCKS"
                         | "LOAD_FILE"
                 )
-                || args.iter().any(expr_has_observable_side_effect)
         }
-        Expr::Unary { expr, .. }
-        | Expr::IsNull(expr)
-        | Expr::IsNotNull(expr)
-        | Expr::GroupKeyRef { expr, .. } => expr_has_observable_side_effect(expr),
-        Expr::Binary { left, right, .. }
-        | Expr::Like {
-            expr: left,
-            pattern: right,
+        // Stop before entering another query block.
+        Expr::Subquery(_)
+        | Expr::Exists { .. }
+        | Expr::InSubquery { .. }
+        | Expr::QuantifiedComparison {
+            right: QuantifiedComparisonRight::Subquery(_),
             ..
-        } => expr_has_observable_side_effect(left) || expr_has_observable_side_effect(right),
-        Expr::InList { expr, list, .. } => {
-            expr_has_observable_side_effect(expr)
-                || list.iter().any(expr_has_observable_side_effect)
-        }
-        Expr::Between {
-            expr, low, high, ..
-        } => {
-            expr_has_observable_side_effect(expr)
-                || expr_has_observable_side_effect(low)
-                || expr_has_observable_side_effect(high)
-        }
-        Expr::Case {
-            operand,
-            conditions,
-            results,
-            else_result,
-        } => {
-            operand
-                .as_deref()
-                .is_some_and(expr_has_observable_side_effect)
-                || conditions.iter().any(expr_has_observable_side_effect)
-                || results.iter().any(expr_has_observable_side_effect)
-                || else_result
-                    .as_deref()
-                    .is_some_and(expr_has_observable_side_effect)
-        }
-        Expr::Tuple(items) => items.iter().any(expr_has_observable_side_effect),
-        Expr::QuantifiedComparison { left, right, .. } => {
-            expr_has_observable_side_effect(left)
-                || match right {
-                    QuantifiedComparisonRight::List(items) => {
-                        items.iter().any(expr_has_observable_side_effect)
-                    }
-                    QuantifiedComparisonRight::Subquery(_) => true,
-                }
-        }
-        Expr::WindowFunction { args, spec, .. } => {
-            let crate::parser::WindowSpec {
-                partition_by,
-                order_by,
-                frame,
-                ..
-            } = spec.as_ref();
-
-            args.iter()
-                .chain(partition_by)
-                .any(expr_has_observable_side_effect)
-                || order_by
-                    .iter()
-                    .any(|item| expr_has_observable_side_effect(&item.expr))
-                || frame.as_ref().is_some_and(|frame| {
-                    [&frame.start, &frame.end]
-                        .into_iter()
-                        .any(|bound| match bound {
-                            crate::parser::WindowFrameBound::Preceding(expr)
-                            | crate::parser::WindowFrameBound::Following(expr) => {
-                                expr_has_observable_side_effect(expr)
-                            }
-                            _ => false,
-                        })
-                })
-        }
-        Expr::Subquery(_) | Expr::Exists { .. } | Expr::InSubquery { .. } => true,
+        } => true,
         _ => false,
-    }
+    })
 }
 
 fn select_item_has_window(item: &SelectItem) -> bool {
@@ -5064,46 +5098,12 @@ fn select_item_has_window(item: &SelectItem) -> bool {
 }
 
 pub(super) fn expr_has_window(expr: &Expr) -> bool {
-    match expr {
-        Expr::WindowFunction { .. } => true,
-        Expr::Unary { expr, .. } | Expr::IsNull(expr) | Expr::IsNotNull(expr) => {
-            expr_has_window(expr)
-        }
-        Expr::Binary { left, right, .. } => expr_has_window(left) || expr_has_window(right),
-        Expr::InList { expr, list, .. } => {
-            expr_has_window(expr) || list.iter().any(expr_has_window)
-        }
-        Expr::QuantifiedComparison { left, right, .. } => {
-            expr_has_window(left)
-                || match right {
-                    QuantifiedComparisonRight::Subquery(subquery) => select_has_window(subquery),
-                    QuantifiedComparisonRight::List(list) => list.iter().any(expr_has_window),
-                }
-        }
-        Expr::Between {
-            expr, low, high, ..
-        } => expr_has_window(expr) || expr_has_window(low) || expr_has_window(high),
-        Expr::Function { args, .. } => args.iter().any(expr_has_window),
-        Expr::Like { expr, pattern, .. } => expr_has_window(expr) || expr_has_window(pattern),
-        Expr::Case {
-            operand,
-            conditions,
-            results,
-            else_result,
-        } => {
-            operand.as_ref().is_some_and(|expr| expr_has_window(expr))
-                || conditions.iter().any(expr_has_window)
-                || results.iter().any(expr_has_window)
-                || else_result
-                    .as_ref()
-                    .is_some_and(|expr| expr_has_window(expr))
-        }
-        Expr::InSubquery { expr, subquery, .. } => {
-            expr_has_window(expr) || select_has_window(subquery)
-        }
-        Expr::Subquery(subquery) | Expr::Exists { subquery, .. } => select_has_window(subquery),
-        _ => false,
-    }
+    crate::parser::visit::any_expr_or_subquery(
+        expr,
+        |node| matches!(node, Expr::WindowFunction { .. }),
+        crate::parser::visit::scalar_query_operand_children,
+        select_has_window,
+    )
 }
 
 fn select_has_window(select: &Select) -> bool {
@@ -5231,6 +5231,7 @@ fn walk_plan_tables<F: FnMut(&PlanTable)>(plan: &PhysicalPlan, f: &mut F) {
         | PhysicalPlan::ParallelSampleScan { table, .. }
         | PhysicalPlan::ZoneMapScan { table, .. }
         | PhysicalPlan::IndexLookup { table, .. }
+        | PhysicalPlan::IndexMerge { table, .. }
         | PhysicalPlan::IndexMultiLookup { table, .. }
         | PhysicalPlan::IndexRangeScan { table, .. }
         | PhysicalPlan::IndexFastScan { table, .. }
@@ -5385,6 +5386,109 @@ fn validate_prepared_dml_names(
     planner::validate_select_column_references(db, &query)
 }
 
+/// The PREPARE caller has already validated names (including nested scopes)
+/// and static collations. Plain inner joins do not change the nullability or
+/// type of a source column. Describe their inputs directly without inventing
+/// CTE identities, cloning the whole query and costing a physical join.
+fn describe_prepared_join(db: &Database, stmt: &Select) -> Result<Option<Vec<Column>>, QueryError> {
+    use crate::parser::JoinType;
+    if !stmt.joins.iter().any(|join| join.derived.is_some())
+        || stmt.from.len() != 1
+        || stmt.derived.is_some()
+        || stmt.values.is_some()
+        || stmt.json_table.is_some()
+        || stmt.rls_security_context.is_some()
+        || stmt.rls_expression_settings.is_some()
+        || stmt.merged_output.is_some()
+        || stmt.inlined_cte
+        || stmt.no_merge
+        || stmt.straight_join
+        || stmt.distinct
+        || stmt.for_update
+        || stmt.lock_clause.is_some()
+        || !stmt.query_hints.is_empty()
+        || !stmt.hint_warnings.is_empty()
+        || stmt.limit.is_some()
+        || stmt.offset.is_some()
+        || !stmt.group_by.is_empty()
+        || !stmt.grouping_sets.is_empty()
+        || stmt.group_by_modifier != crate::parser::GroupByModifier::None
+        || stmt.having.is_some()
+        || !stmt.named_windows.is_empty()
+        || !stmt.order_by.is_empty()
+        || stmt.joins.iter().any(|j| {
+            !matches!(j.join_type, JoinType::Inner | JoinType::Cross)
+                || j.natural
+                || j.lateral
+                || j.straight
+                || !j.using_columns.is_empty()
+        })
+        || !stmt.projection.iter().all(|item| match item {
+            SelectItem::Expr {
+                expr: Expr::Identifier(name),
+                ..
+            } => !name.eq_ignore_ascii_case("rowid"),
+            SelectItem::Expr {
+                expr: Expr::CompoundIdentifier(parts),
+                ..
+            } => parts
+                .last()
+                .is_some_and(|n| !n.eq_ignore_ascii_case("rowid")),
+            SelectItem::QualifiedWildcard(_) | SelectItem::Wildcard => true,
+            _ => false,
+        })
+        || planner::shared_alias::has_collision(stmt)
+    {
+        return Ok(None);
+    }
+    let inputs = std::iter::once((&stmt.from[0], None))
+        .chain(stmt.joins.iter().map(|j| (&j.table, j.derived.as_ref())));
+    let mut sources = Vec::with_capacity(1 + stmt.joins.len());
+    for (source, derived) in inputs {
+        if source.name == "$nested_join_preserve"
+            || source.has_table_function()
+            || source.system_time.is_some()
+            || source.sample.is_some()
+            || !source.index_hints.is_empty()
+            || !source.partitions.is_empty()
+        {
+            return Ok(None);
+        }
+        let schema = if derived.is_some() {
+            None
+        } else {
+            if is_system_table_query(&source.name) || super::cte::lookup_cte(&source.name).is_some()
+            {
+                return Ok(None);
+            }
+            let table = db.table(&source.name)?;
+            if table.system || table.row_security.enabled {
+                return Ok(None);
+            }
+            Some(table)
+        };
+        sources.push((source, derived, schema));
+    }
+
+    let mut fields = Vec::new();
+    for (source, derived, schema) in sources {
+        if let Some(query) = derived {
+            let mut columns = describe_subquery_columns(db, query)?;
+            publish_derived_columns(source, query, &stmt.query_hints, &mut columns)?;
+            let alias = source.alias.as_deref().unwrap_or(&source.name);
+            fields.extend(
+                columns
+                    .iter()
+                    .map(|c| join_source_column_meta(c, &source.name, &source.name, alias)),
+            );
+        } else if let Some(schema) = schema {
+            let table = planner::PlanTable::new(schema.id, schema, source.alias.clone());
+            plan::push_table_fields(&mut fields, &table, None);
+        }
+    }
+    plan::empty_result_columns_from_fields(stmt, fields).map(Some)
+}
+
 pub(super) fn describe_statement_columns<'q>(
     db: &Database,
     session: &SessionContext,
@@ -5416,6 +5520,9 @@ pub(super) fn describe_statement_columns<'q>(
                         crate::engine::expr::validate_expr_collations(expr, &table)
                     })?;
                 }
+            }
+            if let Some(columns) = describe_prepared_join(db, stmt)? {
+                return Ok(columns);
             }
             describe_select_columns(db, stmt)
         }
@@ -5745,6 +5852,17 @@ pub(crate) fn describe_select_columns(
     db: &Database,
     stmt: &Select,
 ) -> Result<Vec<Column>, QueryError> {
+    if planner::shared_alias::has_collision(stmt) {
+        let mut bound = stmt.clone();
+        let aliases = planner::shared_alias::bind(db, &mut bound)?;
+        let mut columns = describe_distinct_sources(db, &bound)?;
+        planner::shared_alias::publish(&mut columns, &aliases);
+        return Ok(columns);
+    }
+    describe_distinct_sources(db, stmt)
+}
+
+fn describe_distinct_sources(db: &Database, stmt: &Select) -> Result<Vec<Column>, QueryError> {
     // USING/NATURAL publish merged columns. Bind that projection before any
     // metadata-only shortcut concatenates the independent source fields.
     if planner::select_has_join_using_natural(stmt) {
@@ -5775,8 +5893,7 @@ fn describe_bound_select_columns(db: &Database, stmt: &Select) -> Result<Vec<Col
         return describe_values_select_columns(stmt);
     }
     if let Some(source) = &stmt.json_table {
-        validate_json_table_paths(&source.path, &source.columns)?;
-        return Ok(json_table_columns(source));
+        return json_table_columns(source);
     }
     if stmt
         .from
@@ -5798,10 +5915,7 @@ fn describe_bound_select_columns(db: &Database, stmt: &Select) -> Result<Vec<Col
         let mut stubs = std::collections::HashMap::new();
         let mut describe_source = |table: &mut TableRef, subquery: &SubQuery| {
             let mut columns = describe_subquery_columns(db, subquery)?;
-            crate::planner::apply_derived_column_aliases(
-                table,
-                columns.iter_mut().map(|column| &mut column.name),
-            )?;
+            publish_derived_columns(table, subquery, &stmt.query_hints, &mut columns)?;
             let key = super::cte::next_inline_derived_name();
             table.alias.get_or_insert_with(|| table.name.clone());
             table.name = key.clone();
@@ -5852,10 +5966,7 @@ fn describe_bound_select_columns(db: &Database, stmt: &Select) -> Result<Vec<Col
                     }
                 })?;
                 let mut columns = columns;
-                crate::planner::apply_derived_column_aliases(
-                    &join.table,
-                    columns.iter_mut().map(|c| &mut c.name),
-                )?;
+                publish_derived_columns(&join.table, &subquery, &stmt.query_hints, &mut columns)?;
                 let key = super::cte::next_inline_derived_name();
                 join.table
                     .alias
@@ -5889,10 +6000,7 @@ fn describe_bound_select_columns(db: &Database, stmt: &Select) -> Result<Vec<Col
             generate_series: None,
             graph_table: None,
         });
-        crate::planner::apply_derived_column_aliases(
-            &table_ref,
-            inner_columns.iter_mut().map(|column| &mut column.name),
-        )?;
+        publish_derived_columns(&table_ref, derived, &stmt.query_hints, &mut inner_columns)?;
         let plan = PhysicalPlan::CteScan {
             name: table_ref.name.clone(),
             alias: table_ref.alias.clone(),
@@ -5974,42 +6082,92 @@ fn describe_bound_select_columns(db: &Database, stmt: &Select) -> Result<Vec<Col
         let alias = stmt.from.first().and_then(|source| source.alias.as_deref());
         return single_table_result_columns(stmt, &table, alias);
     }
-    // PREPARE needs binding and wire types, but no join-order search, index
-    // costing or runtime topology. Plain inner joins expose the concatenated
-    // base-table fields regardless of their eventual physical order.
+    // A plain join's output can be bound in FROM order. Include the
+    // metadata-only CTEs installed above for derived sources. Null extension
+    // depends on the logical join, never on its cost or choice of build side.
     if stmt.group_by_modifier == crate::parser::GroupByModifier::None
         && stmt.grouping_sets.is_empty()
         && stmt.named_windows.is_empty()
         && stmt.joins.iter().all(|join| {
             matches!(
                 join.join_type,
-                crate::parser::JoinType::Inner | crate::parser::JoinType::Cross
+                crate::parser::JoinType::Inner
+                    | crate::parser::JoinType::Cross
+                    | crate::parser::JoinType::Left
             ) && join.derived.is_none()
                 && !join.lateral
                 && !join.natural
                 && join.using_columns.is_empty()
         })
     {
-        let sources = stmt
-            .from
+        // A correlated expression can depend on the physical binder's
+        // enclosing scope. Keep that path for CTE and outer joins.
+        let plain_scope = || {
+            stmt.group_by.is_empty()
+                && stmt.having.is_none()
+                && stmt.rls_expression_settings.is_none()
+                && stmt.rls_security_context.is_none()
+                && stmt.query_hints.is_empty()
+                && stmt.hint_warnings.is_empty()
+                && stmt
+                    .order_by
+                    .iter()
+                    .all(|o| matches!(o.expr, Expr::Identifier(_) | Expr::CompoundIdentifier(_)))
+                && !crate::parser::visit::select_body_contains_subquery(stmt)
+                && !crate::engine::executor::dispatch::select_has_window_functions(stmt)
+        };
+        let has_left = stmt
+            .joins
             .iter()
-            .take(1)
-            .chain(stmt.joins.iter().map(|join| &join.table));
+            .any(|j| j.join_type == crate::parser::JoinType::Left);
+        let has_cte = || {
+            stmt.from
+                .iter()
+                .chain(stmt.joins.iter().map(|j| &j.table))
+                .any(|t| super::cte::has_cte(&t.name))
+        };
+        if (has_left || has_cte()) && !plain_scope() {
+            let planned = planner::plan_select(db, stmt)?;
+            return empty_result_columns(stmt, &planned.physical);
+        }
+        // A null-rejecting WHERE can turn a LEFT join into an INNER
+        // join. Use the planner's own simplification before clearing
+        // NOT_NULL, including its session switch and collation rewrites.
+        let normalized = (has_left && stmt.selection.is_some()).then(|| {
+            let mut bound = stmt.clone();
+            planner::rewrite_enum_set_numeric_semantics(db, &mut bound);
+            planner::normalize_select_predicates(db, &mut bound);
+            bound
+        });
+        let input = normalized.as_ref().unwrap_or(stmt);
+        let sources = input.from.iter().take(1).map(|table| (table, None)).chain(
+            input
+                .joins
+                .iter()
+                .map(|join| (&join.table, Some(&join.join_type))),
+        );
         let mut fields = Vec::new();
         let mut supported = true;
-        for source in sources {
+        for (source, join_type) in sources {
             if source.system_time.is_some()
                 || source.has_table_function()
-                || crate::engine::executor::cte::lookup_cte(&source.name).is_some()
                 || is_system_table_query(&source.name)
             {
                 supported = false;
                 break;
             }
-            let schema = db.table(&source.name)?;
-            let table = crate::planner::PlanTable::new(schema.id, schema, source.alias.clone());
-            for position in 0..table.schema.columns.len() {
-                plan::push_table_fields(&mut fields, &table, Some(std::slice::from_ref(&position)));
+            let start = fields.len();
+            if let Some(scan) = planner::try_plan_cte_scan(source) {
+                plan::collect_plan_fields(&scan, &mut fields);
+            } else {
+                let schema = db.table(&source.name)?;
+                let table = crate::planner::PlanTable::new(schema.id, schema, source.alias.clone());
+                // Use the scan's logical order and exclude dropped slots.
+                // Invisible fields remain addressable by explicit name.
+                plan::push_table_fields(&mut fields, &table, None);
+            }
+            if let Some(kind) = join_type {
+                plan::mark_outer_join_fields(&mut fields, start, kind);
             }
         }
         if supported {
@@ -6041,8 +6199,11 @@ fn describe_nested_join_columns(db: &Database, stmt: &Select) -> Result<Vec<Colu
                 },
             )?
         };
-        if derived.is_some() {
-            planner::apply_derived_column_aliases(table, columns.iter_mut().map(|c| &mut c.name))?;
+        if let Some(sub) = derived {
+            if table.name == "$nested_join_preserve" {
+                planner::shared_alias::restore_join_leaves(db, sub, &mut columns)?;
+            }
+            publish_derived_columns(table, sub, &[], &mut columns)?;
         }
         let bare_table = table.name.rsplit('.').next().unwrap_or(&table.name);
         let alias = table.alias.as_deref().unwrap_or(bare_table);
@@ -6229,10 +6390,21 @@ pub(crate) fn validate_json_table_paths(
     Ok(())
 }
 
-pub(crate) fn json_table_columns(source: &JsonTableSource) -> Vec<Column> {
+pub(crate) fn json_table_columns(source: &JsonTableSource) -> Result<Vec<Column>, QueryError> {
+    validate_json_table_paths(&source.path, &source.columns)?;
     let mut columns = Vec::new();
     push_json_table_columns(&source.columns, &mut columns);
-    columns
+    let mut seen = std::collections::HashSet::new();
+    if let Some(duplicate) = columns
+        .iter()
+        .find(|column| !seen.insert(column.name.to_ascii_lowercase()))
+    {
+        return Err(error(
+            crate::error::catalog::ER_DUP_FIELDNAME,
+            format!("Duplicate column name '{}'", duplicate.name),
+        ));
+    }
+    Ok(columns)
 }
 
 fn push_json_table_columns(columns: &[JsonTableColumnDef], out: &mut Vec<Column>) {
@@ -6307,36 +6479,40 @@ pub(super) fn json_table_doc_arg(value: &Value) -> Result<Vec<u8>, QueryError> {
 
 // All matches are ranges into the same immutable binary document. Keep one
 // parent per active NESTED PATH, never a queue of all its expanded rows.
-struct JsonTableRows<'a> {
+struct JsonTableRows {
     doc: Vec<u8>,
-    level: JsonTableLevel<'a>,
+    level: JsonTableLevel,
     _charge: super::mem_budget::ScopedCharge,
 }
 
-type JsonNested<'a> = (usize, usize, &'a str, &'a [JsonTableColumnDef]);
+// Index into the immutable definition, output offset and width. Keeping
+// indices lets a result cursor own both the schema and a suspended document.
+type JsonNested = (usize, usize, usize);
 
-struct JsonTableLevel<'a> {
-    columns: &'a [JsonTableColumnDef],
+struct JsonTableLevel {
     matches: std::vec::IntoIter<std::ops::Range<usize>>,
     // A wildcard over an array can stream without retaining one range per row.
     payload: std::ops::Range<usize>,
     ordinal: u64,
-    parent: Option<JsonTableParent<'a>>,
+    parent: Option<JsonTableParent>,
     _charge: super::mem_budget::ScopedCharge,
 }
 
-struct JsonTableParent<'a> {
+struct JsonTableParent {
     context: std::ops::Range<usize>,
     base: Vec<Value>,
-    nested: std::vec::IntoIter<JsonNested<'a>>,
-    child: Option<(usize, usize, Box<JsonTableLevel<'a>>)>,
+    nested: std::vec::IntoIter<JsonNested>,
+    child: Option<(JsonNested, Box<JsonTableLevel>)>,
     matched: bool,
     _charge: super::mem_budget::ScopedCharge,
 }
 
-impl<'a> JsonTableRows<'a> {
-    fn new(source: &'a crate::parser::JsonTableSource) -> Result<Self, QueryError> {
-        let value = crate::engine::expr::eval_const(&source.expr)?;
+impl JsonTableRows {
+    fn new(source: &crate::parser::JsonTableSource) -> Result<Self, QueryError> {
+        Self::from_value(source, crate::engine::expr::eval_const(&source.expr)?)
+    }
+
+    fn from_value(source: &JsonTableSource, value: Value) -> Result<Self, QueryError> {
         let doc = match value {
             Value::Null => Vec::new(),
             Value::Json(bytes) => bytes,
@@ -6344,7 +6520,7 @@ impl<'a> JsonTableRows<'a> {
         };
         let mut charge = super::mem_budget::ScopedCharge::new(0);
         charge.add_non_spillable(doc.capacity())?;
-        let level = JsonTableLevel::new(&doc, 0..doc.len(), &source.path, &source.columns)?;
+        let level = JsonTableLevel::new(&doc, 0..doc.len(), &source.path)?;
         Ok(Self {
             doc,
             level,
@@ -6352,18 +6528,13 @@ impl<'a> JsonTableRows<'a> {
         })
     }
 
-    fn next(&mut self) -> Result<Option<Vec<Value>>, QueryError> {
-        self.level.next(&self.doc)
+    fn next(&mut self, source: &JsonTableSource) -> Result<Option<Vec<Value>>, QueryError> {
+        self.level.next(&self.doc, &source.columns)
     }
 }
 
-impl<'a> JsonTableLevel<'a> {
-    fn new(
-        doc: &[u8],
-        context: std::ops::Range<usize>,
-        path: &str,
-        columns: &'a [JsonTableColumnDef],
-    ) -> Result<Self, QueryError> {
+impl JsonTableLevel {
+    fn new(doc: &[u8], context: std::ops::Range<usize>, path: &str) -> Result<Self, QueryError> {
         let mut charge = super::mem_budget::ScopedCharge::new(0);
         let mut payload = 0..0;
         let matches = if doc.is_empty() {
@@ -6393,7 +6564,6 @@ impl<'a> JsonTableLevel<'a> {
             }
         };
         Ok(Self {
-            columns,
             payload,
             matches: matches.into_iter(),
             ordinal: 0,
@@ -6402,7 +6572,11 @@ impl<'a> JsonTableLevel<'a> {
         })
     }
 
-    fn next(&mut self, doc: &[u8]) -> Result<Option<Vec<Value>>, QueryError> {
+    fn next(
+        &mut self,
+        doc: &[u8],
+        columns: &[JsonTableColumnDef],
+    ) -> Result<Option<Vec<Value>>, QueryError> {
         loop {
             crate::engine::cancel::check_cancelled()?;
             if self.parent.is_none() {
@@ -6417,8 +6591,7 @@ impl<'a> JsonTableLevel<'a> {
                     return Ok(None);
                 };
                 self.ordinal += 1;
-                let (base, nested) =
-                    json_table_base(&doc[context.clone()], self.columns, self.ordinal)?;
+                let (base, nested) = json_table_base(&doc[context.clone()], columns, self.ordinal)?;
                 if nested.is_empty() {
                     return Ok(Some(base));
                 }
@@ -6441,8 +6614,15 @@ impl<'a> JsonTableLevel<'a> {
             }
             let parent = self.parent.as_mut().expect("active JSON_TABLE parent");
             // Sibling paths are a union. Inactive sibling fields stay NULL.
-            if let Some((offset, width, child)) = &mut parent.child {
-                if let Some(row) = child.next(doc)? {
+            if let Some(((index, offset, width), child)) = &mut parent.child {
+                let JsonTableColumnDef::Nested {
+                    columns: child_columns,
+                    ..
+                } = &columns[*index]
+                else {
+                    unreachable!("nested column definition")
+                };
+                if let Some(row) = child.next(doc, child_columns)? {
                     debug_assert_eq!(row.len(), *width);
                     parent.matched = true;
                     let mut output = parent.base.clone();
@@ -6453,9 +6633,12 @@ impl<'a> JsonTableLevel<'a> {
                 }
                 parent.child = None;
             }
-            if let Some((offset, width, path, columns)) = parent.nested.next() {
-                let level = Self::new(doc, parent.context.clone(), path, columns)?;
-                parent.child = Some((offset, width, Box::new(level)));
+            if let Some(nested) = parent.nested.next() {
+                let JsonTableColumnDef::Nested { path, .. } = &columns[nested.0] else {
+                    unreachable!("nested column definition")
+                };
+                let level = Self::new(doc, parent.context.clone(), path)?;
+                parent.child = Some((nested, Box::new(level)));
                 continue;
             }
             let parent = self.parent.take().expect("exhausted JSON_TABLE parent");
@@ -6466,15 +6649,15 @@ impl<'a> JsonTableLevel<'a> {
     }
 }
 
-fn json_table_base<'a>(
+fn json_table_base(
     context: &[u8],
-    columns: &'a [JsonTableColumnDef],
+    columns: &[JsonTableColumnDef],
     ordinality: u64,
-) -> Result<(Vec<Value>, Vec<JsonNested<'a>>), QueryError> {
+) -> Result<(Vec<Value>, Vec<JsonNested>), QueryError> {
     let total_width = columns.iter().map(json_table_column_width).sum();
     let mut base = Vec::with_capacity(total_width);
     let mut nested = Vec::new();
-    for column in columns {
+    for (index, column) in columns.iter().enumerate() {
         match column {
             JsonTableColumnDef::Ordinality { .. } => {
                 base.push(Value::UInt(ordinality));
@@ -6494,13 +6677,13 @@ fn json_table_base<'a>(
                 base.push(value);
             }
             JsonTableColumnDef::Nested {
-                path,
                 columns: nested_columns,
+                ..
             } => {
                 let offset = base.len();
                 let width: usize = nested_columns.iter().map(json_table_column_width).sum();
                 base.resize(offset + width, Value::Null);
-                nested.push((offset, width, path.as_str(), nested_columns.as_slice()));
+                nested.push((index, offset, width));
             }
         }
     }
@@ -6527,13 +6710,27 @@ fn json_table_column_value(
 ) -> Result<Value, QueryError> {
     let path = crate::engine::func_cache::cached_json_path(path)?;
     let root = crate::engine::json::JsonbRef::new(context)?;
-    let matches = if !exists && matches!(data_type, crate::parser::DataType::Json) {
-        path.eval(root)?
+    let first = if !path.has_wildcard {
+        path.eval_one(root)
     } else {
-        path.first_matches(root, if exists { 1 } else { 2 })?
+        let json = !exists && matches!(data_type, crate::parser::DataType::Json);
+        let matches = if json {
+            path.eval(root)?
+        } else {
+            path.first_matches(root, if exists { 1 } else { 2 })?
+        };
+        if matches.len() > 1 {
+            if json {
+                let mut out = Vec::new();
+                crate::engine::json::append_borrowed_array(&matches, &mut out)?;
+                return crate::engine::expr::checked_json_value(out);
+            }
+            return json_table_on_response(on_error, data_type, unsigned, false, None);
+        }
+        matches.first().copied()
     };
     if exists {
-        let present = i64::from(!matches.is_empty());
+        let present = i64::from(first.is_some());
         return match data_type {
             crate::parser::DataType::Char(_) | crate::parser::DataType::VarChar(_) => {
                 Ok(Value::String(present.to_string()))
@@ -6544,21 +6741,13 @@ fn json_table_column_value(
             _ => Ok(Value::Int(present)),
         };
     }
-    let Some(first) = matches.first() else {
+    let Some(first) = first else {
         return json_table_on_response(on_empty, data_type, unsigned, true, None);
     };
-    if matches.len() != 1 {
-        if matches!(data_type, crate::parser::DataType::Json) {
-            let mut out = Vec::new();
-            crate::engine::json::append_borrowed_array(&matches, &mut out)?;
-            return crate::engine::expr::checked_json_value(out);
-        }
-        return json_table_on_response(on_error, data_type, unsigned, false, None);
-    }
     if first.is_null() {
         return Ok(Value::Null);
     }
-    match json_table_jsonb_to_value(first.as_bytes(), data_type, unsigned) {
+    match json_table_jsonb_to_value(first, data_type, unsigned) {
         Ok(value) => Ok(value),
         Err(conversion_error) => {
             json_table_on_response(on_error, data_type, unsigned, false, Some(conversion_error))
@@ -6616,7 +6805,11 @@ fn json_table_on_response(
                 node.write_text(&mut text);
                 jsonb = crate::engine::expr::value_to_jsonb_typed(&Value::String(text), false);
             }
-            json_table_jsonb_to_value(&jsonb, data_type, unsigned)
+            json_table_jsonb_to_value(
+                crate::engine::json::JsonbRef::new(&jsonb)?,
+                data_type,
+                unsigned,
+            )
         }
         JsonTableOnResponse::Error => Err(if let Some(err) = conversion_error {
             err
@@ -6631,13 +6824,13 @@ fn json_table_on_response(
 }
 
 fn json_table_jsonb_to_value(
-    jsonb: &[u8],
+    node: crate::engine::json::JsonbRef<'_>,
     data_type: &crate::parser::DataType,
     unsigned: bool,
 ) -> Result<Value, QueryError> {
-    use crate::engine::json::{JsonType, JsonbRef};
+    use crate::engine::json::JsonType;
     use crate::parser::DataType;
-    let node = JsonbRef::new(jsonb)?;
+    let jsonb = node.as_bytes();
     if matches!(data_type, DataType::Json) {
         return Ok(Value::Json(jsonb.to_vec()));
     }
@@ -6686,11 +6879,7 @@ fn json_table_jsonb_to_value(
         }
         JsonType::Boolean => Value::Int(i64::from(node.as_bool().unwrap_or(false))),
         JsonType::Integer => Value::Int(node.as_i64().unwrap_or_default()),
-        JsonType::UnsignedInteger => Value::UInt(
-            node.number_text()
-                .and_then(|value| value.parse().ok())
-                .unwrap_or_default(),
-        ),
+        JsonType::UnsignedInteger => Value::UInt(node.as_u64().unwrap_or_default()),
         JsonType::Double => Value::Double(node.as_f64().unwrap_or_default()),
         JsonType::Decimal => Value::Decimal(node.number_text().unwrap_or_default()),
         JsonType::String
@@ -6772,8 +6961,11 @@ fn json_table_jsonb_to_value(
             crate::engine::expr::cast_value_to_datetime(&scalar, *fsp),
         ),
         DataType::Char(length) | DataType::VarChar(length) => {
-            let text = crate::engine::expr::string_value(&scalar);
-            if length.is_some_and(|length| text.chars().count() > length) {
+            let text = match scalar {
+                Value::String(text) => text,
+                _ => crate::engine::expr::string_value(&scalar),
+            };
+            if length.is_some_and(|length| text.len() > length && text.chars().count() > length) {
                 return Err(crate::error::catalog::ER_JT_VALUE_OUT_OF_RANGE
                     .error("JSON_TABLE string exceeds its declared length"));
             }
@@ -6847,7 +7039,23 @@ fn json_table_integer_to_value(
         DataType::BigInt => (i64::MIN, u64::MAX),
         _ => unreachable!("non-integer JSON_TABLE type"),
     };
-    if let Some((magnitude, scale)) =
+    let signed_max = (unsigned_max / 2) as i64;
+    // JSONB integers are already exact, including the upper half of BIGINT UNSIGNED.
+    let integer = match scalar {
+        Value::Int(n) => Some(i128::from(*n)),
+        Value::UInt(n) => Some(i128::from(*n)),
+        _ => None,
+    };
+    if let Some(n) = integer {
+        let in_range = if unsigned {
+            (0..=i128::from(unsigned_max)).contains(&n)
+        } else {
+            (i128::from(signed_min)..=i128::from(signed_max)).contains(&n)
+        };
+        if !in_range {
+            return Err(json_table_out_of_range());
+        }
+    } else if let Some((magnitude, scale)) =
         crate::util::decimal::parse_exact_decimal_big(&crate::engine::expr::string_value(scalar))
     {
         let rounded = crate::util::decimal::rescale_exact(
@@ -6860,11 +7068,6 @@ fn json_table_integer_to_value(
             rounded >= num_bigint::BigInt::from(0_u8)
                 && rounded <= num_bigint::BigInt::from(unsigned_max)
         } else {
-            let signed_max = if matches!(data_type, DataType::BigInt) {
-                i64::MAX
-            } else {
-                i64::try_from(unsigned_max / 2).unwrap_or(i64::MAX)
-            };
             rounded >= num_bigint::BigInt::from(signed_min)
                 && rounded <= num_bigint::BigInt::from(signed_max)
         };
@@ -6880,8 +7083,25 @@ fn json_table_decimal_to_value(
     precision: u8,
     scale: u8,
 ) -> Result<Value, QueryError> {
+    use crate::util::decimal as dk;
     let text = crate::engine::expr::string_value(scalar);
-    if let Some((magnitude, source_scale)) = crate::util::decimal::parse_exact_decimal_big(&text) {
+    // Clean numbers use the same exact rounding as CAST. Reject overflow
+    // *after* rounding so ON ERROR still handles a carry into the next digit.
+    if matches!(
+        scalar,
+        Value::Int(_) | Value::UInt(_) | Value::Decimal(_) | Value::String(_)
+    ) || matches!(scalar, Value::Double(n) if n.is_finite() && n.to_string() == text)
+    {
+        if let Some(mag) = dk::parse_exact_decimal_str(&text)
+            .and_then(|(mag, from)| dk::rescale_round_i128(mag, from, scale))
+        {
+            if dk::clamp_to_precision(mag, precision).1 {
+                return Err(json_table_out_of_range());
+            }
+            return Ok(crate::engine::expr::make_exact_decimal_value(mag, scale));
+        }
+    }
+    if let Some((magnitude, source_scale)) = dk::parse_exact_decimal_big(&text) {
         let rounded = crate::util::decimal::rescale_exact(
             crate::util::decimal::ExactDecimal::from_big(magnitude, source_scale),
             scale,
@@ -6941,21 +7161,61 @@ fn bridge_join_derived_to_ctes(
     mut stmt: Select,
     registry: &SessionRegistry,
 ) -> Result<QueryResponse, QueryError> {
+    // Materializing a child must not consume the outer block's cache key.
+    // Keep the collected view dependencies when resuming the parent.
+    let parent = crate::engine::cache::take_query_hint();
     let mut additional = std::collections::HashMap::new();
-    for join in stmt.joins.iter_mut() {
+    // Only an already materialized, unspilled driver proves emptiness.
+    // Keep planning the full join (including aggregate and metadata binding).
+    let empty_driver = stmt.from.len() == 1
+        && stmt.joins.iter().all(|j| {
+            matches!(
+                j.join_type,
+                crate::parser::JoinType::Inner | crate::parser::JoinType::Left
+            )
+        })
+        && super::cte::lookup_cte(&stmt.from[0].name)
+            .is_some_and(|r| r.spill.is_none() && r.store.nrows() == 0);
+    for (ordinal, join) in stmt.joins.iter_mut().enumerate() {
         let Some(derived) = join.derived.take() else {
             continue;
         };
-        let mut inner = crate::engine::executor::dispatch::execute_subquery_response(
-            db, txn, &derived, registry,
-        )?;
-        rename_derived_response(&join.table, &mut inner)?;
+        let execute = || {
+            crate::engine::executor::dispatch::execute_subquery_response(
+                db, txn, &derived, registry,
+            )
+        };
+        let simple = derived.as_select().is_some_and(|child| {
+            child.derived.is_none()
+                && child.joins.is_empty()
+                && child.from.len() == 1
+                && !crate::engine::executor::dispatch::select_has_window_functions(child)
+        });
+        let deferred = derived.as_select().filter(|s| {
+            empty_driver && crate::planner_decorrelate::derived::can_skip_producer(db, s)
+        });
+        let mut result = if let Some(child) = deferred {
+            prepare_select_for_planning(db, &mut child.clone())?;
+            let mut columns = describe_subquery_columns(db, &derived)?;
+            publish_derived_columns(&join.table, &derived, &stmt.query_hints, &mut columns)?;
+            crate::engine::api::CteResult::materialized(columns, Vec::new())
+        } else {
+            let mut inner = if let Some(parent) = parent.as_ref().filter(|_| simple) {
+                let mut hint = parent.clone();
+                hint.normalized_sql =
+                    Arc::from(format!("{}:join-derived:{ordinal}", parent.normalized_sql));
+                crate::engine::cache::with_resumed_query_hint(hint, execute)?
+            } else {
+                execute()?
+            };
+            rename_derived_response(&join.table, &derived, &stmt.query_hints, &mut inner)?;
+            materialize_response_with_spill(inner, db.data_dir().to_path_buf())?
+        };
         let alias = join
             .table
             .alias
             .clone()
             .unwrap_or_else(|| join.table.name.clone());
-        let mut result = materialize_response_with_spill(inner, db.data_dir().to_path_buf())?;
         if let SubQuery::Select(body) = &derived {
             result.join_keys = planner::derived_join_keys(db, body, result.columns.len());
         }
@@ -6969,7 +7229,15 @@ fn bridge_join_derived_to_ctes(
     }
     // Extend (not replace) the active registry so an enclosing `WITH` stays
     // visible to the re-dispatched body and to sibling join sources.
-    super::cte::with_cte_registry_extended(additional, || execute_select(db, txn, stmt, registry))
+    let execute = || {
+        super::cte::with_cte_registry_extended(additional, || {
+            execute_select(db, txn, stmt, registry)
+        })
+    };
+    match parent {
+        Some(hint) => crate::engine::cache::with_resumed_query_hint(hint, execute),
+        None => execute(),
+    }
 }
 
 /// Materialise independent scalar derived sources concurrently, bounded by
@@ -7066,6 +7334,7 @@ fn try_bridge_scalar_derived_parallel(
     #[derive(Clone)]
     struct Job {
         index: usize,
+        table: Option<TableRef>,
         alias: String,
         derived: crate::parser::SubQuery,
     }
@@ -7083,6 +7352,7 @@ fn try_bridge_scalar_derived_parallel(
         }
         jobs.push(Job {
             index: jobs.len(),
+            table: stmt.from.first().cloned(),
             alias,
             derived,
         });
@@ -7100,6 +7370,7 @@ fn try_bridge_scalar_derived_parallel(
         join.table.alias = Some(alias.clone());
         jobs.push(Job {
             index: jobs.len(),
+            table: Some(join.table.clone()),
             alias,
             derived,
         });
@@ -7135,13 +7406,16 @@ fn try_bridge_scalar_derived_parallel(
                         return Ok(());
                     };
                     let result = context.run(&db, || {
-                        let response =
+                        let mut response =
                             crate::engine::executor::dispatch::execute_subquery_response(
                                 &db,
                                 txn,
                                 &job.derived,
                                 registry,
                             )?;
+                        if let Some(table) = &job.table {
+                            rename_derived_response(table, &job.derived, &[], &mut response)?;
+                        }
                         materialize_response_with_spill(response, db.data_dir().to_path_buf())
                     });
                     match result {
@@ -7288,10 +7562,52 @@ pub(super) fn extract_window_topk_filter(filter: &Expr) -> Option<(String, usize
     }
 }
 
-fn rename_derived_response(
+pub(in crate::engine::executor) fn publish_derived_columns(
     table: &TableRef,
+    query: &SubQuery,
+    hints: &[crate::parser::QueryHint],
+    columns: &mut [Column],
+) -> Result<(), QueryError> {
+    planner::apply_derived_column_aliases(table, columns.iter_mut().map(|c| &mut c.name))?;
+    if table.name == "$nested_join_preserve" {
+        return Ok(());
+    }
+    let inlined = query.as_select().is_some_and(|s| s.inlined_cte);
+    let publish = !table.has_no_merge_hint(hints)
+        && if inlined {
+            query
+                .as_select()
+                .is_some_and(|s| !s.no_merge && planner::derived_mergeable(s))
+        } else {
+            planner::derived_publishes_names(query)
+        };
+    let alias = table.alias.as_ref().unwrap_or(&table.name);
+    for column in columns {
+        if inlined
+            && !matches!(
+                column.column_type,
+                ColumnType::Time | ColumnType::Date | ColumnType::DateTime | ColumnType::Timestamp
+            )
+        {
+            continue;
+        }
+        column
+            .source
+            .publish_derived(alias, Arc::from(column.name.as_str()), publish);
+    }
+    Ok(())
+}
+
+pub(in crate::engine::executor) fn rename_derived_response(
+    table: &TableRef,
+    query: &SubQuery,
+    hints: &[crate::parser::QueryHint],
     response: &mut QueryResponse,
 ) -> Result<(), QueryError> {
+    publish_derived_columns(table, query, hints, derived_response_columns(response)?)
+}
+
+fn derived_response_columns(response: &mut QueryResponse) -> Result<&mut [Column], QueryError> {
     let columns = match response {
         QueryResponse::ResultSet(result) => result.columns.as_mut_slice(),
         QueryResponse::SharedResultSet(result) => Arc::make_mut(&mut result.columns),
@@ -7301,10 +7617,7 @@ fn rename_derived_response(
                 .error("derived query did not return columns"))
         }
     };
-    crate::planner::apply_derived_column_aliases(
-        table,
-        columns.iter_mut().map(|column| &mut column.name),
-    )
+    Ok(columns)
 }
 
 fn cte_lookup_cache_candidate(stmt: &Select) -> bool {
@@ -7327,10 +7640,10 @@ fn cte_lookup_cache_candidate(stmt: &Select) -> bool {
         })
 }
 
-/// Reuse only transparent CTE scans and complete primary-key lookup chains.
-/// Such a graph embeds no CTE values or runtime filters. Every execution
-/// compares the complete materialized descriptors and opens the current store;
-/// ordinary catalog dependencies validate all lookup tables independently.
+/// A transparent CTE scan opens the current store on every execution. Check
+/// the complete descriptor and cardinality before reusing a lookup chain or
+/// an equijoin against a materialized dimension. The other subtree is a
+/// catalog plan with its own normal dependency and access-cost validation.
 fn reusable_cte_lookup_pipeline(plan: &PhysicalPlan) -> bool {
     fn column(expr: &Expr) -> bool {
         matches!(expr, Expr::Identifier(_) | Expr::CompoundIdentifier(_))
@@ -7357,7 +7670,32 @@ fn reusable_cte_lookup_pipeline(plan: &PhysicalPlan) -> bool {
         {
             reusable_cte_lookup_pipeline(input)
         }
-        PhysicalPlan::Sort {
+        PhysicalPlan::HashJoin {
+            left,
+            right,
+            join_type: crate::parser::JoinType::Left,
+            left_keys,
+            right_keys,
+            residual: None,
+            ..
+        } if matches!(right.as_ref(), PhysicalPlan::CteScan { .. })
+            && left_keys.iter().chain(right_keys).all(column)
+            && !plan_contains_cte_scan(left) =>
+        {
+            reusable_cte_lookup_pipeline(right)
+        }
+        PhysicalPlan::Filter {
+            input, predicate, ..
+        } if !crate::parser::visit::value_expr_contains_subquery(predicate) => {
+            reusable_cte_lookup_pipeline(input)
+        }
+        PhysicalPlan::TopK {
+            input,
+            order_by,
+            dedup_projection: None,
+            ..
+        }
+        | PhysicalPlan::Sort {
             input, order_by, ..
         } if order_by.iter().all(|order| column(&order.expr)) => {
             reusable_cte_lookup_pipeline(input)
@@ -7402,15 +7740,12 @@ fn execute_derived_select(
     txn: TxnView,
     mut stmt: Select,
     derived_frequency_spec: Option<DerivedCountFrequencySpec>,
+    page_origin: Option<&SubQuery>,
     registry: &SessionRegistry,
 ) -> Result<QueryResponse, QueryError> {
     let _rrf_window = hybrid::window_for_select(db, &stmt)?;
-    if let Some(mut response) = super::cte::streaming_aggregate::try_execute(db, txn, &stmt)? {
-        // The native relation exposes internal descriptors. Retain the same
-        // protocol metadata as the ordinary derived SELECT boundary.
-        if let QueryResponse::StreamingResultSet(result) = &mut response {
-            result.columns = describe_select_columns(db, &stmt)?;
-        }
+    if let Some(response) = super::cte::streaming_aggregate::try_execute(db, txn, &stmt)? {
+        // The fused producer already bound public names and field attributes.
         return Ok(response);
     }
     let Some(derived) = stmt.derived.take() else {
@@ -7431,9 +7766,25 @@ fn execute_derived_select(
     // regular CteScan leaf and let the common planner execute every outer
     // Filter/Aggregate/Sort/Limit/Projection shape. The former implementation
     // rebuilt all of those operators over a fully materialised Vec<PlanRow>.
-    let child_hint = body_hint.as_ref().filter(|_| matches!(&derived,
-        crate::parser::SubQuery::Select(inner) if inner.derived.is_none() && inner.joins.is_empty()
-            && inner.from.len() == 1 && !crate::engine::executor::dispatch::select_has_window_functions(inner)))
+    // Preserve a distinct cache namespace through a transparent equijoin
+    // of derived inputs, so each producer can reuse its own compiled plan.
+    let child_hint = body_hint
+        .as_ref()
+        .filter(|_| {
+            derived.as_select().is_some_and(|inner| {
+                let leaf = inner.derived.is_none() && inner.joins.is_empty();
+                let join = inner.derived.is_some()
+                    && !inner.joins.is_empty()
+                    && inner
+                        .joins
+                        .iter()
+                        .all(|j| j.derived.is_some() && !j.lateral)
+                    && cte_lookup_cache_candidate(inner);
+                inner.from.len() == 1
+                    && (leaf || join)
+                    && !crate::engine::executor::dispatch::select_has_window_functions(inner)
+            })
+        })
         .map(|hint| {
             let mut child = hint.clone();
             child.normalized_sql = Arc::from(format!("{}:derived", hint.normalized_sql));
@@ -7464,7 +7815,25 @@ fn execute_derived_select(
         None => execute_inner(),
     }?;
     if let Some(table) = stmt.from.first() {
-        rename_derived_response(table, &mut inner_response)?;
+        let columns = derived_response_columns(&mut inner_response)?;
+        if let Some(original) = page_origin.and_then(SubQuery::as_select) {
+            // All retained fields refer directly to the original driver.
+            // Restore its physical alias before publishing the derived name.
+            let source = original
+                .derived
+                .as_ref()
+                .and_then(SubQuery::as_select)
+                .unwrap_or(original);
+            for column in columns.iter_mut() {
+                column.source.table = source.from[0].optimizer_hint_name().to_owned();
+            }
+        }
+        publish_derived_columns(
+            table,
+            page_origin.unwrap_or(&derived),
+            &stmt.query_hints,
+            columns,
+        )?;
     }
     if let Some(spec) = derived_frequency_spec {
         let (columns, mut cursor) =
@@ -7582,6 +7951,11 @@ fn execute_derived_select(
     }
     let mut result = materialize_response_with_spill(inner_response, db.data_dir().to_path_buf())?;
     if !stmt.joins.is_empty() {
+        if let Some(response) =
+            extremum_join::grouped::try_annotate(db, txn, &stmt, &derived, &result)?
+        {
+            return Ok(response);
+        }
         if let SubQuery::Select(body) = &derived {
             result.join_keys = planner::derived_join_keys(db, body, result.columns.len());
         }
@@ -8210,53 +8584,20 @@ pub(crate) fn execute_const_select(
 /// `SELECT (SELECT SUM(x) FROM t)` is a plain scalar-subquery projection, not
 /// an implicit aggregate over the outer empty row.
 pub(super) fn expr_has_toplevel_aggregate(expr: &Expr) -> bool {
-    match expr {
-        Expr::Function { name, args, .. } => {
-            planner::is_aggregate_function(name) || args.iter().any(expr_has_toplevel_aggregate)
-        }
-        Expr::Unary { expr, .. } | Expr::IsNull(expr) | Expr::IsNotNull(expr) => {
-            expr_has_toplevel_aggregate(expr)
-        }
-        Expr::Binary { left, right, .. } => {
-            expr_has_toplevel_aggregate(left) || expr_has_toplevel_aggregate(right)
-        }
-        Expr::InList { expr, list, .. } => {
-            expr_has_toplevel_aggregate(expr) || list.iter().any(expr_has_toplevel_aggregate)
-        }
-        Expr::Tuple(items) => items.iter().any(expr_has_toplevel_aggregate),
-        // Only the left operand belongs to this block; the subquery does not.
-        Expr::Subquery(_) => planner::has_aggregate_expr(expr),
-        Expr::InSubquery { expr, .. } => expr_has_toplevel_aggregate(expr),
-        Expr::QuantifiedComparison { left, .. } => expr_has_toplevel_aggregate(left),
-        Expr::Between {
-            expr, low, high, ..
-        } => {
-            expr_has_toplevel_aggregate(expr)
-                || expr_has_toplevel_aggregate(low)
-                || expr_has_toplevel_aggregate(high)
-        }
-        Expr::Like { expr, pattern, .. } => {
-            expr_has_toplevel_aggregate(expr) || expr_has_toplevel_aggregate(pattern)
-        }
-        Expr::Case {
-            operand,
-            conditions,
-            results,
-            else_result,
-        } => {
-            operand
-                .as_ref()
-                .is_some_and(|e| expr_has_toplevel_aggregate(e))
-                || conditions.iter().any(expr_has_toplevel_aggregate)
-                || results.iter().any(expr_has_toplevel_aggregate)
-                || else_result
-                    .as_ref()
-                    .is_some_and(|e| expr_has_toplevel_aggregate(e))
-        }
-        // Subquery / Exists and everything else: do not descend into nested
-        // query blocks.
-        _ => false,
-    }
+    crate::parser::visit::any_expr_matching(
+        expr,
+        |node| match node {
+            Expr::Function { name, .. } => planner::is_aggregate_function(name),
+            Expr::Subquery(_) => planner::has_aggregate_expr(node),
+            // Only the left operand belongs to this aggregate search.
+            Expr::QuantifiedComparison { left, .. } => expr_has_toplevel_aggregate(left),
+            _ => false,
+        },
+        |node| {
+            crate::parser::visit::scalar_expr_children(node)
+                || matches!(node, Expr::Tuple(_) | Expr::InSubquery { .. })
+        },
+    )
 }
 
 /// Evaluate a FROM-less (or `FROM DUAL` / single-row-constant-derived-table)
@@ -8427,74 +8768,12 @@ fn execute_const_aggregate_select(
 }
 
 fn first_column_ref(expr: &Expr) -> Option<String> {
-    match expr {
-        Expr::Identifier(name) => Some(name.clone()),
-        Expr::CompoundIdentifier(parts) => Some(parts.join(".")),
-        Expr::Unary { expr, .. } | Expr::IsNull(expr) | Expr::IsNotNull(expr) => {
-            first_column_ref(expr)
-        }
-        Expr::Subquery(_) => None,
-        Expr::Binary { left, right, .. } => {
-            first_column_ref(left).or_else(|| first_column_ref(right))
-        }
-        Expr::InList { expr, list, .. } => {
-            first_column_ref(expr).or_else(|| list.iter().find_map(first_column_ref))
-        }
-        Expr::InSubquery { expr, .. } => first_column_ref(expr),
-        Expr::QuantifiedComparison { left, right, .. } => {
-            first_column_ref(left).or_else(|| match right {
-                QuantifiedComparisonRight::Subquery(_) => None,
-                QuantifiedComparisonRight::List(list) => list.iter().find_map(first_column_ref),
-            })
-        }
-        Expr::Exists { .. } => None,
-        Expr::Between {
-            expr, low, high, ..
-        } => first_column_ref(expr)
-            .or_else(|| first_column_ref(low))
-            .or_else(|| first_column_ref(high)),
-        Expr::Like { expr, pattern, .. } => {
-            first_column_ref(expr).or_else(|| first_column_ref(pattern))
-        }
-        Expr::Case {
-            operand,
-            conditions,
-            results,
-            else_result,
-        } => operand
-            .as_deref()
-            .and_then(first_column_ref)
-            .or_else(|| conditions.iter().find_map(first_column_ref))
-            .or_else(|| results.iter().find_map(first_column_ref))
-            .or_else(|| else_result.as_deref().and_then(first_column_ref)),
-        Expr::Function { args, .. } => args.iter().find_map(first_column_ref),
-        Expr::WindowFunction { args, spec, .. } => {
-            let crate::parser::WindowSpec {
-                partition_by,
-                order_by,
-                ..
-            } = spec.as_ref();
-            args.iter()
-                .find_map(first_column_ref)
-                .or_else(|| partition_by.iter().find_map(first_column_ref))
-                .or_else(|| {
-                    order_by
-                        .iter()
-                        .find_map(|order| first_column_ref(&order.expr))
-                })
-        }
-        Expr::Tuple(items) => items.iter().find_map(first_column_ref),
-        Expr::GroupKeyRef { expr, .. } => first_column_ref(expr),
-        Expr::Wildcard
-        | Expr::UserVariable(_)
-        | Expr::SystemVariable { .. }
-        | Expr::Literal(_)
-        | Expr::BoundValue(_)
-        | Expr::Placeholder(_)
-        | Expr::Default(_)
-        | Expr::DefaultQualified(_)
-        | Expr::Grouping(_) => None,
-    }
+    crate::parser::visit::try_inspect_value_expr(expr, |node| match node {
+        Expr::Identifier(name) => Err(name.clone()),
+        Expr::CompoundIdentifier(parts) => Err(parts.join(".")),
+        _ => Ok(true),
+    })
+    .err()
 }
 
 pub(super) fn execute_system_select(
@@ -8744,7 +9023,7 @@ pub(crate) fn system_rows_capacity_bytes(rows: &Vec<Vec<Value>>) -> usize {
     bytes
 }
 
-fn diagnostic_scan_request(
+pub(super) fn diagnostic_scan_request(
     filter: Option<&Expr>,
 ) -> crate::engine::information_schema::SystemScanRequest {
     let filter = filter
@@ -8756,6 +9035,7 @@ fn diagnostic_scan_request(
         table_schema: filter.table_schema,
         table_name: filter.table_name,
         column_name: filter.column_name,
+        column_candidates: filter.column_candidates,
         storage_id: filter.storage_id,
         equalities: filter.equalities,
     }
@@ -8767,6 +9047,7 @@ struct ZoneMapDiagnosticFilter {
     table_name: Option<String>,
     storage_id: Option<u64>,
     column_name: Option<String>,
+    column_candidates: Vec<String>,
     equalities: Vec<(String, Value)>,
 }
 
@@ -8831,6 +9112,33 @@ fn zone_map_diagnostic_filter(expr: &Expr) -> Option<ZoneMapDiagnosticFilter> {
                         }
                     }
                     _ => {}
+                }
+                true
+            }
+            // Only push a positive, bounded list of plain text constants.
+            // A numeric member can coerce every column name to a number.
+            Expr::InList {
+                expr,
+                list,
+                negated: false,
+            } if identifier(expr).is_some_and(|n| n.eq_ignore_ascii_case("column_name"))
+                && (1..=16).contains(&list.len()) =>
+            {
+                let names: Option<Vec<_>> = list
+                    .iter()
+                    .map(|e| {
+                        let value = literal(e)?;
+                        if !matches!(value, Value::String(_) | Value::SmallString(_)) {
+                            return None;
+                        }
+                        let name = crate::types::value_str(&value)?;
+                        (name.len() <= 64
+                            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+                        .then(|| name.to_owned())
+                    })
+                    .collect();
+                if let Some(names) = names {
+                    filter.column_candidates = names;
                 }
                 true
             }

@@ -1,7 +1,10 @@
 # Linux systemd Installation
 
-Use `install-systemd.sh` to install an extracted Linux release without a Rust
-toolchain. The host must run systemd as its system manager and provide Bash,
+Install wodenbase as a systemd service with a dedicated account and private
+configuration. The [Linux x86_64 and ARM64 archives](release-notes-1.1.5.md#downloads)
+include `install-systemd.sh` and a prebuilt server. No Rust toolchain is required.
+
+The host must run systemd as its system manager and provide Bash,
 `useradd`, `getent`, `runuser`, and standard Linux core utilities. Run it with
 `sudo` or as root.
 

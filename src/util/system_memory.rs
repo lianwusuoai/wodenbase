@@ -45,29 +45,48 @@ pub(crate) fn default_memory_target_mb_for_limit(limit_bytes: u64) -> u64 {
         .unwrap_or(FALLBACK_TARGET_MB)
 }
 
-/// Keep allocator residency proportional to touched bytes in memory-limited
-/// Linux processes. Sparse per-thread allocator arenas can otherwise fault a
-/// 2 MiB THP for a few live objects, outside the logical allocation governor.
-/// Apply before starting any worker threads (the policy is inherited).
+/// Sparse per-reactor heaps can fault a 2 MiB page for only a few live
+/// objects even on hosts without a cgroup ceiling. Set the process policy
+/// before creating threads, leaving explicit allocator settings untouched.
 pub fn configure_allocator_page_policy() {
     #[cfg(all(target_os = "linux", feature = "fast-alloc"))]
-    if linux_cgroup_memory_limit_bytes()
-        .is_some_and(|limit| host_memory_bytes().is_none_or(|host| limit < host))
-    {
-        // Respect an explicit allocator tuning choice; mimalloc itself reads
-        // this option before main when its first heap is initialized.
-        if std::env::var_os("MIMALLOC_ALLOW_THP").is_some() {
-            return;
-        }
-        // SAFETY: prctl changes only this process's THP policy and takes
-        // scalar arguments. Explicit hugetlb mappings are unaffected.
-        let result = unsafe { libc::prctl(libc::PR_SET_THP_DISABLE, 1, 0, 0, 0) };
-        if result != 0 {
+    if std::env::var_os("MIMALLOC_ALLOW_THP").is_none() {
+        // SAFETY: process-local scalar arguments. Explicit hugetlb mappings
+        // are unaffected. Children inherit the policy.
+        if unsafe { libc::prctl(libc::PR_SET_THP_DISABLE, 1, 0, 0, 0) } != 0 {
             crate::util::logging::log_message(format_args!(
-                "wodenbase: could not disable transparent huge pages for memory-limited allocator: {}",
+                "wodenbase: could not disable transparent huge pages: {}",
                 std::io::Error::last_os_error()
             ));
         }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn thp_policy() -> &'static str {
+    static POLICY: std::sync::OnceLock<&str> = std::sync::OnceLock::new();
+    POLICY.get_or_init(|| {
+        // SAFETY: read-only prctl query, unused arguments must be zero.
+        match unsafe { libc::prctl(libc::PR_GET_THP_DISABLE, 0, 0, 0, 0) } {
+            0 => "allowed",
+            1 => "disabled",
+            _ => "unknown",
+        }
+    })
+}
+
+#[cfg(target_os = "linux")]
+pub fn log_allocator_policy(workers: usize) {
+    let limited = linux_cgroup_memory_limit_bytes()
+        .is_some_and(|limit| host_memory_bytes().is_none_or(|host| limit < host));
+    crate::util::logging::log_message(format_args!(
+        "wodenbase: connection reactors={workers}, process THP={}, cgroup below host capacity={limited}",
+        thp_policy()
+    ));
+    if !limited && workers >= 64 {
+        crate::util::logging::log_message(format_args!(
+            "wodenbase: shared hosts should budget memory per instance; WB_MEMORY_LIMIT alone does not cap RSS"
+        ));
     }
 }
 

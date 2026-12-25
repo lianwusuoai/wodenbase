@@ -1,5 +1,7 @@
 mod column_validation;
+pub(crate) mod date_filter;
 mod rrf;
+pub(crate) mod shared_alias;
 use column_validation::{
     validate_expr_columns, validate_window_frame_columns, validate_window_operand_aliases,
     validate_window_output_aliases,
@@ -37,6 +39,7 @@ pub(crate) use estimate::{
 #[cfg(test)]
 mod expr_visit_tests;
 pub(crate) mod index_bounds;
+use crate::engine::executor::select::plan::PhysicalExprTypes;
 use crate::parser::boolean::flip_cmp as mirror_cmp_op;
 use crate::parser::boolean::flip_cmp;
 use crate::parser::boolean::{
@@ -1477,6 +1480,9 @@ pub struct PlanTable {
     pub sample: Option<Box<crate::parser::TableSampleSpec>>,
     /// Statement-local permission for runtime zone pruning.
     pub zone_map_hint: Option<bool>,
+    /// Table-reference restrictions still apply when a join replaces a scan
+    /// with a dependent lookup, including after the inputs are reordered.
+    join_index_hints: Option<Arc<[IndexHint]>>,
     /// Lazily-populated shared ColMeta handle for every schema
     /// column (indexed by schema column index). Shared across `PlanTable`
     /// clones via the inner `Arc`, so the cache populates once per
@@ -1520,6 +1526,7 @@ impl PlanTable {
             system_time: None,
             sample: None,
             zone_map_hint: None,
+            join_index_hints: None,
             column_metas: Arc::new(OnceLock::new()),
             index_batch_layout: Arc::new(OnceLock::new()),
             row_schema: Arc::new(OnceLock::new()),
@@ -1586,6 +1593,7 @@ impl PlanTable {
             system_time: None,
             sample: None,
             zone_map_hint: None,
+            join_index_hints: None,
             column_metas: Arc::new(OnceLock::new()),
             index_batch_layout: Arc::new(OnceLock::new()),
             row_schema: Arc::new(OnceLock::new()),
@@ -1708,6 +1716,11 @@ pub(crate) fn decorrelate_enabled_external() -> bool {
 }
 
 pub fn plan_select(db: &Database, select: &Select) -> Result<PlannedSelect, QueryError> {
+    // Derived/view rewrites may expand a parser-admitted query block.
+    if select.from.len().saturating_add(select.joins.len()) > 128 {
+        return Err(crate::error::catalog::ER_TOO_MANY_TABLES
+            .error("Too many tables; wodenbase supports at most 128 sources per query block"));
+    }
     if let Some(settings) = &select.rls_expression_settings {
         if !settings.matches_current() {
             return crate::engine::expr::with_policy_query_settings(settings, || {
@@ -2908,7 +2921,7 @@ fn group_by_selected_column(
                         }
                 }) {
                     if table
-                        .wildcard_columns
+                        .wildcard_columns()
                         .iter()
                         .any(|column| column.eq_ignore_ascii_case(name))
                     {
@@ -2991,7 +3004,7 @@ pub(crate) fn resolve_wildcard_order_ordinals(
                             continue;
                         }
                     }
-                    for name in &table.wildcard_columns {
+                    for name in table.wildcard_columns() {
                         projection.push(SelectItem::Expr {
                             expr: Expr::CompoundIdentifier(vec![
                                 table.alias.as_ref().unwrap_or(&table.name).clone(),
@@ -3103,7 +3116,7 @@ fn order_by_outputs<'a>(
                 if matches!(item, SelectItem::QualifiedWildcard(q) if !table.matches_name(q)) {
                     continue;
                 }
-                for name in &table.wildcard_columns {
+                for name in table.wildcard_columns() {
                     // Bare ORDER names prefer the output. Other names keep
                     // FROM resolution, without expanding the actual wildcard.
                     if !order_by.iter().any(|order| !order.names_bound && matches!(&order.expr, Expr::Identifier(requested) if name.eq_ignore_ascii_case(requested))) {
@@ -3716,7 +3729,7 @@ fn bind_rollup_correlations(db: &Database, select: &mut Select) -> Result<(), Qu
         for (index, table) in scope.tables.iter().enumerate() {
             if table.visible
                 && qualifier.is_none_or(|q| matches_table(q, &table.name, table.alias.as_deref()))
-                && table.columns.iter().any(|c| c.eq_ignore_ascii_case(column))
+                && table.has_column(column)
             {
                 if found.is_some() {
                     return None;
@@ -4593,16 +4606,13 @@ impl MetadataNamePolicy {
     }
 
     fn from_columns(columns: &[crate::types::Column]) -> Self {
-        if !columns
-            .iter()
-            .any(|column| column.source.canonical_metadata_name)
-        {
+        if !columns.iter().any(|column| column.source.publishes_name()) {
             return Self::QuerySpelling;
         }
         Self::from_flags(
             columns
                 .iter()
-                .map(|column| column.source.canonical_metadata_name)
+                .map(|column| column.source.publishes_name())
                 .collect(),
         )
     }
@@ -4627,9 +4637,9 @@ struct ScopeTable {
     name: String,
     alias: Option<String>,
     /// All addressable column names (name resolution / ambiguity checks).
-    columns: Vec<String>,
+    columns: std::cell::OnceCell<Vec<String>>,
     /// Names `SELECT *` expands to — `columns` minus INVISIBLE ones.
-    wildcard_columns: Vec<String>,
+    wildcard_columns: std::cell::OnceCell<Vec<String>>,
     visible: bool,
 }
 
@@ -4646,13 +4656,8 @@ pub(crate) fn select_source_column_names(
 ) -> Result<std::collections::HashSet<String>, QueryError> {
     Ok(build_column_scope(db, select, None)?
         .tables
-        .into_iter()
-        .flat_map(|table| {
-            table
-                .columns
-                .into_iter()
-                .map(|name| name.to_ascii_lowercase())
-        })
+        .iter()
+        .flat_map(|table| table.columns().iter().map(|name| name.to_ascii_lowercase()))
         .collect())
 }
 
@@ -4947,8 +4952,9 @@ fn join_source_output_columns(
     });
     let qualifiers = scope_qualifiers(&scope);
     Ok(scope
-        .wildcard_columns
-        .into_iter()
+        .wildcard_columns()
+        .iter()
+        .cloned()
         .map(|name| JoinOutputColumn {
             expr: Expr::CompoundIdentifier(vec![qualifier.clone(), name.clone()]),
             name,
@@ -5548,8 +5554,7 @@ fn validate_having_visible_columns(
         };
         if scope.column_matches(qualifier, name, true) == 0 {
             if scope.outer.is_none() {
-                return Err(crate::error::catalog::ER_BAD_FIELD_ERROR
-                    .error(format!("Unknown column '{name}' in 'having clause'")));
+                return Err(crate::error::messages::bad_field(name, "having clause"));
             }
             return Ok(false);
         }
@@ -5579,8 +5584,7 @@ fn validate_having_visible_columns(
                     .is_some_and(|selected| selected.eq_ignore_ascii_case(name)),
             });
         if !visible {
-            return Err(crate::error::catalog::ER_BAD_FIELD_ERROR
-                .error(format!("Unknown column '{name}' in 'having clause'")));
+            return Err(crate::error::messages::bad_field(name, "having clause"));
         }
         Ok(false)
     })
@@ -5597,13 +5601,13 @@ fn validate_select_in_column_scope(
             SelectItem::Wildcard => {}
             SelectItem::QualifiedWildcard(qualifier) => scope.resolve_qualifier(qualifier)?,
             SelectItem::Expr { expr, .. } => {
-                validate_expr_columns(db, expr, &scope, None, true)?;
+                validate_expr_columns(db, expr, &scope, None, true, "field list")?;
                 validate_window_output_aliases(expr, scope, &aliases)?;
             }
         }
     }
     if let Some(selection) = &select.selection {
-        validate_expr_columns(db, selection, &scope, None, false)?;
+        validate_expr_columns(db, selection, &scope, None, false, "where clause")?;
     }
     let source_width =
         |reference: &TableRef, derived: Option<&SubQuery>| -> Result<usize, QueryError> {
@@ -5632,16 +5636,14 @@ fn validate_select_in_column_scope(
             .extend_from_slice(&scope.tables[visible..end]);
         visible = end;
         if let Some(condition) = &join.condition {
-            validate_expr_columns(db, condition, &on_scope, None, false).map_err(|err| {
-                err.map_message(|message| message.replace("field list", "on clause"))
-            })?;
+            validate_expr_columns(db, condition, &on_scope, None, false, "on clause")?;
         }
     }
     for expr in &select.group_by {
         if let Expr::Identifier(name) = expr {
             if scope.column_matches(None, name, true) > 1 {
                 if let Some(target) = group_by_selected_column(&select.projection, scope, name) {
-                    validate_expr_columns(db, &target, scope, None, true)?;
+                    validate_expr_columns(db, &target, scope, None, true, "group statement")?;
                     continue;
                 }
             }
@@ -5653,11 +5655,11 @@ fn validate_select_in_column_scope(
         // at this early validation boundary; the executable/planner-owned
         // SELECT still runs `resolve_group_by_refs`, which enforces MySQL's
         // FROM-column-before-alias precedence and emits ambiguity warnings.
-        validate_expr_columns(db, expr, &scope, Some(&aliases), true)?;
+        validate_expr_columns(db, expr, &scope, Some(&aliases), true, "group statement")?;
     }
     if let Some(having) = &select.having {
         validate_having_visible_columns(select, having, &aliases, scope)?;
-        validate_expr_columns(db, having, &scope, Some(&aliases), true)?;
+        validate_expr_columns(db, having, &scope, Some(&aliases), true, "having clause")?;
     }
     // MySQL permits hidden sort keys when ONLY_FULL_GROUP_BY is disabled.
     // Name resolution remains mandatory in either mode, including nested scopes.
@@ -5704,7 +5706,14 @@ fn validate_select_in_column_scope(
         } else {
             &aliases
         };
-        validate_expr_columns(db, &order_by.expr, scope, Some(visible_aliases), true)?;
+        validate_expr_columns(
+            db,
+            &order_by.expr,
+            scope,
+            Some(visible_aliases),
+            true,
+            "order clause",
+        )?;
         if check_distinct_order && !distinct_order_is_selected(db, &order_by.expr, select, scope) {
             return Err(error(
                 crate::error::catalog::ER_FIELD_IN_ORDER_NOT_SELECT,
@@ -5717,11 +5726,11 @@ fn validate_select_in_column_scope(
     }
     for window in &select.named_windows {
         for expr in &window.partition_by {
-            validate_expr_columns(db, expr, &scope, None, true)?;
+            validate_expr_columns(db, expr, &scope, None, true, "window partition by")?;
             validate_window_operand_aliases(expr, scope, &aliases)?;
         }
         for order_by in &window.order_by {
-            validate_expr_columns(db, &order_by.expr, &scope, None, true)?;
+            validate_expr_columns(db, &order_by.expr, &scope, None, true, "window order by")?;
             validate_window_operand_aliases(&order_by.expr, scope, &aliases)?;
         }
         if let Some(frame) = &window.frame {
@@ -5892,6 +5901,34 @@ fn validate_set_branch_scope(
     Ok(())
 }
 
+/// MySQL retains inner spelling for a mergeable derived block, even when
+/// our executor chooses to spool it. LIMIT, grouping and set operations
+/// instead expose a materialized field named by the outer reference.
+pub(crate) fn derived_publishes_names(query: &SubQuery) -> bool {
+    let inner = match query {
+        SubQuery::WithCte(with) => return derived_publishes_names(&with.body),
+        SubQuery::Select(inner) => inner,
+        _ => return false,
+    };
+    !inner.inlined_cte && derived_mergeable(inner)
+}
+
+pub(crate) fn derived_mergeable(inner: &Select) -> bool {
+    // Internal no_merge barriers also protect rewritten projections.
+    // They do not change the SQL-visible origin. Explicit hints are
+    // checked at the consumer, before publishing the result.
+    !inner.from.is_empty()
+        && !inner.distinct
+        && inner.limit.is_none()
+        && inner.offset.is_none()
+        && inner.group_by.is_empty()
+        && inner.grouping_sets.is_empty()
+        && inner.having.is_none()
+        && !has_aggregate_select_items(&inner.projection)
+        && !inner.projection.iter().any(|item| matches!(item, SelectItem::Expr {expr,..}
+            if crate::parser::visit::any_expr(expr, |node| matches!(node, Expr::WindowFunction { .. }))))
+}
+
 fn scope_table_for_ref(
     db: &Database,
     table: &TableRef,
@@ -5930,8 +5967,8 @@ fn scope_table_for_ref(
             canonical_metadata_names,
             name: table.name.clone(),
             alias: table.alias.clone(),
-            wildcard_columns: columns.clone(),
-            columns,
+            wildcard_columns: Default::default(),
+            columns: columns.into(),
             visible,
         });
     }
@@ -5948,8 +5985,8 @@ fn scope_table_for_ref(
             canonical_metadata_names,
             name: table.name.clone(),
             alias: table.alias.clone(),
-            wildcard_columns: columns.clone(),
-            columns,
+            wildcard_columns: Default::default(),
+            columns: columns.into(),
             visible,
         });
     }
@@ -5981,11 +6018,17 @@ fn scope_table_for_ref(
         apply_derived_column_aliases(table, columns.iter_mut())?;
         return Ok(ScopeTable {
             base_schema: None,
-            canonical_metadata_names: inner_scope.projected_metadata_names(inner),
+            canonical_metadata_names: if table.name != "$nested_join_preserve"
+                && derived_publishes_names(derived)
+            {
+                MetadataNamePolicy::PublishedSpelling
+            } else {
+                inner_scope.projected_metadata_names(inner)
+            },
             name: table.name.clone(),
             alias: table.alias.clone(),
-            wildcard_columns: columns.clone(),
-            columns,
+            wildcard_columns: Default::default(),
+            columns: columns.into(),
             visible,
         });
     }
@@ -5997,8 +6040,8 @@ fn scope_table_for_ref(
             canonical_metadata_names: MetadataNamePolicy::from_columns(&metadata),
             name: table.name.clone(),
             alias: table.alias.clone(),
-            wildcard_columns: columns.clone(),
-            columns,
+            wildcard_columns: Default::default(),
+            columns: columns.into(),
             visible,
         });
     }
@@ -6014,7 +6057,7 @@ fn scope_table_for_ref(
             .into_iter()
             .chain(spec.step.iter())
         {
-            validate_expr_columns(db, expr, &argument_scope, None, false)?;
+            validate_expr_columns(db, expr, &argument_scope, None, false, "field list")?;
             if expr_has_aggregate(expr) || expr_has_window_function(expr) {
                 return Err(error(
                     crate::error::catalog::ER_NOT_SUPPORTED_YET,
@@ -6025,10 +6068,15 @@ fn scope_table_for_ref(
         return Ok(ScopeTable {
             base_schema: None,
             canonical_metadata_names: MetadataNamePolicy::QuerySpelling,
-            name: table.name.clone(),
+            // Match the physical GenerateSeries leaf even for older stored
+            // view bodies whose intrinsic name was catalog-qualified.
+            name: table
+                .alias
+                .clone()
+                .unwrap_or_else(|| "generate_series".to_string()),
             alias: table.alias.clone(),
-            wildcard_columns: columns.clone(),
-            columns,
+            wildcard_columns: Default::default(),
+            columns: columns.into(),
             visible,
         });
     }
@@ -6040,8 +6088,8 @@ fn scope_table_for_ref(
             canonical_metadata_names,
             name: table.name.clone(),
             alias: table.alias.clone(),
-            wildcard_columns: columns.clone(),
-            columns,
+            wildcard_columns: Default::default(),
+            columns: columns.into(),
             visible,
         });
     }
@@ -6052,8 +6100,8 @@ fn scope_table_for_ref(
             canonical_metadata_names: MetadataNamePolicy::PublishedSpelling,
             name: crate::storage::split_table_name(crate::storage::DEFAULT_DATABASE, &table.name).1,
             alias: table.alias.clone(),
-            wildcard_columns: columns.clone(),
-            columns,
+            wildcard_columns: Default::default(),
+            columns: columns.into(),
             visible,
         });
     }
@@ -6061,27 +6109,13 @@ fn scope_table_for_ref(
         return Err(error);
     }
     let schema = db.table(&table.name)?;
-    let mut addressable: Vec<_> = schema
-        .iter_visible_columns()
-        .map(|(_, column)| column.name.clone())
-        .collect();
-    if !schema.system
-        && !addressable
-            .iter()
-            .any(|name| name.eq_ignore_ascii_case("rowid"))
-    {
-        addressable.push("ROWID".into());
-    }
     Ok(ScopeTable {
-        base_schema: Some(schema.clone()),
-        canonical_metadata_names: MetadataNamePolicy::QuerySpelling,
         name: schema.name.clone(),
+        base_schema: Some(schema),
+        canonical_metadata_names: MetadataNamePolicy::QuerySpelling,
         alias: table.alias.clone(),
-        columns: addressable,
-        wildcard_columns: schema
-            .iter_select_columns()
-            .map(|(_, column)| column.name.clone())
-            .collect(),
+        columns: Default::default(),
+        wildcard_columns: Default::default(),
         visible,
     })
 }
@@ -6148,7 +6182,7 @@ fn expand_select_wildcards(
                 .rsplit('.')
                 .next()
                 .unwrap_or(&table.name);
-            for name in &table.wildcard_columns {
+            for name in table.wildcard_columns() {
                 projection.push(SelectItem::Expr {
                     expr: Expr::CompoundIdentifier(vec![qualifier.to_owned(), name.clone()]),
                     alias: freeze_names.then(|| name.clone()),
@@ -6203,12 +6237,12 @@ fn select_output_column_names(
         match item {
             SelectItem::Wildcard => {
                 for table in &scope.tables {
-                    columns.extend(table.wildcard_columns.iter().cloned());
+                    columns.extend(table.wildcard_columns().iter().cloned());
                 }
             }
             SelectItem::QualifiedWildcard(qualifier) => {
                 for table in scope.matching_tables(qualifier) {
-                    columns.extend(table.wildcard_columns.iter().cloned());
+                    columns.extend(table.wildcard_columns().iter().cloned());
                 }
             }
             SelectItem::Expr { expr, alias } => {
@@ -6223,7 +6257,10 @@ fn select_output_column_names(
     Ok(columns)
 }
 
-fn json_table_column_names(columns: &[crate::parser::JsonTableColumnDef], out: &mut Vec<String>) {
+pub(crate) fn json_table_column_names(
+    columns: &[crate::parser::JsonTableColumnDef],
+    out: &mut Vec<String>,
+) {
     for column in columns {
         match column {
             crate::parser::JsonTableColumnDef::Ordinality { name }
@@ -6265,10 +6302,10 @@ impl ColumnScope<'_> {
                         SelectItem::QualifiedWildcard(qualifier) => table.matches_name(qualifier),
                         _ => true,
                     }) {
-                        for name in &table.wildcard_columns {
+                        for name in table.wildcard_columns() {
                             flags.push(
                                 table
-                                    .columns
+                                    .columns()
                                     .iter()
                                     .position(|column| column.eq_ignore_ascii_case(name))
                                     .is_some_and(|index| table.canonical_metadata_names.at(index)),
@@ -6311,7 +6348,7 @@ impl ColumnScope<'_> {
             .filter(|table| qualifier.is_none_or(|q| table.matches_name(q)))
             .flat_map(|table| {
                 table
-                    .columns
+                    .columns()
                     .iter()
                     .enumerate()
                     .map(move |(index, column)| (column, table.canonical_metadata_names.at(index)))
@@ -6345,23 +6382,21 @@ impl ColumnScope<'_> {
         qualifier: Option<&str>,
         column: &str,
         output_only: bool,
+        clause: &'static str,
     ) -> Result<(), QueryError> {
         let matches = self.column_matches(qualifier, column, output_only);
         if matches == 1 {
             return Ok(());
         }
         if matches > 1 {
-            return Err(error(
-                crate::error::catalog::ER_NON_UNIQ_ERROR,
-                format!("column '{column}' is ambiguous"),
-            ));
+            return Err(crate::error::messages::ambiguous_field(column, clause));
         }
         if let Some(outer) = self.outer {
-            return outer.resolve_column(qualifier, column, output_only);
+            return outer.resolve_column(qualifier, column, output_only, clause);
         }
         Err(crate::error::messages::bad_field(
             &qualifier.map_or_else(|| column.to_string(), |q| format!("{q}.{column}")),
-            "field list",
+            clause,
         ))
     }
 
@@ -6382,6 +6417,38 @@ impl ColumnScope<'_> {
 }
 
 impl ScopeTable {
+    fn columns(&self) -> &[String] {
+        self.columns.get_or_init(|| {
+            let schema = self
+                .base_schema
+                .as_ref()
+                .expect("published sources have explicit names");
+            let mut names: Vec<_> = schema
+                .iter_visible_columns()
+                .map(|(_, c)| c.name.clone())
+                .collect();
+            if !schema.system && !names.iter().any(|name| name.eq_ignore_ascii_case("rowid")) {
+                names.push("ROWID".into());
+            }
+            names
+        })
+    }
+
+    fn wildcard_columns(&self) -> &[String] {
+        if let Some(schema) = &self.base_schema {
+            self.wildcard_columns.get_or_init(|| {
+                schema
+                    .iter_select_columns()
+                    .map(|(_, c)| c.name.clone())
+                    .collect()
+            })
+        } else {
+            self.wildcard_columns
+                .get()
+                .map_or_else(|| self.columns(), Vec::as_slice)
+        }
+    }
+
     fn matches_name(&self, name: &str) -> bool {
         // SQL scoping: once a source is aliased, the alias is the *only* valid
         // qualifier — the base table/CTE name is hidden. This is what keeps a
@@ -6395,8 +6462,15 @@ impl ScopeTable {
         }
     }
 
+    // Resolving a handful of names must not allocate, sort and clone two
+    // complete lists for every catalog relation. The read schema already
+    // indexes live columns. Enumerate in logical order only on demand.
     fn has_column(&self, column: &str) -> bool {
-        self.columns
+        if let Some(schema) = &self.base_schema {
+            return (!schema.system && column.eq_ignore_ascii_case("rowid"))
+                || schema.find_column_index(column).is_some();
+        }
+        self.columns()
             .iter()
             .any(|candidate| candidate.eq_ignore_ascii_case(column))
     }
@@ -6711,6 +6785,13 @@ fn build_physical_plan(db: &Database, select: &Select) -> Result<PhysicalPlan, Q
     )?
 }
 
+// The compiled-operator counter excludes standalone table-function plans.
+// Track those builds on the test thread without affecting production scans.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static JSON_TABLE_PLAN_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn build_physical_plan_checked(db: &Database, select: &Select) -> Result<PhysicalPlan, QueryError> {
     let _rowid_scope = crate::storage::rowid::PlanningScope::enter(select);
     let cbo_ctx = crate::engine::cbo::CboContext::from_db(db);
@@ -6775,18 +6856,9 @@ fn build_physical_plan_checked(db: &Database, select: &Select) -> Result<Physica
         return finish_plan(db, &cbo_ctx, select, scan);
     }
     if let Some(source) = &select.json_table {
-        crate::engine::executor::select::validate_json_table_paths(&source.path, &source.columns)?;
-        let columns = crate::engine::executor::select::json_table_columns(source);
-        let mut seen = std::collections::HashSet::new();
-        if let Some(duplicate) = columns
-            .iter()
-            .find(|column| !seen.insert(column.name.to_ascii_lowercase()))
-        {
-            return Err(error(
-                crate::error::catalog::ER_DUP_FIELDNAME,
-                format!("Duplicate column name '{}'", duplicate.name),
-            ));
-        }
+        #[cfg(test)]
+        JSON_TABLE_PLAN_BUILDS.set(JSON_TABLE_PLAN_BUILDS.get() + 1);
+        let columns = crate::engine::executor::select::json_table_columns(source)?;
         let scan = PhysicalPlan::JsonTableScan {
             source: source.clone(),
             relation: select
@@ -6874,10 +6946,21 @@ fn build_physical_plan_checked(db: &Database, select: &Select) -> Result<Physica
     let mut tables = Vec::new();
     let mut source_refs = Vec::new();
     source_refs.push(base.clone());
-    tables.push(plan_table(db, base)?);
+    // Preserve local index constraints through join reordering. A decorrelated
+    // semi/anti input keeps its subquery hints on the original scan. They do
+    // not constrain the new lookup introduced for the correlation predicate.
+    let bind_source = |source: &TableRef, local: bool| -> Result<PlanTable, QueryError> {
+        let mut table = plan_table(db, source)?;
+        if local && !source.index_hints.is_empty() {
+            table.join_index_hints = Some(Arc::from(source.index_hints.as_slice()));
+        }
+        Ok(table)
+    };
+    tables.push(bind_source(base, !select.joins.is_empty())?);
     for join in &select.joins {
         source_refs.push(join.table.clone());
-        tables.push(plan_table(db, &join.table)?);
+        let local = !matches!(join.join_type, JoinType::Semi | JoinType::Anti);
+        tables.push(bind_source(&join.table, local)?);
     }
     if let Some(rewritten) = rewrite_unused_left_join_as_anti(select, &tables) {
         return build_physical_plan(db, &rewritten);
@@ -6956,6 +7039,13 @@ fn build_physical_plan_checked(db: &Database, select: &Select) -> Result<Physica
         );
     }
 
+    date_filter::prefilter(
+        db,
+        select,
+        &tables,
+        &residual_predicates,
+        &mut base_predicates,
+    );
     for ((table, predicate), reference) in tables
         .iter()
         .zip(base_predicates.iter_mut())
@@ -7029,6 +7119,14 @@ fn build_physical_plan_checked(db: &Database, select: &Select) -> Result<Physica
             order_by: &select.order_by,
             group_by: &select.group_by,
             aggregate_state_bytes_per_group,
+            blocking_order_offset: (!select.order_by.is_empty()
+                && select.group_by.is_empty()
+                && select.grouping_sets.is_empty()
+                && select.having.is_none()
+                && aggregate_state_bytes_per_group.is_none()
+                && !select.distinct
+                && !has_window_in_projection(&select.projection))
+            .then(|| limit_usize(select.offset.as_ref()).unwrap_or(0)),
             limit_with_offset,
             row_goal,
             required_columns: if has_wildcard { None } else { Some(required) },
@@ -7100,6 +7198,7 @@ fn build_physical_plan_checked(db: &Database, select: &Select) -> Result<Physica
                     order_by: &[],
                     group_by: &[],
                     aggregate_state_bytes_per_group: None,
+                    blocking_order_offset: None,
                     limit_with_offset: None,
                     row_goal: None,
                     required_columns: joined_required_columns.get(idx).cloned().flatten(),
@@ -7386,8 +7485,8 @@ fn build_physical_plan_checked(db: &Database, select: &Select) -> Result<Physica
 }
 
 /// Enumerate an order-preserving lookup-join alternative for a bounded
-/// result. The LIMIT remains above every join and residual: a leaf row goal
-/// affects cost/prefetch only, never truncates candidates before matches.
+/// result. Keep LIMIT above the joins. A physical TopK below them additionally
+/// requires a proof that no driver row can be removed or multiplied.
 #[allow(clippy::too_many_arguments)]
 fn try_plan_ordered_limit_join(
     db: &Database,
@@ -7461,6 +7560,7 @@ fn try_plan_ordered_limit_join(
             order_by: &select.order_by,
             group_by: &[],
             aggregate_state_bytes_per_group: None,
+            blocking_order_offset: None,
             limit_with_offset: Some(driver_goal),
             row_goal: None,
             required_columns: required.get(driver).cloned().flatten(),
@@ -7472,8 +7572,58 @@ fn try_plan_ordered_limit_join(
         };
         let mut candidate =
             choose_scan_for_source(db, reference, table, predicates[driver].clone(), &hints)?;
-        if !plan_satisfies_order_by(&candidate, &select.order_by) {
-            continue;
+        let push_topk = !plan_satisfies_order_by(&candidate, &select.order_by);
+        if push_topk {
+            // Only a chain of unique LEFT lookups can preserve every driver
+            // row here. Verify the actual access paths below before accepting
+            // this candidate. Keep the ordinary plan in the cost competition.
+            let rows = estimated_rows(&candidate);
+            if all_inner
+                || goal == 0
+                || goal > topk_max_heap_from_env()
+                || rows <= goal as f64
+                || select.distinct
+                || select.sql_calc_found_rows
+                || select.for_update
+                || select.lock_clause.is_some()
+                || !residuals.is_empty()
+                || predicates.iter().skip(1).any(Option::is_some)
+                || tables
+                    .iter()
+                    .any(|t| t.sample.is_some() || t.system_time.is_some())
+                || select.joins.iter().any(|j| {
+                    j.join_type != JoinType::Left
+                        || j.lateral
+                        || j.natural
+                        || !j.using_columns.is_empty()
+                })
+                || select.order_by.iter().any(|o| !expr_is_column(&o.expr))
+                || !conditions.iter().all(|condition| {
+                    condition
+                        .as_ref()
+                        .is_some_and(|expr| topk_lookup_condition(db, sources, expr))
+                })
+            {
+                continue;
+            }
+            let cost = crate::engine::cbo::operator_cost::top_k_with_keys(
+                ctx,
+                &plan_cost(&candidate),
+                rows,
+                goal as f64,
+                plan_output_width(&candidate),
+                sort_keys_in_plan(&candidate, &select.order_by),
+            );
+            candidate = PhysicalPlan::TopK {
+                input: Box::new(candidate),
+                order_by: select.order_by.clone(),
+                dedup_projection: None,
+                k: goal,
+                offset: limit_usize(select.offset.as_ref()).unwrap_or(0),
+                binding: limit_binding_of(select),
+                estimated_rows: goal as f64,
+                cost,
+            };
         }
         let mut pending = if all_inner {
             conditions
@@ -7536,7 +7686,15 @@ fn try_plan_ordered_limit_join(
                     right_index,
                     eq_prefix_len,
                     ..
-                } => join_preserves_left_row_uniqueness(*join_type, right_index, *eq_prefix_len),
+                } => {
+                    join_preserves_left_row_uniqueness(*join_type, right_index, *eq_prefix_len)
+                        && (!push_topk
+                            || (*join_type == JoinType::Left
+                                && right_index.predicate.is_none()
+                                && !right_index.has_prefix_columns()
+                                && !right_index.has_expression_parts()
+                                && !right_index.has_multi_valued_parts()))
+                }
                 _ => false,
             };
             if !bounded {
@@ -7562,6 +7720,29 @@ fn try_plan_ordered_limit_join(
         }
     }
     Ok(best)
+}
+
+/// A storage key proves uniqueness for ordinary equality in its own domain.
+/// Null-safe equality can match several NULLs, and a coercion can both merge
+/// distinct keys and raise diagnostics on rows that TopK would discard.
+fn topk_lookup_condition(db: &Database, sources: &[TableRef], expr: &Expr) -> bool {
+    use crate::planner_decorrelate::column_comparison_domain;
+    crate::parser::visit::try_inspect_value_expr(expr, |node| match node {
+        Expr::Binary {
+            op: BinaryOp::And, ..
+        } => Ok(true),
+        Expr::Binary {
+            op: BinaryOp::Eq,
+            left,
+            right,
+        } if column_comparison_domain(db, sources, left)
+            .is_some_and(|domain| Some(domain) == column_comparison_domain(db, sources, right)) =>
+        {
+            Ok(false)
+        }
+        _ => Err(()),
+    })
+    .is_ok()
 }
 
 /// Moving a predicate across a join can change how often it runs. Keep
@@ -8412,7 +8593,7 @@ fn finish_plan(
     {
         if let Some(pushed) = try_covering_index_aggregate_pushdown(ctx, select, &plan) {
             plan = pushed;
-            plan = apply_parallel_hints(db, plan, select);
+            plan = apply_parallel_hints(db, ctx, plan, select);
             apply_output_column_pruning_pass(&mut plan, select);
             synchronize_and_validate_plan_costs(&mut plan)?;
             return Ok(plan);
@@ -8927,7 +9108,7 @@ fn finish_plan(
             cost,
         };
     }
-    plan = apply_parallel_hints(db, plan, select);
+    plan = apply_parallel_hints(db, ctx, plan, select);
     // Run output-column pruning AFTER the parallel rewrite: the rewrite
     // converts `SeqScan` into `Exchange { ParallelSeqScan }`, and the
     // streaming hash-join probe (the consumer that benefits) only
@@ -9078,6 +9259,24 @@ fn group_by_has_enum_empty_member(plan: &PhysicalPlan, group_by: &[Expr]) -> boo
     })
 }
 
+fn requested_parallel_degree(hints: &[QueryHint]) -> Option<u32> {
+    let mut requested = None;
+    for hint in hints {
+        match hint {
+            QueryHint::NoParallel => return Some(1),
+            QueryHint::Parallel { degree } => {
+                requested = Some(if *degree == 0 {
+                    default_parallel_degree()
+                } else {
+                    (*degree).min(default_parallel_degree())
+                })
+            }
+            _ => {}
+        }
+    }
+    requested
+}
+
 /// Phase 1+2: wire `/*+ PARALLEL(n) */` / `/*+ NO_PARALLEL */` hints
 /// AND CBO auto-parallelism into the physical plan.
 ///
@@ -9086,28 +9285,26 @@ fn group_by_has_enum_empty_member(plan: &PhysicalPlan, group_by: &[Expr]) -> boo
 ///   2. `PARALLEL(n)` hint → wrap reachable scans in `Exchange { Parallel... }`
 ///      unless an ancestor relies on the scan's natural index order.
 ///   3. Otherwise: CBO auto-decides. For each reachable `SeqScan`, compare
-///      the serial cost against the parallel cost (defined as half of the
-///      serial cost). Wrap if the parallel cost is cheaper by at least
+///      the serial cost against the parallel cost. Wrap if the parallel cost is cheaper by at least
 ///      10 % AND the row count exceeds `WB_PARALLEL_THRESHOLD_ROWS`
 ///      AND the table has at least `WB_PARALLEL_MIN_PAGES` heap pages.
 ///
 /// CTE scans and already-parallel nodes are not considered here — Phase 5
 /// (joins) handles its own parallel plan node.
-fn apply_parallel_hints(db: &Database, plan: PhysicalPlan, select: &Select) -> PhysicalPlan {
-    let mut requested_degree: Option<u32> = None;
-    let mut suppressed = false;
-    for hint in &select.query_hints {
-        match hint {
-            crate::parser::QueryHint::NoParallel => suppressed = true,
-            crate::parser::QueryHint::Parallel { degree } => {
-                requested_degree = Some(*degree);
-            }
-            _ => {}
-        }
-    }
-    if suppressed {
+fn apply_parallel_hints(
+    db: &Database,
+    ctx: &crate::engine::cbo::CboContext,
+    plan: PhysicalPlan,
+    select: &Select,
+) -> PhysicalPlan {
+    if select
+        .query_hints
+        .iter()
+        .any(|hint| matches!(hint, QueryHint::NoParallel))
+    {
         return plan;
     }
+    let requested_degree = requested_parallel_degree(&select.query_hints);
     if parallel_planner_config().disabled {
         if requested_degree.is_some() {
             push_hint_warning("PARALLEL ignored: WB_PARALLEL_DISABLE is set");
@@ -9116,12 +9313,7 @@ fn apply_parallel_hints(db: &Database, plan: PhysicalPlan, select: &Select) -> P
     }
     let mut plan = plan;
     let output_order_sensitive = !select.order_by.is_empty();
-    if let Some(degree_hint) = requested_degree {
-        let degree = if degree_hint == 0 {
-            default_parallel_degree()
-        } else {
-            degree_hint.min(default_parallel_degree())
-        };
+    if let Some(degree) = requested_degree {
         if degree > 1 {
             parallelize_seq_scans(
                 &mut plan,
@@ -9130,7 +9322,7 @@ fn apply_parallel_hints(db: &Database, plan: PhysicalPlan, select: &Select) -> P
                 output_order_sensitive,
             );
             parallelize_hash_aggregate(&mut plan, degree, ParallelMode::Forced);
-            parallelize_sort(&mut plan, degree, ParallelMode::Forced);
+            parallelize_sort(ctx, &mut plan, degree, ParallelMode::Forced);
             if !plan_has_parallel_node(&plan) {
                 push_hint_warning("PARALLEL hint did not apply: no eligible scans or aggregates");
             }
@@ -9153,23 +9345,27 @@ fn apply_parallel_hints(db: &Database, plan: PhysicalPlan, select: &Select) -> P
                 output_order_sensitive,
             );
             parallelize_hash_aggregate(&mut plan, degree, ParallelMode::CostBased);
-            parallelize_sort(&mut plan, degree, ParallelMode::CostBased);
+            parallelize_sort(ctx, &mut plan, degree, ParallelMode::CostBased);
         }
     }
     plan
 }
 
-/// Phase 4: replace `Sort { input }` with `ParallelSort { input,
-/// degree }` when the input is already parallel-eligible AND
-/// WB_PARALLEL_SORT_DISABLE is unset.
-fn parallelize_sort(plan: &mut PhysicalPlan, degree: u32, mode: ParallelMode) {
-    if parallel_planner_config().sort_disabled {
-        return;
-    }
-    parallelize_sort_inner(plan, degree, mode);
-}
-
-fn parallelize_sort_inner(plan: &mut PhysicalPlan, degree: u32, mode: ParallelMode) {
+/// Reprice blocking operators after the scan/aggregate rewrite, even if
+/// sorting itself must remain serial. Return whether the cost changed so
+/// the projection and limit above the sort keep their cumulative costs.
+fn parallelize_sort(
+    ctx: &crate::engine::cbo::CboContext,
+    plan: &mut PhysicalPlan,
+    degree: u32,
+    mode: ParallelMode,
+) -> bool {
+    use crate::engine::cbo::operator_cost;
+    let sort_degree = if parallel_planner_config().sort_disabled {
+        1
+    } else {
+        degree
+    };
     match plan {
         PhysicalPlan::Sort {
             input,
@@ -9179,9 +9375,21 @@ fn parallelize_sort_inner(plan: &mut PhysicalPlan, degree: u32, mode: ParallelMo
         } => {
             // CBO mode: only flip when input is already parallel.
             if mode == ParallelMode::CostBased && !plan_contains_parallel(input) {
-                return;
+                return false;
             }
-            let new_cost = parallel_cost_from_serial(*cost, degree);
+            let new_cost = operator_cost::parallel_order(
+                ctx,
+                &plan_cost(input),
+                self::estimated_rows(input),
+                plan_output_width(input),
+                sort_keys_in_plan(input, order_by),
+                None,
+                sort_degree,
+            );
+            if sort_degree <= 1 {
+                *cost = new_cost;
+                return true;
+            }
             let new_rows = *estimated_rows;
             let placeholder = PhysicalPlan::CteScan {
                 name: String::new(),
@@ -9217,9 +9425,21 @@ fn parallelize_sort_inner(plan: &mut PhysicalPlan, degree: u32, mode: ParallelMo
             cost,
         } => {
             if mode == ParallelMode::CostBased && !plan_contains_parallel(input) {
-                return;
+                return false;
             }
-            let new_cost = parallel_cost_from_serial(*cost, degree);
+            let new_cost = operator_cost::parallel_order(
+                ctx,
+                &plan_cost(input),
+                self::estimated_rows(input),
+                plan_output_width(input),
+                sort_keys_in_plan(input, order_by),
+                Some(*k),
+                sort_degree,
+            );
+            if sort_degree <= 1 {
+                *cost = new_cost;
+                return true;
+            }
             let new_rows = *estimated_rows;
             let k_owned = *k;
             let offset_owned = *offset;
@@ -9248,17 +9468,51 @@ fn parallelize_sort_inner(plan: &mut PhysicalPlan, degree: u32, mode: ParallelMo
                 cost: new_cost,
             };
         }
-        // Recurse through wrappers to find a deeper Sort/TopK.
-        PhysicalPlan::Limit { input, .. }
-        | PhysicalPlan::Projection { input, .. }
+        PhysicalPlan::Projection {
+            input,
+            cost,
+            distinct: false,
+            estimated_rows,
+            ..
+        } => {
+            if !parallelize_sort(ctx, input, degree, mode) {
+                return false;
+            }
+            *cost = operator_cost::projection(
+                &plan_cost(input),
+                *estimated_rows,
+                plan_output_width(input),
+            );
+        }
+        PhysicalPlan::Limit {
+            input,
+            cost,
+            limit,
+            offset,
+            estimated_rows,
+            ..
+        } => {
+            if !parallelize_sort(ctx, input, degree, mode) {
+                return false;
+            }
+            *cost = operator_cost::limit(
+                &plan_cost(input),
+                *estimated_rows,
+                (limit.unwrap_or(0) as f64).max(*estimated_rows),
+                offset.unwrap_or(0) as f64,
+            );
+        }
+        PhysicalPlan::Projection { input, .. }
         | PhysicalPlan::WindowAgg { input, .. }
         | PhysicalPlan::StreamingDistinct { input, .. }
         | PhysicalPlan::HashAggregate { input, .. }
         | PhysicalPlan::ParallelHashAggregate { input, .. } => {
-            parallelize_sort_inner(input, degree, mode);
+            parallelize_sort(ctx, input, degree, mode);
+            return false;
         }
-        _ => {}
+        _ => return false,
     }
+    true
 }
 
 /// Phase 3: replace `HashAggregate { input }` with
@@ -10034,9 +10288,6 @@ fn parallelize_seq_scans(
                 // `effective_degree_for_pages` cap is the real safety
                 // net.
             }
-            // Keep parallel costing deliberately simple: any parallel
-            // version of a serial operator is estimated as half of the
-            // equivalent non-parallel cost, independent of worker count.
             let degree = cpu_bound_parallel_degree(degree);
             if degree <= 1 {
                 return;
@@ -10153,21 +10404,14 @@ fn parallelize_seq_scans(
             hint_note,
             projected_columns,
         } => {
-            if (*reverse || table.schema.is_partitioned() || order_sensitive) && !index.is_global()
-                || index.is_global() && index.has_multi_valued_parts()
-            {
-                return;
-            }
-            // Generic parameter bounds can make a tiny probe parallel.
-            let bound_has_param = low
-                .as_ref()
-                .map(|b| b.key.contains_param())
-                .unwrap_or(false)
-                || high
-                    .as_ref()
-                    .map(|b| b.key.contains_param())
-                    .unwrap_or(false);
-            if bound_has_param {
+            if !parallel_range_eligible(
+                table,
+                index,
+                low.as_ref(),
+                high.as_ref(),
+                *reverse,
+                order_sensitive,
+            ) {
                 return;
             }
             let degree = cpu_bound_parallel_degree(degree);
@@ -10988,49 +11232,12 @@ fn index_order_covers_order_by(
     if let Some(filter) = filter {
         collect_index_constraints(table, filter, &mut eq_columns, &mut ranges);
     }
-    eq_columns
-        .retain(|column, value| index_bounds::equality_fixes_order_value(table, column, value));
-    let mut index_pos = 0usize;
-    while index_pos < index.columns.len()
-        && eq_columns.contains_key(&normalize_expr_column(&index.columns[index_pos]))
-    {
-        index_pos += 1;
-    }
-    for item in order_by {
-        let Some(column) = expr_column_name(&item.expr) else {
-            return false;
-        };
-        let column = normalize_expr_column(column);
-        if eq_columns.contains_key(&column) {
-            continue;
-        }
-        let mut matched = false;
-        while index_pos < index.columns.len() {
-            let index_column = normalize_expr_column(&index.columns[index_pos]);
-            if index_column == column {
-                if index.column_prefix_len(index_pos).is_some() {
-                    return false;
-                }
-                index_pos += 1;
-                matched = true;
-                break;
-            }
-            if eq_columns.contains_key(&index_column) {
-                index_pos += 1;
-                continue;
-            }
-            return false;
-        }
-        if !matched
-            || table
-                .columns
-                .iter()
-                .all(|schema_col| !schema_col.name.eq_ignore_ascii_case(&column))
-        {
-            return false;
-        }
-    }
-    true
+    index_bounds::covers_order_by(
+        table,
+        index,
+        eq_columns,
+        order_by.iter().map(|item| expr_column_name(&item.expr)),
+    )
 }
 
 fn validate_table_index_hints(table: &TableRef, schema: &TableSchema) -> Result<(), QueryError> {
@@ -11140,10 +11347,29 @@ pub(crate) fn try_plan_cte_scan(table: &TableRef) -> Option<PhysicalPlan> {
     // materialisation) it carries the CTE body plan's estimated row count so
     // the CteScan does not collapse to rows=0.
     let estimated_rows = cte.estimated_rows;
+    let mut columns = cte.columns.clone();
+    for column in &mut columns {
+        column.source.materialize_aggregate_field();
+        if column.source.derived_origin.is_none() {
+            column.source.temporal_extremum = false;
+            column.source.numeric_field |= column.source.org_table.is_empty()
+                && matches!(
+                    column.column_type,
+                    ColumnType::LongLong
+                        | ColumnType::Long
+                        | ColumnType::Short
+                        | ColumnType::MediumInt
+                        | ColumnType::Tiny
+                        | ColumnType::Double
+                        | ColumnType::Float
+                        | ColumnType::Decimal { .. }
+                );
+        }
+    }
     Some(PhysicalPlan::CteScan {
         name: table.name.clone(),
         alias: table.alias.clone(),
-        columns: cte.columns.clone(),
+        columns,
         filter: None,
         estimated_rows,
         cost: crate::engine::cbo::Cost::scalar(estimated_rows),
@@ -11197,6 +11423,138 @@ fn cte_scan_selectivity(
         }
         _ => measured_cte_selectivity(stats, columns, predicate).unwrap_or(1.0),
     }
+}
+
+// Keep a measured mixed-domain estimate when the same scan also has
+// range predicates. A synthetic relation has no min/max of its own; use
+// the field origin for calendar ranges and the normal prior otherwise.
+fn projected_cte_selectivity(
+    db: &Database,
+    columns: &[Column],
+    predicate: &Expr,
+    synthetic: &TableSchema,
+    rows: f64,
+) -> Option<f64> {
+    if !matches!(
+        predicate,
+        Expr::Binary {
+            op: BinaryOp::And,
+            ..
+        }
+    ) {
+        return mixed_numeric_cte_selectivity(db, columns, predicate);
+    }
+    let terms = expr_conjuncts(predicate);
+    let (first, mut selectivity) = terms
+        .iter()
+        .enumerate()
+        .find_map(|(i, t)| mixed_numeric_cte_selectivity(db, columns, t).map(|sel| (i, sel)))?;
+    for (idx, term) in terms.into_iter().enumerate() {
+        if idx == first {
+            continue;
+        }
+        selectivity *= mixed_numeric_cte_selectivity(db, columns, term)
+            .or_else(|| cte_temporal_selectivity(db, columns, term))
+            .unwrap_or_else(|| estimate_filter_rows(synthetic, term, rows) / rows);
+    }
+    Some(selectivity.clamp(0.0, 1.0))
+}
+
+fn cte_origin(db: &Database, field: &Column) -> Option<Arc<TableSchema>> {
+    let origin = &field.source;
+    if origin.org_table.is_empty() || origin.org_name.is_empty() {
+        return None;
+    }
+    let table = if origin.schema.is_empty() {
+        db.table(&origin.org_table)
+    } else {
+        db.table(&format!("{}.{}", origin.schema, origin.org_table))
+    }
+    .ok()?;
+    (!table.system && !table.row_security.enabled && table.stats.row_count > 0).then_some(table)
+}
+
+fn cte_temporal_selectivity(db: &Database, columns: &[Column], predicate: &Expr) -> Option<f64> {
+    let Expr::Binary { left, op, right } = predicate else {
+        return None;
+    };
+    if !matches!(
+        op,
+        BinaryOp::Gt | BinaryOp::GtEq | BinaryOp::Lt | BinaryOp::LtEq
+    ) {
+        return None;
+    }
+    let (idx, op, bound) = if let Some(i) = cte_col_index(left, columns) {
+        (i, *op, right)
+    } else {
+        (cte_col_index(right, columns)?, flip_cmp(*op), left)
+    };
+    let field = columns.get(idx)?;
+    if field.column_type != ColumnType::DateTime {
+        return None;
+    }
+    let bound = Value::DateTime(index_bounds::typed_calendar_second(bound)?);
+    let table = cte_origin(db, field)?;
+    let rows = table.stats.row_count as f64;
+    Some(estimate_column_predicate_rows(&table, &field.source.org_name, op, &bound, rows) / rows)
+}
+
+/// A derived field has no histogram of its own. For a direct text field
+/// compared with an integer, use the original frequency distribution as
+/// a prior. Distinct spellings can share one numeric value (including the
+/// empty string). This is cost evidence only, never a constraint or proof.
+fn mixed_numeric_cte_selectivity(
+    db: &Database,
+    columns: &[Column],
+    predicate: &Expr,
+) -> Option<f64> {
+    let Expr::Binary { left, op, right } = predicate else {
+        return None;
+    };
+    if !matches!(op, BinaryOp::Eq | BinaryOp::NotEq) {
+        return None;
+    }
+    let (idx, bound) = if let Some(i) = cte_col_index(left, columns) {
+        (i, right)
+    } else {
+        (cte_col_index(right, columns)?, left)
+    };
+    let field = &columns[idx];
+    if field.column_type != ColumnType::VarString
+        || !matches!(
+            bound.as_ref(),
+            Expr::Literal(crate::parser::Literal::Int(_) | crate::parser::Literal::UInt(_))
+                | Expr::BoundValue(Value::Int(_) | Value::UInt(_))
+                | Expr::Placeholder(_)
+        )
+    {
+        return None;
+    }
+    let target = match expr_literal_value(bound)? {
+        Value::Int(v) => v as f64,
+        Value::UInt(v) => v as f64,
+        _ => return None,
+    };
+    let table = cte_origin(db, field)?;
+    let stats = table
+        .stats
+        .columns
+        .get(&field.source.org_name.to_ascii_lowercase())?;
+    if !stats.frequency.complete
+        || stats.frequency.source == crate::storage::FrequencySource::LowerBound
+    {
+        return None;
+    }
+    let mut hits = 0u64;
+    for freq in &stats.top_values {
+        let text = crate::types::value_str(&freq.value)?;
+        if (crate::util::decimal::parse_lenient_f64(text).value == target) == (*op == BinaryOp::Eq)
+        {
+            hits = hits.saturating_add(freq.count);
+        }
+    }
+    // A historical or sampled absence does not prove an empty result.
+    (hits > 0).then(|| (hits as f64 / table.stats.row_count as f64).min(1.0))
 }
 
 /// An absent or capped distinct count carries no evidence about an equality.
@@ -12130,15 +12488,18 @@ fn find_spatial_index_for_column<'a>(
     })
 }
 
-/// Detect a spatial-index-driving predicate in `expr`'s top-level conjuncts:
-/// `pred(col, const)` / `pred(const, col)` where `col` carries a SPATIAL index
-/// and the other operand is a constant geometry. Returns the index and the
-/// constant geometry's MBR (the R-tree search window).
+/// Compare independently valid windows. Intersecting the windows is unsafe:
+/// a single large object may touch two disjoint windows.
 fn find_spatial_index_scan<'a>(
+    db: &Database,
     table: &'a TableSchema,
     expr: &Expr,
     hints: &ScanHints<'_>,
-) -> Option<(&'a IndexSchema, SpatialProbe)> {
+    storage_ids: Option<&[u64]>,
+) -> Option<(&'a IndexSchema, SpatialProbe, f64)> {
+    let mut best = None;
+    let mut best_fraction = f64::INFINITY;
+    let mut sample_budget = 16usize;
     for conj in expr_conjuncts(expr) {
         let Expr::Function { name, args, .. } = conj else {
             continue;
@@ -12171,78 +12532,88 @@ fn find_spatial_index_scan<'a>(
             if expr_has_column_ref(&args[const_i]) {
                 continue;
             }
-            // A prepared parameter must remain an execution-time probe even
-            // when the first execution already has a bound value. Baking that
-            // first value into the cached physical plan makes later COM_STMT
-            // executions probe the wrong MBR and also lets parameter values
-            // change physical-plan state.
-            if expr_has_placeholder(&args[const_i]) || !expr_is_deterministic(&args[const_i]) {
-                return Some((
-                    index,
-                    SpatialProbe::Parameter {
-                        expr: args[const_i].clone(),
-                        function: name.to_ascii_uppercase(),
-                        column_first: col_i == 0,
-                    },
-                ));
+            let operand = &args[const_i];
+            // A per-row volatile expression cannot be used as a scan key.
+            let deterministic = expr_is_deterministic(operand);
+            if !deterministic && !matches!(operand, Expr::UserVariable(_)) {
+                return best;
             }
-            // Fold the constant geometry operand and take its MBR as the
-            // search window. `&[]` is safe — we just confirmed no column ref.
-            let Ok(crate::types::Value::Geometry(bytes)) =
-                crate::engine::expr::eval_expr_legacy(&args[const_i], table, &[])
-            else {
-                return Some((
-                    index,
-                    SpatialProbe::Parameter {
-                        expr: args[const_i].clone(),
-                        function: name.to_ascii_uppercase(),
-                        column_first: col_i == 0,
-                    },
-                ));
+            let function = name.to_ascii_uppercase();
+            let column_first = col_i == 0;
+            // Do not move runtime diagnostics or cache bound values. Only
+            // compare consecutive safe, constant windows before a dynamic one.
+            let dynamic = || SpatialProbe::Parameter {
+                expr: operand.clone(),
+                function: function.clone(),
+                column_first,
             };
-            let geometry = crate::engine::geo::read_geometry(&bytes).ok()?;
-            if geometry
-                .geom
-                .dimension()
-                .is_some_and(|dimension| dimension > 0)
-                && crate::engine::geo::srs::find(geometry.srid)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|srs| srs.kind == crate::engine::geo::srs::SrsKind::Geographic)
-            {
-                // Keep validation at execution even if a planar envelope would
-                // produce no candidates and hide the unsupported-SRS error.
-                return Some((
-                    index,
-                    SpatialProbe::Parameter {
-                        expr: args[const_i].clone(),
-                        function: name.to_ascii_uppercase(),
-                        column_first: col_i == 0,
-                    },
-                ));
+            let constant = || {
+                if expr_has_placeholder(operand) || !deterministic {
+                    return None;
+                }
+                let value = crate::engine::expr::eval_expr_legacy(operand, table, &[]).ok()?;
+                let geometry = crate::engine::geo::sql::geom_value(&value, &function).ok()?;
+                if !matches!(column.data_type,DataTypeKind::Geometry{srid:Some(id),..} if id==geometry.srid)
+                {
+                    return None;
+                }
+                if !matches!(geometry.geom, crate::engine::geo::types::Geom::Point(_))
+                    && crate::engine::geo::srs::find(geometry.srid).ok()??.kind
+                        == crate::engine::geo::srs::SrsKind::Geographic
+                {
+                    return None;
+                }
+                Some((geometry.geom.mbr()?, geometry.srid))
+            };
+            let Some((m, srid)) = constant() else {
+                return best.or_else(|| Some((index, dynamic(), 0.3)));
+            };
+            let ids;
+            let leaves = if let Some(ids) = storage_ids {
+                ids
+            } else if table.is_partitioned() {
+                ids = table.storage_ids();
+                ids.as_slice()
+            } else {
+                std::slice::from_ref(&table.id)
+            };
+            let mut weighted = 0.0;
+            let mut weight = 0.0;
+            let samples = leaves.len().min(4).min(sample_budget);
+            for i in 0..samples {
+                let id = leaves[i * leaves.len() / samples];
+                let rows = table
+                    .stats
+                    .partition_stats
+                    .get(&id)
+                    .map_or(1., |s| s.row_count.max(1) as f64);
+                weighted += rows
+                    * db.spatial_estimate_fraction(id, &index.name, m)
+                        .unwrap_or(0.3);
+                weight += rows;
             }
-            if let Some(m) = geometry.geom.mbr() {
-                return Some((
+            sample_budget -= samples;
+            let fraction = if weight > 0. { weighted / weight } else { 0.3 };
+            if fraction < best_fraction {
+                best_fraction = fraction;
+                best = Some((
                     index,
                     SpatialProbe::Constant {
                         mbr: [m.minx, m.miny, m.maxx, m.maxy],
-                        srid: crate::engine::geo::read_geometry(&bytes).ok()?.srid,
-                        function: name.to_ascii_uppercase(),
-                        column_first: col_i == 0,
+                        srid,
+                        function,
+                        column_first,
                     },
+                    fraction,
                 ));
             }
-            return Some((
-                index,
-                SpatialProbe::Parameter {
-                    expr: args[const_i].clone(),
-                    function: name.to_ascii_uppercase(),
-                    column_first: col_i == 0,
-                },
-            ));
+            if sample_budget == 0 {
+                return best;
+            }
+            break;
         }
     }
-    None
+    best
 }
 
 /// Enumerate every public vector index over `column` whose persisted distance
@@ -12789,8 +13160,9 @@ fn try_knn_vector_scan(
                 index.vector_meta().default_ef_search.map(u64::from),
                 k,
             ) as f64;
-            let fanout = index.vector_meta().m as f64 + total_rows.max(2.0).ln();
-            ef * fanout * lane_cost
+            let population = filtered_vector::vector_index_population(table, index, total_rows);
+            let fanout = index.vector_meta().m as f64 + population.max(2.0).ln();
+            (ef * fanout).min(population) * lane_cost
         }
         crate::storage::schema::VectorAlgo::Ivf => {
             let nlist = estimate_ivf_lists(db, table, index, total_rows);
@@ -13493,14 +13865,19 @@ fn choose_scan_for_source(
                 // Use a measured NDV only when it describes the predicate.
                 // A blanket floor for large spools turns selective lookups
                 // into full hash builds, especially across LIMIT barriers.
-                let output_rows = crate::engine::executor::cte::lookup_cte(name)
-                    .and_then(|cte| {
-                        cte.stats
-                            .as_ref()
-                            .and_then(|stats| measured_cte_selectivity(stats, columns, &predicate))
-                    })
-                    .map(|sel| (total_rows * sel).max(1.0))
-                    .unwrap_or_else(|| estimate_filter_rows(&table.schema, &predicate, total_rows));
+                let output_rows =
+                    projected_cte_selectivity(db, columns, &predicate, &table.schema, total_rows)
+                        .or_else(|| {
+                            crate::engine::executor::cte::lookup_cte(name).and_then(|cte| {
+                                cte.stats.as_ref().and_then(|stats| {
+                                    measured_cte_selectivity(stats, columns, &predicate)
+                                })
+                            })
+                        })
+                        .map(|sel| (total_rows * sel).max(1.0))
+                        .unwrap_or_else(|| {
+                            estimate_filter_rows(&table.schema, &predicate, total_rows)
+                        });
                 *scan_filter = Some(predicate);
                 *estimated_rows = output_rows;
                 *cost = crate::engine::cbo::Cost::scalar(total_rows);
@@ -14543,23 +14920,65 @@ fn choose_scan_checked(
             });
         }
     }
+    // Price the same heap alternative for all competing access paths.
+    // TopWindow does not currently admit the parallel scan rewrite. An
+    // offset alone does not imply TopWindow: small pages still use TopK.
+    let blocking_order = hints.blocking_order_offset.is_some_and(|offset| {
+        if offset == 0 {
+            return true;
+        }
+        let Some(k) = hints
+            .limit_with_offset
+            .filter(|k| *k <= topk_max_heap_from_env())
+        else {
+            return false;
+        };
+        let keys = operator_cost::SortKeys::fixed(hints.order_by.len());
+        let topk = operator_cost::top_k_with_keys(
+            &ctx,
+            &seq_cost,
+            seq_output_rows,
+            k as f64,
+            row_width,
+            keys,
+        );
+        let window = operator_cost::top_window_with_keys(
+            &ctx,
+            &seq_cost,
+            seq_output_rows,
+            k.saturating_sub(offset) as f64,
+            offset as f64,
+            row_width,
+            keys,
+        );
+        topk.weighted_total() <= window.weighted_total()
+    });
+    let anticipated_scan = || {
+        anticipated_seq_scan_cost_parts(
+            table,
+            seq_output_rows,
+            selected_seq_access_rows,
+            seq_cost,
+            hints,
+            blocking_order,
+        )
+    };
     // SPATIAL search: a spatial predicate over a SPATIAL-indexed geometry
     // column with a constant query geometry is driven by the R-tree. The
     // residual `filter` is the full WHERE — re-checked per candidate row so
     // the R-tree's MBR superset is filtered down to the exact answer.
-    if let Some((sp_index, query_probe)) =
-        find_spatial_index_scan(&table.schema, expr, hints).filter(|_| !exact_unique_lookup)
+    if let Some((sp_index, query_probe, fraction)) = (!exact_unique_lookup)
+        .then(|| {
+            find_spatial_index_scan(
+                db,
+                &table.schema,
+                expr,
+                hints,
+                static_storage_ids.as_deref(),
+            )
+        })
+        .flatten()
     {
-        let fraction = match &query_probe {
-            SpatialProbe::Constant { mbr, .. } if !table.schema.is_partitioned() => db
-                .spatial_estimate_fraction(
-                    table.schema.id,
-                    &sp_index.name,
-                    crate::engine::geo::Mbr::new(mbr[0], mbr[1], mbr[2], mbr[3]),
-                )
-                .unwrap_or(0.3),
-            _ => 0.3,
-        };
         let candidates = (total_rows * fraction).clamp(1.0, total_rows.max(1.0));
         // R-tree candidates still pay MVCC heap reads and the complete
         // predicate. A LIMIT bounds qualifying output, not candidate visits.
@@ -14569,18 +14988,15 @@ fn choose_scan_checked(
             .row_goal
             .map_or(output_rows, |goal| output_rows.min(goal as f64));
         let mut cost = operator_cost::index_lookup(&ctx, 2.0, access_rows, table_pages, row_width);
-        let residual_cpu = qual_cpu * access_rows;
+        // In addition to heap decode, each hit pays a visibility-set lookup
+        // and conversion from a stored row into the residual evaluator.
+        let residual_cpu =
+            (qual_cpu + crate::engine::cbo::cbo_consts().cpu_tuple_cost()) * access_rows;
         cost.total += residual_cpu;
         cost.cpu_units += residual_cpu;
         // Spatial navigation is serial, whereas a winning heap scan can
         // later be parallelized. Compare the paths on that same basis.
-        let seq_candidate_cost = anticipated_seq_scan_cost_parts(
-            table,
-            seq_output_rows,
-            selected_seq_access_rows,
-            seq_cost,
-            hints,
-        );
+        let seq_candidate_cost = anticipated_scan();
         let forced = hints.index_hints.iter().any(|hint| {
             matches!(hint.hint_type, IndexHintType::Force)
                 && hint
@@ -14669,13 +15085,7 @@ fn choose_scan_checked(
                 matches!(hint.hint_type, IndexHintType::Force)
                     && matches!(hint.scope, IndexHintScope::All | IndexHintScope::Join)
             });
-            let scan_cost = anticipated_seq_scan_cost_parts(
-                table,
-                seq_output_rows,
-                selected_seq_access_rows,
-                seq_cost,
-                hints,
-            );
+            let scan_cost = anticipated_scan();
             if !has_query_use_index
                 && !forced_index
                 && (keyset_exceeds_table || total_rows >= 50_000.0)
@@ -14733,13 +15143,7 @@ fn choose_scan_checked(
         let local_cost = index_choice
             .as_ref()
             .map_or(f64::INFINITY, |(_, cost)| *cost);
-        let scan_cost = anticipated_seq_scan_cost_parts(
-            table,
-            seq_output_rows,
-            selected_seq_access_rows,
-            seq_cost,
-            hints,
-        );
+        let scan_cost = anticipated_scan();
         if choice.is_forced(hints)
             || (choice.cost.weighted_total() <= local_cost
                 && choice.cost.weighted_total() <= scan_cost.weighted_total())
@@ -14757,16 +15161,16 @@ fn choose_scan_checked(
             .as_ref()
             .map(|(access, _)| estimate_index_access_rows(&table.schema, access, total_rows))
             .unwrap_or(total_rows);
-        let intersection_reduces_heap = matches!(&merge.node, IndexMergeNode::Intersection { .. })
+        // The independence estimate alone is weak evidence for paying
+        // extra to sort unordered RowIds when the single-index candidates
+        // fit in one page worth of rows. Still allow a cheaper intersection,
+        // ordered streams, large heap reductions and explicit hints.
+        let intersection_reduces_heap = matches!(&merge.node,
+            IndexMergeNode::Intersection { children }
+                if children.iter().all(IndexMergeNode::is_row_id_ordered)
+                    || single_access_rows * table_pages > total_rows)
             && merge.rows * 4.0 < single_access_rows;
-        let scan_cost = anticipated_seq_scan_cost_parts(
-            table,
-            seq_output_rows,
-            selected_seq_access_rows,
-            seq_cost,
-            hints,
-        )
-        .weighted_total();
+        let scan_cost = anticipated_scan().weighted_total();
         if forced_index_merge
             || ((merge.cost < single_cost || intersection_reduces_heap) && merge.cost < scan_cost)
         {
@@ -14823,13 +15227,7 @@ fn choose_scan_checked(
             &possible_keys,
         ) {
             let ordered_limit = hints.limit_with_offset.unwrap_or(usize::MAX);
-            let scan_cost = anticipated_seq_scan_cost_parts(
-                table,
-                seq_output_rows,
-                selected_seq_access_rows,
-                seq_cost,
-                hints,
-            );
+            let scan_cost = anticipated_scan();
             let unordered_cost = anticipated_ordered_limit_cost(
                 &ctx,
                 scan_cost,
@@ -15001,26 +15399,21 @@ fn choose_scan_checked(
             let cost_output_rows = scan_row_goal
                 .map(|goal| estimated_rows.min(goal as f64))
                 .unwrap_or(estimated_rows);
-            let effective_table_pages = if will_cover {
-                0.0
-            } else {
-                table_pages_for_index_nlj_lookup(
-                    choice.index.unique && exact,
-                    table_pages,
-                    keys.len() as f64,
-                )
-            };
-            let mut cost = operator_cost::index_lookup(
+            let mut cost = multi_lookup_cost(
                 &ctx,
-                height,
+                &table.schema,
+                &choice.index,
+                keys.len(),
+                exact,
+                will_cover,
                 cost_access_rows,
-                effective_table_pages,
+                total_rows,
+                table_pages,
                 row_width,
             );
             let qual_cpu = qual_cpu * cost_access_rows;
-            let probe_cpu = extra_multi_lookup_cpu(height, keys.len());
-            cost.total += qual_cpu + probe_cpu;
-            cost.cpu_units += qual_cpu + probe_cpu;
+            cost.total += qual_cpu;
+            cost.cpu_units += qual_cpu;
             PhysicalPlan::IndexMultiLookup {
                 table: table.clone(),
                 index: choice.index,
@@ -15104,13 +15497,7 @@ fn choose_scan_checked(
                     },
                 );
                 let residual_qual_cpu = qual_cpu * cost_access_rows;
-                let seq_candidate_cost = anticipated_seq_scan_cost_parts(
-                    table,
-                    seq_output_rows,
-                    selected_seq_access_rows,
-                    seq_cost,
-                    hints,
-                );
+                let seq_candidate_cost = anticipated_scan();
                 crate::engine::cbo::trace::event(
                     "scan_candidates",
                     serde_json::json!({
@@ -15263,38 +15650,102 @@ fn choose_scan_checked(
         //     the index choice.
         let ordered_cost_comparable = !order_preserving_with_limit || ordered_limit.is_some();
         if !index.primary && ordered_cost_comparable && total_rows > 0.0 && matched > 1000.0 {
-            let scan_cost = anticipated_seq_scan_cost_parts(
-                table,
-                seq_output_rows,
-                selected_seq_access_rows,
-                seq_cost,
-                hints,
+            let scan_cost = anticipated_scan();
+            // A heap scan under Sort/TopK may run in parallel. Give an
+            // unordered, splittable range the same opportunity. An ordered
+            // index can instead avoid sorting and sometimes stop early.
+            let mut index_candidate = *index_cost;
+            let degree = cpu_bound_parallel_degree(
+                requested_parallel_degree(hints.query_hints)
+                    .unwrap_or_else(default_parallel_degree),
             );
-            let complete_seq_cost = ordered_limit
-                .map(|limit| {
-                    anticipated_ordered_limit_cost(
-                        &ctx,
-                        scan_cost,
-                        seq_output_rows,
-                        row_width,
-                        limit,
-                        hints.order_by.len(),
-                    )
-                })
-                .unwrap_or(scan_cost)
-                .weighted_total();
+            if blocking_order && !order_preserving && degree > 1 {
+                if let PhysicalPlan::IndexRangeScan {
+                    low,
+                    high,
+                    reverse,
+                    estimated_rows,
+                    ..
+                } = &index_plan
+                {
+                    if parallel_range_eligible(
+                        table,
+                        index,
+                        low.as_ref(),
+                        high.as_ref(),
+                        *reverse,
+                        false,
+                    ) && cbo_wants_parallel_for_index_range_scan(
+                        *estimated_rows,
+                        matched,
+                        *index_cost,
+                        degree,
+                    ) {
+                        index_candidate = parallel_cost_from_serial(*index_cost, degree);
+                    }
+                }
+            }
+            let with_order = |input: crate::engine::cbo::Cost, rows: f64, parallel: bool| {
+                let workers = if parallel && !parallel_planner_config().sort_disabled {
+                    degree
+                } else {
+                    1
+                };
+                operator_cost::parallel_order(
+                    &ctx,
+                    &input,
+                    rows,
+                    row_width,
+                    operator_cost::SortKeys::fixed(hints.order_by.len()),
+                    hints
+                        .limit_with_offset
+                        .filter(|k| *k <= topk_max_heap_from_env()),
+                    workers,
+                )
+            };
+            let seq_parallel = scan_cost.total < seq_cost.total;
+            let complete_seq_cost = if blocking_order || ordered_limit.is_some() {
+                with_order(scan_cost, seq_output_rows, seq_parallel)
+            } else {
+                scan_cost
+            }
+            .weighted_total();
+            let complete_index_cost = if blocking_order && !order_preserving {
+                with_order(
+                    index_candidate,
+                    estimated_rows(&index_plan),
+                    index_candidate.total < index_cost.total,
+                )
+            } else {
+                index_candidate
+            }
+            .weighted_total();
             if let Some(row_goal) = ordered_limit {
                 crate::engine::cbo::trace::event(
                     "ordered_limit_scan_candidates",
                     serde_json::json!({
                         "table": table.schema.name,
                         "limit_with_offset": row_goal,
-                        "ordered_index_cost": index_cost.weighted_total(),
+                        "ordered_index_cost": complete_index_cost,
                         "unordered_scan_with_order_cost": complete_seq_cost,
                     }),
                 );
+            } else if matches!(index_plan, PhysicalPlan::IndexMultiLookup { .. }) {
+                crate::engine::cbo::trace::event(
+                    "multi_lookup_candidates",
+                    serde_json::json!({
+                        "table": table.schema.name,
+                        "index": index.name,
+                        "candidate_rows": matched,
+                        "serial_scan_cost": seq_cost.total,
+                        "scan_cost": scan_cost.total,
+                        "index_cost": index_cost.total,
+                        "complete_scan_cost": complete_seq_cost,
+                        "complete_index_cost": complete_index_cost,
+                    }),
+                );
             }
-            if complete_seq_cost <= index_cost.weighted_total() {
+            if complete_seq_cost <= complete_index_cost {
                 let (seq_filter, seq_possible_keys) = seq_fallback_inputs
                     .expect("dense heap access retains sequential fallback inputs");
                 return Ok(set_scan_query_hint_note(
@@ -15410,22 +15861,40 @@ fn range_scan_mrr_chunk_rows() -> Option<f64> {
     Some(crate::engine::cbo::PLANNING_MRR_WINDOW_ROWS)
 }
 
+fn parallel_range_eligible(
+    table: &PlanTable,
+    index: &IndexSchema,
+    low: Option<&IndexBound>,
+    high: Option<&IndexBound>,
+    reverse: bool,
+    order_sensitive: bool,
+) -> bool {
+    let eligible = if index.is_global() {
+        !index.has_multi_valued_parts()
+    } else {
+        !reverse && !table.schema.is_partitioned() && !order_sensitive
+    };
+    eligible
+        && ![low, high]
+            .into_iter()
+            .flatten()
+            .any(|b| b.key.contains_param())
+}
+
 fn anticipated_seq_scan_cost_parts(
     table: &PlanTable,
     estimated_rows: f64,
     access_rows: f64,
     serial: crate::engine::cbo::Cost,
     hints: &ScanHints<'_>,
+    blocking_order: bool,
 ) -> crate::engine::cbo::Cost {
-    let parallel_disabled = hints
-        .query_hints
-        .iter()
-        .any(|hint| matches!(hint, crate::parser::QueryHint::NoParallel))
-        || parallel_planner_config().disabled;
-    if parallel_disabled || hints.row_goal.is_some() || !hints.order_by.is_empty() {
+    if hints.row_goal.is_some() || (!hints.order_by.is_empty() && !blocking_order) {
         return serial;
     }
-    let degree = cpu_bound_parallel_degree(default_parallel_degree());
+    let degree = cpu_bound_parallel_degree(
+        requested_parallel_degree(hints.query_hints).unwrap_or_else(default_parallel_degree),
+    );
     if degree > 1
         && cbo_wants_parallel_for_seqscan(
             estimated_rows,
@@ -16989,6 +17458,16 @@ fn selectivity_signature_impl(
 /// predicate that will actually run and prevents an existing heavy value from
 /// being mistaken for an absent residual value.
 fn stats_values_equal(left: &Value, right: &Value) -> bool {
+    // Use the executor's borrowed text lane under the active column
+    // collation. Numeric coercion and raw bytes still need compare_values.
+    if let (Some(l), Some(r)) = (
+        crate::types::value_str(left),
+        crate::types::value_str(right),
+    ) {
+        if let Some(ordering) = crate::engine::expr::compare_borrowed_strings(l, r) {
+            return ordering.is_eq();
+        }
+    }
     crate::engine::expr::compare_values(left, right)
         .is_ok_and(|ordering| ordering == std::cmp::Ordering::Equal)
 }
@@ -17107,6 +17586,7 @@ fn compact_key_only_group_state_bytes(
     if !aggregates.is_empty() || group_by.is_empty() || group_by.len() > 8 {
         return None;
     }
+    let types = PhysicalExprTypes::new(plan);
     for expr in group_by {
         let expr = match expr {
             Expr::GroupKeyRef { expr, .. } => expr,
@@ -17114,7 +17594,7 @@ fn compact_key_only_group_state_bytes(
         };
         if expr_column_name(expr).is_none()
             || !matches!(
-                crate::engine::executor::select::plan::physical_expr_type(plan, expr).kind,
+                types.infer(expr).kind,
                 ExprTypeKind::Integer {
                     unsigned: false,
                     ..
@@ -17374,6 +17854,9 @@ struct ScanHints<'a> {
     /// Scan enumeration uses it to compare the complete HashAgg alternative
     /// with an order-preserving streaming aggregate.
     aggregate_state_bytes_per_group: Option<f64>,
+    /// Offset for simple ORDER BY shapes where a heap scan can feed a
+    /// blocking Sort/TopK. A deep page may instead require TopWindow.
+    blocking_order_offset: Option<usize>,
     /// LIMIT + OFFSET for a non-blocking single-table ORDER BY shape. An index
     /// that provides the requested order can stop after this goal; an
     /// unordered scan must include TopK/Sort before its cost is comparable.
@@ -17450,6 +17933,7 @@ impl<'a> ScanHints<'a> {
             order_by: &[],
             group_by: &[],
             aggregate_state_bytes_per_group: None,
+            blocking_order_offset: None,
             limit_with_offset: None,
             row_goal: None,
             required_columns: None,
@@ -18697,6 +19181,15 @@ pub(crate) fn with_planning_params<R>(params: &[Value], f: impl FnOnce() -> R) -
     f()
 }
 
+/// Bound value of `index` for proofs about its domain. Admission plans a
+/// statement before the execution bindings exist, so planning bindings win.
+pub(crate) fn with_planning_param<R>(index: usize, f: impl FnOnce(Option<&Value>) -> R) -> R {
+    PLANNING_PARAMS.with(|slot| match slot.borrow().as_ref() {
+        Some(values) => f(values.get(index)),
+        None => crate::engine::params::with_current_param(index, f),
+    })
+}
+
 /// Schema-only consumers may inspect a planning parameter's SQL domain.
 /// Do not expose or substitute its value into a reusable expression tree.
 pub(crate) fn planning_parameter_domain(
@@ -19067,6 +19560,61 @@ fn extra_multi_lookup_cpu(height: f64, keys: usize) -> f64 {
     keys.saturating_sub(1) as f64 * height * crate::engine::cbo::cbo_consts().cpu_index_tuple_cost()
 }
 
+/// A short IN list can produce many RIDs per key. The vector reader
+/// gathers them in key order and groups heap fetches within each batch,
+/// so a page can be probed again in the next batch even on a warm cache.
+#[allow(clippy::too_many_arguments)]
+fn multi_lookup_cost(
+    ctx: &crate::engine::cbo::CboContext,
+    table: &TableSchema,
+    index: &IndexSchema,
+    probes: usize,
+    exact: bool,
+    covering: bool,
+    rows: f64,
+    total_rows: f64,
+    table_pages: f64,
+    row_width: f64,
+) -> crate::engine::cbo::Cost {
+    use crate::engine::cbo::operator_cost;
+    let height = index_cost_height(table, index, total_rows);
+    let unique = index.unique && exact;
+    let mut cost = if covering || unique || rows <= probes as f64 {
+        let pages = if covering {
+            0.0
+        } else {
+            table_pages_for_index_nlj_lookup(unique, table_pages, probes as f64)
+        };
+        operator_cost::index_lookup(ctx, height, rows, pages, row_width)
+    } else {
+        // Use the stable vector batch size, never a live work-area grant.
+        let window = crate::engine::executor::vec::DEFAULT_BATCH_ROWS as f64;
+        let estimate = operator_cost::estimate_index_range_scan(
+            ctx,
+            operator_cost::IndexRangeScanInput {
+                index_height: height,
+                leaf_pages: index_cost_leaf_pages(table, index, rows, total_rows),
+                matched_rows: rows,
+                table_rows: total_rows,
+                table_pages,
+                output_width: row_width,
+                correlation: index_cost_correlation(table, index),
+                mrr_chunk_rows: Some(window),
+            },
+        );
+        // Nonunique probes also deduplicate RIDs before heap access.
+        let dedup = rows * ctx.model.cpu_operator_cost;
+        let mut cost = estimate.cost;
+        cost.total += dedup;
+        cost.cpu_units += dedup;
+        cost
+    };
+    let routing = extra_multi_lookup_cpu(height, probes);
+    cost.total += routing;
+    cost.cpu_units += routing;
+    cost
+}
+
 fn effective_index_access_cost(
     ctx: &crate::engine::cbo::CboContext,
     table: &TableSchema,
@@ -19099,21 +19647,21 @@ fn effective_index_access_cost(
             cost
         }
         IndexAccessKind::MultiLookup { keys, exact } => {
-            let effective_table_pages = if will_cover {
-                0.0
-            } else {
-                table_pages_for_index_nlj_lookup(
-                    access.index.unique && *exact,
-                    table_pages,
-                    keys.len() as f64,
-                )
-            };
-            let mut cost =
-                operator_cost::index_lookup(ctx, height, rows, effective_table_pages, row_width);
+            let mut cost = multi_lookup_cost(
+                ctx,
+                table,
+                &access.index,
+                keys.len(),
+                *exact,
+                will_cover,
+                rows,
+                total_rows,
+                table_pages,
+                row_width,
+            );
             let qual_cpu = qual_cost_per_row(expr) * rows;
-            let probe_cpu = extra_multi_lookup_cpu(height, keys.len());
-            cost.total += qual_cpu + probe_cpu;
-            cost.cpu_units += qual_cpu + probe_cpu;
+            cost.total += qual_cpu;
+            cost.cpu_units += qual_cpu;
             cost
         }
         IndexAccessKind::Range { .. } if will_cover => {
@@ -21305,13 +21853,18 @@ impl<'a> PlanColumnEquivalences<'a> {
 
 fn plan_column_equivalence_components(plan: &PhysicalPlan) -> HashMap<EqColumnKey, usize> {
     fn add_edge(
-        plan: &PhysicalPlan,
+        types: &PhysicalExprTypes<'_>,
         graph: &mut HashMap<EqColumnKey, Vec<EqColumnKey>>,
         left: &Expr,
         right: &Expr,
     ) {
-        let left_type = crate::engine::executor::select::plan::physical_expr_type(plan, left);
-        let right_type = crate::engine::executor::select::plan::physical_expr_type(plan, right);
+        let (Some(left_key), Some(right_key)) =
+            (equivalence_column_key(left), equivalence_column_key(right))
+        else {
+            return;
+        };
+        let left_type = types.infer(left);
+        let right_type = types.infer(right);
         if left_type.kind != right_type.kind
             || left_type.collation_id != right_type.collation_id
             || matches!(
@@ -21322,17 +21875,15 @@ fn plan_column_equivalence_components(plan: &PhysicalPlan) -> HashMap<EqColumnKe
         {
             return;
         }
-        let (Some(left), Some(right)) =
-            (equivalence_column_key(left), equivalence_column_key(right))
-        else {
-            return;
-        };
-        graph.entry(left.clone()).or_default().push(right.clone());
-        graph.entry(right).or_default().push(left);
+        graph
+            .entry(left_key.clone())
+            .or_default()
+            .push(right_key.clone());
+        graph.entry(right_key).or_default().push(left_key);
     }
 
     fn add_expr_edges(
-        plan: &PhysicalPlan,
+        types: &PhysicalExprTypes<'_>,
         graph: &mut HashMap<EqColumnKey, Vec<EqColumnKey>>,
         expr: &Expr,
     ) {
@@ -21345,12 +21896,13 @@ fn plan_column_equivalence_components(plan: &PhysicalPlan) -> HashMap<EqColumnKe
                 right,
             } = conjunct
             {
-                add_edge(plan, graph, left, right);
+                add_edge(types, graph, left, right);
             }
         }
     }
 
     fn collect(plan: &PhysicalPlan, graph: &mut HashMap<EqColumnKey, Vec<EqColumnKey>>) {
+        let types = PhysicalExprTypes::new(plan);
         match plan {
             PhysicalPlan::HashJoin {
                 join_type: JoinType::Inner,
@@ -21360,10 +21912,10 @@ fn plan_column_equivalence_components(plan: &PhysicalPlan) -> HashMap<EqColumnKe
                 ..
             } => {
                 for (left, right) in left_keys.iter().zip(right_keys.iter()) {
-                    add_edge(plan, graph, left, right);
+                    add_edge(&types, graph, left, right);
                 }
                 if let Some(residual) = residual {
-                    add_expr_edges(plan, graph, residual);
+                    add_expr_edges(&types, graph, residual);
                 }
             }
             PhysicalPlan::NestedLoopJoin {
@@ -21375,9 +21927,9 @@ fn plan_column_equivalence_components(plan: &PhysicalPlan) -> HashMap<EqColumnKe
                 join_type: JoinType::Inner,
                 condition: Some(condition),
                 ..
-            } => add_expr_edges(plan, graph, condition),
+            } => add_expr_edges(&types, graph, condition),
             PhysicalPlan::Filter { predicate, .. } | PhysicalPlan::Apply { predicate, .. } => {
-                add_expr_edges(plan, graph, predicate)
+                add_expr_edges(&types, graph, predicate)
             }
             _ => {}
         }
@@ -22929,6 +23481,7 @@ fn apply_inlj_right_only_residual_selectivity(
             })
         })
     };
+    let types = PhysicalExprTypes::new(left_plan);
     let residuals = expr_conjuncts(&combined)
         .into_iter()
         .filter(|conjunct| {
@@ -22938,7 +23491,7 @@ fn apply_inlj_right_only_residual_selectivity(
                     right_table,
                     right_index,
                     pos,
-                    left_plan,
+                    &types,
                 ) else {
                     return false;
                 };
@@ -22953,7 +23506,7 @@ fn apply_inlj_right_only_residual_selectivity(
                             right_table,
                             right_index,
                             pos,
-                            left_plan,
+                            &types,
                         )
                     })
                     .all(|binding| {
@@ -23131,9 +23684,11 @@ fn index_nlj_dependent_range_fraction(
         }
         None => None,
     };
+    let types = PhysicalExprTypes::new(left);
+    let conjuncts = expr_conjuncts(condition);
     for pos in 0..eq_prefix_len {
-        let value = expr_conjuncts(condition).into_iter().find_map(|expr| {
-            equality_between_index_part_and_left_plan(expr, table, index, pos, left)
+        let value = conjuncts.iter().find_map(|expr| {
+            equality_between_index_part_and_left_plan(expr, table, index, pos, &types)
         });
         if value
             .as_ref()
@@ -23144,7 +23699,7 @@ fn index_nlj_dependent_range_fraction(
             return 1.0;
         }
     }
-    let has_dependent_range = expr_conjuncts(condition).into_iter().any(|expr| {
+    let has_dependent_range = conjuncts.iter().any(|expr| {
         let bound = match index.key_part(eq_prefix_len) {
             Some(crate::storage::IndexKeyPart::Column(column)) => {
                 range_on_table_column_with_left_expr(expr, table, column, left)
@@ -23350,6 +23905,7 @@ fn dependent_range_join_index(
     // Candidate selection must see the same equalities: an inner constant can
     // bind a composite prefix before the outer-driven suffix. Keep the scan
     // predicate intact as the execution-time correctness recheck.
+    let types = PhysicalExprTypes::new(left);
     let scan_filter = extract_scan_filter(right);
     let mut conjuncts = expr_conjuncts(condition);
     if let Some(filter) = &scan_filter {
@@ -23377,6 +23933,9 @@ fn dependent_range_join_index(
         .filter(|index| {
             !index.has_prefix_columns()
                 && !index.has_multi_valued_parts()
+                && table.join_index_hints.as_deref().is_none_or(|hints| {
+                    index_allowed_by_hints(&index.name, hints, IndexHintScope::Join)
+                })
                 && (use_index_hints.is_empty()
                     || use_index_hints
                         .iter()
@@ -23389,7 +23948,7 @@ fn dependent_range_join_index(
             let eq_prefix_len = (0..index.columns.len())
                 .take_while(|pos| {
                     conjuncts.iter().any(|expr| {
-                        equality_between_index_part_and_left_plan(expr, table, index, *pos, left)
+                        equality_between_index_part_and_left_plan(expr, table, index, *pos, &types)
                             .is_some()
                     })
                 })
@@ -23524,8 +24083,9 @@ fn equality_between_index_part_and_left_plan(
     table: &PlanTable,
     index: &IndexSchema,
     pos: usize,
-    left: &PhysicalPlan,
+    types: &PhysicalExprTypes<'_>,
 ) -> Option<Expr> {
+    let left = types.plan;
     let Expr::Binary {
         left: a,
         op: BinaryOp::Eq,
@@ -23575,7 +24135,7 @@ fn equality_between_index_part_and_left_plan(
         return None;
     };
     use crate::engine::expr_type::ExprTypeKind;
-    let outer_descriptor = crate::engine::executor::select::plan::physical_expr_type(left, outer);
+    let outer_descriptor = types.infer(outer);
     let outer_type = outer_descriptor.kind;
     if matches!(outer_type, ExprTypeKind::String { .. }) {
         if let Some(crate::storage::IndexKeyPart::Column(name)) = index.key_part(pos) {
@@ -23954,106 +24514,60 @@ fn check_expr_table_sides(
     needs_left: &mut bool,
     needs_right: &mut bool,
 ) {
-    match expr {
-        Expr::Identifier(name) => {
-            if left_tables.iter().any(|t| {
-                t.schema
-                    .columns
-                    .iter()
-                    .any(|c| c.name.eq_ignore_ascii_case(name))
-            }) {
-                *needs_left = true;
-            }
-            if right_tables.iter().any(|t| {
-                t.schema
-                    .columns
-                    .iter()
-                    .any(|c| c.name.eq_ignore_ascii_case(name))
-            }) {
-                *needs_right = true;
-            }
-        }
-        Expr::CompoundIdentifier(parts) => {
-            if let Some(column) = parts.last() {
-                let qualifier = if parts.len() >= 2 {
-                    Some(parts[parts.len() - 2].as_str())
-                } else {
-                    None
-                };
-                let matches_set = |tables: &[PlanTable]| {
-                    tables.iter().any(|t| {
-                        qualifier
-                            .is_none_or(|q| matches_table(q, &t.schema.name, t.alias.as_deref()))
-                            && t.schema
-                                .columns
-                                .iter()
-                                .any(|c| c.name.eq_ignore_ascii_case(column))
-                    })
-                };
-                if matches_set(left_tables) {
-                    *needs_left = true;
+    crate::parser::visit::inspect_value_expr(
+        expr,
+        |expr| {
+            match expr {
+                Expr::Identifier(name) => {
+                    if left_tables.iter().any(|t| {
+                        t.schema
+                            .columns
+                            .iter()
+                            .any(|c| c.name.eq_ignore_ascii_case(name))
+                    }) {
+                        *needs_left = true;
+                    }
+                    if right_tables.iter().any(|t| {
+                        t.schema
+                            .columns
+                            .iter()
+                            .any(|c| c.name.eq_ignore_ascii_case(name))
+                    }) {
+                        *needs_right = true;
+                    }
                 }
-                if matches_set(right_tables) {
-                    *needs_right = true;
+                Expr::CompoundIdentifier(parts) => {
+                    if let Some(column) = parts.last() {
+                        let qualifier = if parts.len() >= 2 {
+                            Some(parts[parts.len() - 2].as_str())
+                        } else {
+                            None
+                        };
+                        let matches_set = |tables: &[PlanTable]| {
+                            tables.iter().any(|t| {
+                                qualifier.is_none_or(|q| {
+                                    matches_table(q, &t.schema.name, t.alias.as_deref())
+                                }) && t
+                                    .schema
+                                    .columns
+                                    .iter()
+                                    .any(|c| c.name.eq_ignore_ascii_case(column))
+                            })
+                        };
+                        if matches_set(left_tables) {
+                            *needs_left = true;
+                        }
+                        if matches_set(right_tables) {
+                            *needs_right = true;
+                        }
+                    }
                 }
+                _ => {}
             }
-        }
-        Expr::Literal(_)
-        | Expr::BoundValue(_)
-        | Expr::Placeholder(_)
-        | Expr::Wildcard
-        | Expr::UserVariable(_)
-        | Expr::SystemVariable { .. } => {}
-        Expr::Unary { expr: inner, .. } | Expr::IsNull(inner) | Expr::IsNotNull(inner) => {
-            check_expr_table_sides(inner, left_tables, right_tables, needs_left, needs_right);
-        }
-        Expr::Binary { left, right, .. } => {
-            check_expr_table_sides(left, left_tables, right_tables, needs_left, needs_right);
-            check_expr_table_sides(right, left_tables, right_tables, needs_left, needs_right);
-        }
-        Expr::InList { expr, list, .. } => {
-            check_expr_table_sides(expr, left_tables, right_tables, needs_left, needs_right);
-            for item in list {
-                check_expr_table_sides(item, left_tables, right_tables, needs_left, needs_right);
-            }
-        }
-        Expr::Between {
-            expr, low, high, ..
-        } => {
-            check_expr_table_sides(expr, left_tables, right_tables, needs_left, needs_right);
-            check_expr_table_sides(low, left_tables, right_tables, needs_left, needs_right);
-            check_expr_table_sides(high, left_tables, right_tables, needs_left, needs_right);
-        }
-        Expr::Function { args, .. } | Expr::Tuple(args) => {
-            for arg in args {
-                check_expr_table_sides(arg, left_tables, right_tables, needs_left, needs_right);
-            }
-        }
-        Expr::Like { expr, pattern, .. } => {
-            check_expr_table_sides(expr, left_tables, right_tables, needs_left, needs_right);
-            check_expr_table_sides(pattern, left_tables, right_tables, needs_left, needs_right);
-        }
-        Expr::Case {
-            operand,
-            conditions,
-            results,
-            else_result,
-        } => {
-            if let Some(e) = operand {
-                check_expr_table_sides(e, left_tables, right_tables, needs_left, needs_right);
-            }
-            for c in conditions {
-                check_expr_table_sides(c, left_tables, right_tables, needs_left, needs_right);
-            }
-            for r in results {
-                check_expr_table_sides(r, left_tables, right_tables, needs_left, needs_right);
-            }
-            if let Some(e) = else_result {
-                check_expr_table_sides(e, left_tables, right_tables, needs_left, needs_right);
-            }
-        }
-        _ => {}
-    }
+            crate::parser::visit::scalar_expr_children(expr) || matches!(expr, Expr::Tuple(_))
+        },
+        |_| {},
+    );
 }
 
 /// Whether *every* concrete column referenced by `expr` resolves to some table
@@ -25280,12 +25794,13 @@ pub(crate) fn extract_join_keys_for_plans(
     if left_keys.is_empty() {
         return None;
     }
+    let left_types = PhysicalExprTypes::new(left);
+    let right_types = PhysicalExprTypes::new(right);
     for ((left_key, right_key), is_null_safe) in
         left_keys.iter_mut().zip(&mut right_keys).zip(&null_safe)
     {
-        let left_type = crate::engine::executor::select::plan::physical_expr_type(left, left_key);
-        let right_type =
-            crate::engine::executor::select::plan::physical_expr_type(right, right_key);
+        let left_type = left_types.infer(left_key);
+        let right_type = right_types.infer(right_key);
         if crate::engine::expr_type::equality_key_needs_recheck(left_type.kind, right_type.kind) {
             residuals.push(Expr::Binary {
                 left: Box::new(left_key.clone()),
@@ -25997,130 +26512,39 @@ fn factor_one_top_level_or(conj: Expr) -> Expr {
 }
 
 fn expr_can_resolve_in_table(db: &Database, expr: &Expr, table: &PlanTable) -> bool {
-    match expr {
-        Expr::Identifier(name) => table
-            .schema
-            .columns
-            .iter()
-            .any(|column| column.name.eq_ignore_ascii_case(name)),
-        Expr::CompoundIdentifier(parts) => {
-            let Some(column) = parts.last() else {
-                return false;
+    // A correlated predicate may only be attached to this scan if all of
+    // its outer references resolve here. Check the left operand first.
+    !crate::parser::visit::any_expr_or_subquery(
+        expr,
+        |node| {
+            let column = match node {
+                Expr::Identifier(name) => name,
+                Expr::CompoundIdentifier(parts) => {
+                    let Some(column) = parts.last() else {
+                        return true;
+                    };
+                    if parts.len() >= 2
+                        && !matches_table(
+                            &parts[parts.len() - 2],
+                            &table.schema.name,
+                            table.alias.as_deref(),
+                        )
+                    {
+                        return true;
+                    }
+                    column
+                }
+                _ => return false,
             };
-            let qualifier = if parts.len() >= 2 {
-                Some(parts[parts.len() - 2].as_str())
-            } else {
-                None
-            };
-            qualifier.is_none_or(|qualifier| {
-                matches_table(qualifier, &table.schema.name, table.alias.as_deref())
-            }) && table
+            !table
                 .schema
                 .columns
                 .iter()
-                .any(|schema_col| schema_col.name.eq_ignore_ascii_case(column))
-        }
-        Expr::Literal(_)
-        | Expr::BoundValue(_)
-        | Expr::Default(_)
-        | Expr::DefaultQualified(_)
-        | Expr::Placeholder(_)
-        | Expr::Wildcard
-        | Expr::Grouping(_)
-        | Expr::UserVariable(_)
-        | Expr::SystemVariable { .. } => true,
-        Expr::Tuple(items) => items
-            .iter()
-            .all(|item| expr_can_resolve_in_table(db, item, table)),
-        Expr::GroupKeyRef { expr, .. } => expr_can_resolve_in_table(db, expr, table),
-        Expr::Unary { expr, .. } | Expr::IsNull(expr) | Expr::IsNotNull(expr) => {
-            expr_can_resolve_in_table(db, expr, table)
-        }
-        Expr::Binary { left, right, .. } => {
-            expr_can_resolve_in_table(db, left, table)
-                && expr_can_resolve_in_table(db, right, table)
-        }
-        Expr::InList { expr, list, .. } => {
-            expr_can_resolve_in_table(db, expr, table)
-                && list
-                    .iter()
-                    .all(|item| expr_can_resolve_in_table(db, item, table))
-        }
-        // A subquery can only be safely pushed down to `table`'s scan
-        // when its body has no correlated references to *other* tables.
-        // Returning `true` unconditionally lets a predicate like
-        //   `EXISTS (SELECT * FROM lineitem l2 WHERE l2.x = l1.y)`
-        // (where l1 is a *different* table in the outer FROM) get
-        // attached as a filter on the wrong scan, which then evaluates
-        // the subquery against rows that don't carry l1's columns and
-        // silently returns no matches.
-        Expr::InSubquery { expr, subquery, .. } => {
-            expr_can_resolve_in_table(db, expr, table)
-                && subquery_correlation_only_uses_table(db, subquery, table)
-        }
-        Expr::QuantifiedComparison { left, right, .. } => {
-            expr_can_resolve_in_table(db, left, table)
-                && match right {
-                    QuantifiedComparisonRight::Subquery(subquery) => {
-                        subquery_correlation_only_uses_table(db, subquery, table)
-                    }
-                    QuantifiedComparisonRight::List(list) => list
-                        .iter()
-                        .all(|item| expr_can_resolve_in_table(db, item, table)),
-                }
-        }
-        Expr::Subquery(subquery) | Expr::Exists { subquery, .. } => {
-            subquery_correlation_only_uses_table(db, subquery, table)
-        }
-        Expr::Between {
-            expr, low, high, ..
-        } => {
-            expr_can_resolve_in_table(db, expr, table)
-                && expr_can_resolve_in_table(db, low, table)
-                && expr_can_resolve_in_table(db, high, table)
-        }
-        Expr::Function { args, .. } => args
-            .iter()
-            .all(|arg| expr_can_resolve_in_table(db, arg, table)),
-        Expr::Like { expr, pattern, .. } => {
-            expr_can_resolve_in_table(db, expr, table)
-                && expr_can_resolve_in_table(db, pattern, table)
-        }
-        Expr::Case {
-            operand,
-            conditions,
-            results,
-            else_result,
-        } => {
-            operand
-                .as_ref()
-                .map_or(true, |e| expr_can_resolve_in_table(db, e, table))
-                && conditions
-                    .iter()
-                    .all(|c| expr_can_resolve_in_table(db, c, table))
-                && results
-                    .iter()
-                    .all(|r| expr_can_resolve_in_table(db, r, table))
-                && else_result
-                    .as_ref()
-                    .map_or(true, |e| expr_can_resolve_in_table(db, e, table))
-        }
-        Expr::WindowFunction { args, spec, .. } => {
-            let crate::parser::WindowSpec {
-                partition_by,
-                order_by,
-                ..
-            } = spec.as_ref();
-
-            args.iter().all(|a| expr_can_resolve_in_table(db, a, table))
-                && partition_by
-                    .iter()
-                    .all(|e| expr_can_resolve_in_table(db, e, table))
-                && order_by
-                    .iter()
-                    .all(|o| expr_can_resolve_in_table(db, &o.expr, table))
-        }
-    }
+                .any(|c| c.name.eq_ignore_ascii_case(column))
+        },
+        |_| true,
+        |select| !subquery_correlation_only_uses_table(db, select, table),
+    )
 }
 
 /// True when every correlated reference in `subquery` is to a column on
@@ -27055,6 +27479,36 @@ fn collect_correlated_group_columns_checked(
 /// only miss a violation MySQL would catch (e.g. across two tables sharing a
 /// column name); it never rejects a query MySQL accepts.
 pub(crate) fn check_only_full_group_by(db: &Database, select: &Select) -> Result<(), QueryError> {
+    check_grouping_scope(db, select).map(drop)
+}
+
+/// Check grouping first to retain error precedence. Resolving a derived
+/// source also binds and validates its nested tables, so use that same
+/// scope for the remaining column checks on this unmodified query block.
+pub(crate) fn validate_select_for_execution(
+    db: &Database,
+    select: &Select,
+    check_columns: bool,
+) -> Result<(), QueryError> {
+    let scope = if crate::engine::expr::session_only_full_group_by() {
+        check_grouping_scope(db, select)?
+    } else {
+        None
+    };
+    if !check_columns {
+        return Ok(());
+    }
+    match scope {
+        Some(scope) => validate_select_in_column_scope(db, select, &scope),
+        None => validate_select_column_references(db, select),
+    }
+}
+
+// The root scope owns its tables and has no borrowed outer scope.
+fn check_grouping_scope(
+    db: &Database,
+    select: &Select,
+) -> Result<Option<ColumnScope<'static>>, QueryError> {
     use std::collections::HashSet;
     let has_agg = select_has_aggregate(db, select)
         || select.having.as_ref().is_some_and(expr_has_aggregate)
@@ -27064,7 +27518,7 @@ pub(crate) fn check_only_full_group_by(db: &Database, select: &Select) -> Result
             .any(|ob| expr_has_aggregate(&ob.expr));
     let grouped = !select.group_by.is_empty() || !select.grouping_sets.is_empty() || has_agg;
     if !grouped {
-        return Ok(());
+        return Ok(None);
     }
     // Candidate (hidden) columns: non-aggregated bare column refs not already
     // equal to a GROUP BY expression. Reuses the exact collector the
@@ -27103,7 +27557,14 @@ pub(crate) fn check_only_full_group_by(db: &Database, select: &Select) -> Result
     // Diagnose an unknown grouping key before reporting unrelated SELECT
     // columns as not functionally dependent on that nonexistent key.
     for group in &select.group_by {
-        validate_expr_columns(db, group, &outer_scope, Some(&order_having_aliases), true)?;
+        validate_expr_columns(
+            db,
+            group,
+            &outer_scope,
+            Some(&order_having_aliases),
+            true,
+            "group statement",
+        )?;
     }
     let is_grouped_expr = |expr: &Expr| {
         select.group_by.iter().any(|group| {
@@ -27150,7 +27611,7 @@ pub(crate) fn check_only_full_group_by(db: &Database, select: &Select) -> Result
         )?;
     }
     if hidden.is_empty() {
-        return Ok(());
+        return Ok(Some(outer_scope));
     }
     // Functional dependencies belong to relation instances, including aliases.
     let column_key = |expr: &Expr| -> Option<String> {
@@ -27170,7 +27631,7 @@ pub(crate) fn check_only_full_group_by(db: &Database, select: &Select) -> Result
         for (index, table) in outer_scope.tables.iter().enumerate() {
             if table.visible
                 && qualifier.is_none_or(|q| matches_table(q, &table.name, table.alias.as_deref()))
-                && table.columns.iter().any(|c| c.eq_ignore_ascii_case(column))
+                && table.has_column(column)
             {
                 if key.is_some() {
                     return None;
@@ -27349,7 +27810,7 @@ pub(crate) fn check_only_full_group_by(db: &Database, select: &Select) -> Result
             }
         }
     }
-    Ok(())
+    Ok(Some(outer_scope))
 }
 
 fn collect_hidden_group_columns(
@@ -27409,101 +27870,51 @@ fn push_hidden_column(expr: &Expr, seen_keys: &mut HashSet<u64>, out: &mut Vec<E
 type AggregateCallSet = HashMap<u64, smallvec::SmallVec<[usize; 1]>>;
 
 fn walk_collect_aggregates(expr: &Expr, seen: &mut AggregateCallSet, out: &mut Vec<Expr>) {
-    if let Expr::Function { name, .. } = expr {
-        if is_aggregate_function(name) {
-            let key = crate::engine::executor::select::aggregate::aggregate_key(expr);
-            let positions = seen.entry(key).or_default();
-            if !positions
-                .iter()
-                .any(|&index| expr_semantically_eq(&out[index], expr))
-            {
-                positions.push(out.len());
-                out.push(expr.clone());
-            }
-            return;
-        }
-    }
-    match expr {
-        Expr::Unary { expr, .. } | Expr::IsNull(expr) | Expr::IsNotNull(expr) => {
-            walk_collect_aggregates(expr, seen, out)
-        }
-        Expr::Binary { left, right, .. } => {
-            walk_collect_aggregates(left, seen, out);
-            walk_collect_aggregates(right, seen, out);
-        }
-        Expr::InSubquery { expr, .. } => walk_collect_aggregates(expr, seen, out),
-        Expr::InList { expr, list, .. } => {
-            walk_collect_aggregates(expr, seen, out);
-            for item in list {
-                walk_collect_aggregates(item, seen, out);
-            }
-        }
-        Expr::QuantifiedComparison { left, right, .. } => {
-            walk_collect_aggregates(left, seen, out);
-            if let QuantifiedComparisonRight::List(list) = right {
-                for item in list {
-                    walk_collect_aggregates(item, seen, out);
+    crate::parser::visit::inspect_value_expr(
+        expr,
+        |expr| {
+            if let Expr::Function { name, .. } = expr {
+                if is_aggregate_function(name) {
+                    let key = crate::engine::executor::select::aggregate::aggregate_key(expr);
+                    let positions = seen.entry(key).or_default();
+                    if !positions
+                        .iter()
+                        .any(|&index| expr_semantically_eq(&out[index], expr))
+                    {
+                        positions.push(out.len());
+                        out.push(expr.clone());
+                    }
+                    return false;
                 }
             }
-        }
-        Expr::Like { expr, pattern, .. } => {
-            walk_collect_aggregates(expr, seen, out);
-            walk_collect_aggregates(pattern, seen, out);
-        }
-        Expr::Between {
-            expr, low, high, ..
-        } => {
-            walk_collect_aggregates(expr, seen, out);
-            walk_collect_aggregates(low, seen, out);
-            walk_collect_aggregates(high, seen, out);
-        }
-        Expr::Case {
-            operand,
-            conditions,
-            results,
-            else_result,
-        } => {
-            if let Some(operand) = operand {
-                walk_collect_aggregates(operand, seen, out);
-            }
-            for c in conditions {
-                walk_collect_aggregates(c, seen, out);
-            }
-            for r in results {
-                walk_collect_aggregates(r, seen, out);
-            }
-            if let Some(else_result) = else_result {
-                walk_collect_aggregates(else_result, seen, out);
-            }
-        }
-        Expr::Function { args, .. } => {
-            for a in args {
-                walk_collect_aggregates(a, seen, out);
-            }
-        }
-        Expr::Tuple(items) => {
-            for item in items {
-                walk_collect_aggregates(item, seen, out);
-            }
-        }
-        Expr::Subquery(subquery)
-            if subquery.table.is_none()
-                && subquery.from.is_empty()
-                && subquery.derived.is_none()
-                && subquery.joins.is_empty()
-                && subquery.selection.is_none()
-                && subquery.group_by.is_empty()
-                && subquery.having.is_none()
-                && subquery.projection.len() == 1 =>
-        {
-            if let SelectItem::Expr { expr: inner, .. } = &subquery.projection[0] {
-                for aggregate in source_free_outer_aggregates(inner) {
+
+            if let Expr::Subquery(select) = expr {
+                for aggregate in outer_aggregates_in_subquery(select) {
                     walk_collect_aggregates(&aggregate, seen, out);
                 }
             }
+            !matches!(expr, Expr::WindowFunction { .. } | Expr::GroupKeyRef { .. })
+        },
+        |_| {},
+    );
+}
+
+/// Only a source-free scalar projection can borrow its outer aggregate scope.
+pub(crate) fn outer_aggregates_in_subquery(subquery: &Select) -> Vec<Expr> {
+    if subquery.table.is_none()
+        && subquery.from.is_empty()
+        && subquery.derived.is_none()
+        && subquery.joins.is_empty()
+        && subquery.selection.is_none()
+        && subquery.group_by.is_empty()
+        && subquery.having.is_none()
+        && subquery.projection.len() == 1
+    {
+        if let SelectItem::Expr { expr: inner, .. } = &subquery.projection[0] {
+            return source_free_outer_aggregates(inner);
         }
-        _ => {}
     }
+    Vec::new()
 }
 
 /// Aggregates owned by an enclosing group inside a source-free expression.
@@ -27519,49 +27930,14 @@ pub(crate) fn source_free_outer_aggregates(expr: &Expr) -> Vec<Expr> {
 }
 
 fn expr_references_any_named_column(expr: &Expr) -> bool {
-    match expr {
-        Expr::Identifier(_) | Expr::CompoundIdentifier(_) => true,
-        Expr::Unary { expr, .. }
-        | Expr::IsNull(expr)
-        | Expr::IsNotNull(expr)
-        | Expr::GroupKeyRef { expr, .. } => expr_references_any_named_column(expr),
-        Expr::Binary { left, right, .. } => {
-            expr_references_any_named_column(left) || expr_references_any_named_column(right)
-        }
-        Expr::Function { args, .. } | Expr::Tuple(args) => {
-            args.iter().any(expr_references_any_named_column)
-        }
-        Expr::InList { expr, list, .. } => {
-            expr_references_any_named_column(expr)
-                || list.iter().any(expr_references_any_named_column)
-        }
-        Expr::Between {
-            expr, low, high, ..
-        } => {
-            expr_references_any_named_column(expr)
-                || expr_references_any_named_column(low)
-                || expr_references_any_named_column(high)
-        }
-        Expr::Like { expr, pattern, .. } => {
-            expr_references_any_named_column(expr) || expr_references_any_named_column(pattern)
-        }
-        Expr::Case {
-            operand,
-            conditions,
-            results,
-            else_result,
-        } => {
-            operand
-                .as_deref()
-                .is_some_and(expr_references_any_named_column)
-                || conditions.iter().any(expr_references_any_named_column)
-                || results.iter().any(expr_references_any_named_column)
-                || else_result
-                    .as_deref()
-                    .is_some_and(expr_references_any_named_column)
-        }
-        _ => false,
-    }
+    crate::parser::visit::any_expr_matching(
+        expr,
+        |node| matches!(node, Expr::Identifier(_) | Expr::CompoundIdentifier(_)),
+        |node| {
+            crate::parser::visit::scalar_expr_children(node)
+                || matches!(node, Expr::Tuple(_) | Expr::GroupKeyRef { .. })
+        },
+    )
 }
 
 fn has_aggregate_select_items(items: &[SelectItem]) -> bool {

@@ -47,7 +47,7 @@ branch affect only that retrieval query. See [hybrid search](hybrid-search.md).
 | Join | `HASH_JOIN`, `NO_HASH_JOIN`, `NL_JOIN`, `INDEX_NLJ`, `ORDERED` |
 | CTE Materialization | `NO_MERGE` |
 | Parallelism | `PARALLEL`, `NO_PARALLEL` |
-| Runtime | `MAX_EXECUTION_TIME`, `SET_VAR(select_into_buffer_size=...)`, `SET_VAR(select_into_disk_sync=...)`, `SET_VAR(select_into_disk_sync_delay=...)` |
+| Runtime | `MAX_EXECUTION_TIME`, `SET_VAR(select_into_buffer_size=...)`, `SET_VAR(select_into_disk_sync=...)`, `SET_VAR(select_into_disk_sync_delay=...)`, `SET_VAR(windowing_use_high_precision=...)` |
 | Vector Search | `HNSW_EF`, `IVF_NPROBE`, `NO_VECTOR_INDEX` |
 
 ## 2. General Rules
@@ -528,9 +528,17 @@ This hint applies to `SELECT` only.
 
 ### 7.2 `SET_VAR(name=value)`
 
-Currently only three statement-level temporary overrides are accepted,
-all for `SELECT ... INTO OUTFILE/DUMPFILE`; they modify neither session
-nor GLOBAL sysvars:
+Use `SET_VAR(windowing_use_high_precision=OFF)` to permit inverse
+aggregation for one SELECT. Its session value is restored after the
+statement, including on error. The global default is unchanged.
+
+```sql
+SELECT /*+ SET_VAR(windowing_use_high_precision=OFF) */
+       SUM(v) OVER (ORDER BY id ROWS BETWEEN 100 PRECEDING AND CURRENT ROW)
+FROM t;
+```
+
+The other three hints adjust the writer for `SELECT ... INTO OUTFILE/DUMPFILE`.
 
 ```sql
 SELECT /*+ SET_VAR(select_into_buffer_size=1048576)
@@ -546,11 +554,11 @@ FROM t;
 | `select_into_disk_sync` | `1/0`, `ON/OFF`, or `TRUE/FALSE`. |
 | `select_into_disk_sync_delay` | `0..31536000` milliseconds. |
 
-Each `SET_VAR` must carry exactly one `name=value` parameter. The first
-entry with a given name wins; an unknown variable produces a hint
-warning, and an illegal value for a known variable returns
-`ER_WRONG_VALUE_FOR_VAR` at execution time. For now, do not treat
-`SET_VAR` as a general override mechanism for arbitrary system variables.
+Each `SET_VAR` takes one `name=value` parameter. The first entry with a
+given name wins. Unknown names and invalid window precision values
+produce a warning and are ignored. Window precision accepts `ON/OFF`,
+`TRUE/FALSE` and `1/0`. Invalid writer settings return
+`ER_WRONG_VALUE_FOR_VAR` at execution time.
 
 ## 8. Vector Search Hints
 

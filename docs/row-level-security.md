@@ -140,10 +140,16 @@ EXPLAIN shows ordinary users the position of the security boundary. Full plans,
 policy expressions, dependencies and detailed execution counters require
 ROW_SECURITY_ADMIN. SUPER alone does not grant that diagnostic privilege.
 
-Simple policies can use normal index and batch-filter paths. Integer casts of
-RLS_CONTEXT with a literal key use deferred index bounds, so a reusable plan
-does not retain the first tenant value. A restricted, type-proven class of
-EXISTS/NOT EXISTS policies can use the existing semi/anti join kernels.
+Simple policies can use normal index and batch-filter paths. For a numeric
+primary key, a lookup such as `WHERE id = 1` remains eligible for index access
+when admission automatically parameterizes the literal. The policy still
+filters the matching row. Comparing the same key with text (`WHERE id = '1'`)
+keeps the comparison behind the policy because conversion can emit warnings.
+
+Integer casts of RLS_CONTEXT with a literal key use deferred index bounds,
+so a reusable plan does not retain the first tenant value. A restricted,
+type-proven class of EXISTS/NOT EXISTS policies can use the existing semi/anti
+join kernels.
 These optimizations keep common policy shapes on standard execution paths; no
 separate performance target is guaranteed for policy-filtered queries.
 

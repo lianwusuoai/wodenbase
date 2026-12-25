@@ -124,10 +124,12 @@ pub(crate) fn lookup_cte(name: &str) -> Option<Arc<CteResult>> {
 /// aliases are local to a query block and must never key a shared spool map.
 /// A NUL prefix keeps these internal names outside the SQL identifier namespace;
 /// the process-wide counter also separates nested materializers and workers.
+pub(crate) const INLINE_DERIVED_PREFIX: &str = "\0wb_inline_derived_";
+
 pub(super) fn next_inline_derived_name() -> String {
     static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    format!("\0wb_inline_derived_{id}")
+    format!("{INLINE_DERIVED_PREFIX}{id}")
 }
 
 /// Update the named entry in the active registry. Used by the recursive CTE
@@ -2568,16 +2570,25 @@ fn materialize_inline_derived_sources<'q>(
         session: &mut SessionContext,
         name: String,
         subquery: crate::parser::SubQuery,
-        columns: Vec<String>,
+        table: Option<&crate::parser::TableRef>,
+        hints: &[crate::parser::QueryHint],
         registry: &SessionRegistry,
     ) -> Result<(), QueryError> {
         let synthetic = CteDef {
             name: name.clone(),
-            columns,
+            columns: table.map(|t| t.column_aliases.clone()).unwrap_or_default(),
             is_recursive: false,
             query: subquery,
         };
-        let result = materialize_non_recursive(db, session, &synthetic, registry, None)?;
+        let mut result = materialize_non_recursive(db, session, &synthetic, registry, None)?;
+        if let Some(table) = table {
+            super::select::publish_derived_columns(
+                table,
+                &synthetic.query,
+                hints,
+                &mut result.columns,
+            )?;
+        }
         set_cte_result(&name, Arc::new(result));
         Ok(())
     }
@@ -2616,12 +2627,15 @@ fn materialize_inline_derived_sources<'q>(
                         .flatten()
                         .map(|hint| super::dispatch::set_window_topk_hint(Some(hint)));
                 let name = next_inline_derived_name();
-                let columns = select
-                    .from
-                    .first()
-                    .map(|table| table.column_aliases.clone())
-                    .unwrap_or_default();
-                materialize_source(db, session, name.clone(), subquery, columns, registry)?;
+                materialize_source(
+                    db,
+                    session,
+                    name.clone(),
+                    subquery,
+                    select.from.first(),
+                    &select.query_hints,
+                    registry,
+                )?;
                 if let Some(table) = select.from.first_mut() {
                     table.name = name;
                     table.alias = Some(alias);
@@ -2645,7 +2659,8 @@ fn materialize_inline_derived_sources<'q>(
                     session,
                     name.clone(),
                     subquery,
-                    join.table.column_aliases.clone(),
+                    Some(&join.table),
+                    &select.query_hints,
                     registry,
                 )?;
                 join.table.name = name;
@@ -4774,91 +4789,84 @@ pub(crate) fn select_has_join_derived(stmt: &Select) -> bool {
     stmt.joins.iter().any(|j| j.derived.is_some())
 }
 
-fn expr_references_cte(expr: &Expr, name: &str) -> bool {
-    match expr {
-        Expr::Subquery(s) => select_references_cte(s, name),
-        Expr::InSubquery { subquery: s, .. } => select_references_cte(s, name),
-        Expr::QuantifiedComparison { left, right, .. } => {
-            expr_references_cte(left, name)
-                || match right {
-                    QuantifiedComparisonRight::Subquery(s) => select_references_cte(s, name),
-                    QuantifiedComparisonRight::List(list) => {
-                        list.iter().any(|item| expr_references_cte(item, name))
-                    }
+/// The IN probe is not a consumer of the right-hand CTE. Only the
+/// existence analysis also examines expressions that compute that probe.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CteExprScope {
+    References,
+    Existence,
+    InConsumers,
+    Pushdown,
+}
+
+/// Visit each directly nested SELECT once, after its scalar operands.
+/// Returning true stops the search. Each callback owns the SELECT scope.
+fn any_cte_subquery(
+    expr: &Expr,
+    scope: CteExprScope,
+    visit: impl FnMut(&Select, &Expr) -> bool,
+) -> bool {
+    use crate::parser::visit::{visit_expr, AstVisitor};
+    struct Queries<F> {
+        scope: CteExprScope,
+        visit: F,
+        found: bool,
+    }
+    impl<F: FnMut(&Select, &Expr) -> bool> AstVisitor for Queries<F> {
+        fn walk_expr_children(&self, expr: &Expr) -> bool {
+            match expr {
+                Expr::InSubquery { .. } => self.scope == CteExprScope::Existence,
+                Expr::WindowFunction { .. } | Expr::QuantifiedComparison { .. } => {
+                    self.scope != CteExprScope::Pushdown
                 }
+                _ => true,
+            }
         }
-        Expr::Exists { subquery: s, .. } => select_references_cte(s, name),
-        Expr::Binary { left, right, .. } => {
-            expr_references_cte(left, name) || expr_references_cte(right, name)
+        fn walk_select_children(&self, _: &Select) -> bool {
+            false
         }
-        Expr::Unary { expr, .. } => expr_references_cte(expr, name),
-        Expr::Function { args, .. } => args.iter().any(|a| expr_references_cte(a, name)),
-        Expr::WindowFunction { args, spec, .. } => {
-            let crate::parser::WindowSpec {
-                partition_by,
-                order_by,
-                frame,
-                ..
-            } = spec.as_ref();
-
-            args.iter().any(|a| expr_references_cte(a, name))
-                || partition_by.iter().any(|e| expr_references_cte(e, name))
-                || order_by
-                    .iter()
-                    .any(|item| expr_references_cte(&item.expr, name))
-                || frame
-                    .as_ref()
-                    .is_some_and(|frame| window_frame_references_cte(frame, name))
+        fn walk_window_frame_children(&self, _: &crate::parser::WindowFrame) -> bool {
+            matches!(
+                self.scope,
+                CteExprScope::References | CteExprScope::Existence
+            )
         }
-        Expr::Case {
-            operand,
-            conditions,
-            results,
-            else_result,
-        } => {
-            operand
-                .as_ref()
-                .is_some_and(|e| expr_references_cte(e, name))
-                || conditions.iter().any(|c| expr_references_cte(c, name))
-                || results.iter().any(|r| expr_references_cte(r, name))
-                || else_result
-                    .as_ref()
-                    .is_some_and(|e| expr_references_cte(e, name))
+        fn case_results_interleaved(&self) -> bool {
+            false
         }
-        Expr::IsNull(expr) | Expr::IsNotNull(expr) | Expr::GroupKeyRef { expr, .. } => {
-            expr_references_cte(expr, name)
+        fn continue_expr_walk(&self) -> bool {
+            !self.found
         }
-        Expr::InList { expr, list, .. } => {
-            expr_references_cte(expr, name) || list.iter().any(|e| expr_references_cte(e, name))
+        fn exit_expr(&mut self, expr: &Expr) {
+            if self.found {
+                return;
+            }
+            let select = match expr {
+                Expr::Subquery(s)
+                | Expr::Exists { subquery: s, .. }
+                | Expr::InSubquery { subquery: s, .. } => s,
+                Expr::QuantifiedComparison {
+                    right: QuantifiedComparisonRight::Subquery(s),
+                    ..
+                } if self.scope != CteExprScope::Pushdown => s,
+                _ => return,
+            };
+            self.found = (self.visit)(select, expr);
         }
-        Expr::Between {
-            expr, low, high, ..
-        } => {
-            expr_references_cte(expr, name)
-                || expr_references_cte(low, name)
-                || expr_references_cte(high, name)
-        }
-        Expr::Like { expr, pattern, .. } => {
-            expr_references_cte(expr, name) || expr_references_cte(pattern, name)
-        }
-        Expr::Tuple(items) => items.iter().any(|item| expr_references_cte(item, name)),
-        _ => false,
     }
+    let mut queries = Queries {
+        scope,
+        visit,
+        found: false,
+    };
+    visit_expr(&mut queries, expr);
+    queries.found
 }
 
-fn window_frame_references_cte(frame: &crate::parser::WindowFrame, name: &str) -> bool {
-    window_frame_bound_references_cte(&frame.start, name)
-        || window_frame_bound_references_cte(&frame.end, name)
-}
-
-fn window_frame_bound_references_cte(bound: &crate::parser::WindowFrameBound, name: &str) -> bool {
-    match bound {
-        crate::parser::WindowFrameBound::Preceding(expr)
-        | crate::parser::WindowFrameBound::Following(expr) => expr_references_cte(expr, name),
-        crate::parser::WindowFrameBound::UnboundedPreceding
-        | crate::parser::WindowFrameBound::UnboundedFollowing
-        | crate::parser::WindowFrameBound::CurrentRow => false,
-    }
+fn expr_references_cte(expr: &Expr, name: &str) -> bool {
+    any_cte_subquery(expr, CteExprScope::References, |s, _| {
+        select_references_cte(s, name)
+    })
 }
 
 // ===========================================================================
@@ -5470,25 +5478,25 @@ fn collect_existence_uses_select(
             collect_existence_uses_subquery(derived, cte_name, false, state);
         }
         if let Some(condition) = &join.condition {
-            collect_existence_uses_expr_subqueries(condition, cte_name, positive_in, state);
+            collect_existence_uses_expr_subqueries(condition, cte_name, state);
         }
     }
     for item in &select.projection {
         if let SelectItem::Expr { expr, .. } = item {
-            collect_existence_uses_expr_subqueries(expr, cte_name, positive_in, state);
+            collect_existence_uses_expr_subqueries(expr, cte_name, state);
         }
     }
     if let Some(selection) = &select.selection {
-        collect_existence_uses_expr_subqueries(selection, cte_name, positive_in, state);
+        collect_existence_uses_expr_subqueries(selection, cte_name, state);
     }
     if let Some(having) = &select.having {
-        collect_existence_uses_expr_subqueries(having, cte_name, positive_in, state);
+        collect_existence_uses_expr_subqueries(having, cte_name, state);
     }
     for expr in &select.group_by {
-        collect_existence_uses_expr_subqueries(expr, cte_name, positive_in, state);
+        collect_existence_uses_expr_subqueries(expr, cte_name, state);
     }
     for order in &select.order_by {
-        collect_existence_uses_expr_subqueries(&order.expr, cte_name, positive_in, state);
+        collect_existence_uses_expr_subqueries(&order.expr, cte_name, state);
     }
 }
 
@@ -5616,145 +5624,16 @@ fn collect_current_level_cte_cols_expr(
 fn collect_existence_uses_expr_subqueries(
     expr: &Expr,
     cte_name: &str,
-    positive_in: bool,
     state: &mut ExistenceUseState,
 ) {
     if state.invalid {
         return;
     }
-    match expr {
-        Expr::InSubquery {
-            expr,
-            subquery,
-            negated,
-        } => {
-            collect_existence_uses_expr_subqueries(expr, cte_name, positive_in, state);
-            collect_existence_uses_select(subquery, cte_name, !*negated, state);
-        }
-        Expr::Subquery(select)
-        | Expr::Exists {
-            subquery: select, ..
-        } => {
-            collect_existence_uses_select(select, cte_name, false, state);
-        }
-        Expr::QuantifiedComparison { left, right, .. } => {
-            collect_existence_uses_expr_subqueries(left, cte_name, positive_in, state);
-            match right {
-                QuantifiedComparisonRight::Subquery(select) => {
-                    collect_existence_uses_select(select, cte_name, false, state);
-                }
-                QuantifiedComparisonRight::List(list) => {
-                    for item in list {
-                        collect_existence_uses_expr_subqueries(item, cte_name, positive_in, state);
-                    }
-                }
-            }
-        }
-        Expr::Unary { expr, .. } | Expr::IsNull(expr) | Expr::IsNotNull(expr) => {
-            collect_existence_uses_expr_subqueries(expr, cte_name, positive_in, state)
-        }
-        Expr::Binary { left, right, .. } => {
-            collect_existence_uses_expr_subqueries(left, cte_name, positive_in, state);
-            collect_existence_uses_expr_subqueries(right, cte_name, positive_in, state);
-        }
-        Expr::Function { args, .. } | Expr::Tuple(args) => {
-            for arg in args {
-                collect_existence_uses_expr_subqueries(arg, cte_name, positive_in, state);
-            }
-        }
-        Expr::WindowFunction { args, spec, .. } => {
-            let crate::parser::WindowSpec {
-                partition_by,
-                order_by,
-                frame,
-                ..
-            } = spec.as_ref();
-
-            for arg in args.iter().chain(partition_by.iter()) {
-                collect_existence_uses_expr_subqueries(arg, cte_name, positive_in, state);
-            }
-            for order in order_by {
-                collect_existence_uses_expr_subqueries(&order.expr, cte_name, positive_in, state);
-            }
-            if let Some(frame) = frame {
-                collect_window_frame_cte_refs(frame, cte_name, positive_in, state);
-            }
-        }
-        Expr::Case {
-            operand,
-            conditions,
-            results,
-            else_result,
-        } => {
-            if let Some(expr) = operand {
-                collect_existence_uses_expr_subqueries(expr, cte_name, positive_in, state);
-            }
-            for expr in conditions.iter().chain(results.iter()) {
-                collect_existence_uses_expr_subqueries(expr, cte_name, positive_in, state);
-            }
-            if let Some(expr) = else_result {
-                collect_existence_uses_expr_subqueries(expr, cte_name, positive_in, state);
-            }
-        }
-        Expr::InList { expr, list, .. } => {
-            collect_existence_uses_expr_subqueries(expr, cte_name, positive_in, state);
-            for item in list {
-                collect_existence_uses_expr_subqueries(item, cte_name, positive_in, state);
-            }
-        }
-        Expr::Between {
-            expr, low, high, ..
-        } => {
-            collect_existence_uses_expr_subqueries(expr, cte_name, positive_in, state);
-            collect_existence_uses_expr_subqueries(low, cte_name, positive_in, state);
-            collect_existence_uses_expr_subqueries(high, cte_name, positive_in, state);
-        }
-        Expr::Like { expr, pattern, .. } => {
-            collect_existence_uses_expr_subqueries(expr, cte_name, positive_in, state);
-            collect_existence_uses_expr_subqueries(pattern, cte_name, positive_in, state);
-        }
-        Expr::GroupKeyRef { expr, .. } => {
-            collect_existence_uses_expr_subqueries(expr, cte_name, positive_in, state)
-        }
-        Expr::Wildcard
-        | Expr::Identifier(_)
-        | Expr::CompoundIdentifier(_)
-        | Expr::UserVariable(_)
-        | Expr::SystemVariable { .. }
-        | Expr::Literal(_)
-        | Expr::BoundValue(_)
-        | Expr::Placeholder(_)
-        | Expr::Default(_)
-        | Expr::DefaultQualified(_)
-        | Expr::Grouping(_) => {}
-    }
-}
-
-fn collect_window_frame_cte_refs(
-    frame: &crate::parser::WindowFrame,
-    cte_name: &str,
-    positive_in: bool,
-    state: &mut ExistenceUseState,
-) {
-    collect_window_frame_bound_cte_refs(&frame.start, cte_name, positive_in, state);
-    collect_window_frame_bound_cte_refs(&frame.end, cte_name, positive_in, state);
-}
-
-fn collect_window_frame_bound_cte_refs(
-    bound: &crate::parser::WindowFrameBound,
-    cte_name: &str,
-    positive_in: bool,
-    state: &mut ExistenceUseState,
-) {
-    match bound {
-        crate::parser::WindowFrameBound::Preceding(expr)
-        | crate::parser::WindowFrameBound::Following(expr) => {
-            collect_existence_uses_expr_subqueries(expr, cte_name, positive_in, state)
-        }
-        crate::parser::WindowFrameBound::CurrentRow
-        | crate::parser::WindowFrameBound::UnboundedPreceding
-        | crate::parser::WindowFrameBound::UnboundedFollowing => {}
-    }
+    any_cte_subquery(expr, CteExprScope::Existence, |select, parent| {
+        let positive = matches!(parent, Expr::InSubquery { negated: false, .. });
+        collect_existence_uses_select(select, cte_name, positive, state);
+        state.invalid
+    });
 }
 
 #[derive(Clone)]
@@ -6053,66 +5932,33 @@ fn cheapest_projection_index(cte: &CteDef) -> Option<usize> {
 }
 
 fn projection_expr_cost(expr: &Expr) -> usize {
-    match expr {
-        Expr::Identifier(_) | Expr::CompoundIdentifier(_) | Expr::GroupKeyRef { .. } => 0,
-        Expr::Literal(_)
-        | Expr::BoundValue(_)
-        | Expr::Placeholder(_)
-        | Expr::Default(_)
-        | Expr::DefaultQualified(_)
-        | Expr::UserVariable(_)
-        | Expr::SystemVariable { .. }
-        | Expr::Grouping(_)
-        | Expr::Wildcard => 1,
-        Expr::Unary { expr, .. } | Expr::IsNull(expr) | Expr::IsNotNull(expr) => {
-            1 + projection_expr_cost(expr)
-        }
-        Expr::Binary { left, right, .. } => {
-            2 + projection_expr_cost(left) + projection_expr_cost(right)
-        }
-        Expr::Function { args, .. } => 10 + args.iter().map(projection_expr_cost).sum::<usize>(),
-        Expr::WindowFunction { args, spec, .. } => {
-            let crate::parser::WindowSpec {
-                partition_by,
-                order_by,
-                ..
-            } = spec.as_ref();
-
-            20 + args.iter().map(projection_expr_cost).sum::<usize>()
-                + partition_by.iter().map(projection_expr_cost).sum::<usize>()
-                + order_by
-                    .iter()
-                    .map(|order| projection_expr_cost(&order.expr))
-                    .sum::<usize>()
-        }
-        Expr::Case {
-            operand,
-            conditions,
-            results,
-            else_result,
-        } => {
-            5 + operand.as_deref().map_or(0, projection_expr_cost)
-                + conditions.iter().map(projection_expr_cost).sum::<usize>()
-                + results.iter().map(projection_expr_cost).sum::<usize>()
-                + else_result.as_deref().map_or(0, projection_expr_cost)
-        }
-        Expr::InList { expr, list, .. } => {
-            3 + projection_expr_cost(expr) + list.iter().map(projection_expr_cost).sum::<usize>()
-        }
-        Expr::Between {
-            expr, low, high, ..
-        } => {
-            3 + projection_expr_cost(expr) + projection_expr_cost(low) + projection_expr_cost(high)
-        }
-        Expr::Like { expr, pattern, .. } => {
-            3 + projection_expr_cost(expr) + projection_expr_cost(pattern)
-        }
-        Expr::Tuple(items) => 2 + items.iter().map(projection_expr_cost).sum::<usize>(),
-        Expr::Subquery(_)
-        | Expr::Exists { .. }
-        | Expr::InSubquery { .. }
-        | Expr::QuantifiedComparison { .. } => 100,
-    }
+    let mut cost = 0;
+    crate::parser::visit::inspect_value_expr(
+        expr,
+        |node| {
+            cost += match node {
+                Expr::Identifier(_) | Expr::CompoundIdentifier(_) | Expr::GroupKeyRef { .. } => {
+                    return false
+                }
+                Expr::Binary { .. } | Expr::Tuple(_) => 2,
+                Expr::InList { .. } | Expr::Between { .. } | Expr::Like { .. } => 3,
+                Expr::Case { .. } => 5,
+                Expr::Function { .. } => 10,
+                Expr::WindowFunction { .. } => 20,
+                Expr::Subquery(_)
+                | Expr::Exists { .. }
+                | Expr::InSubquery { .. }
+                | Expr::QuantifiedComparison { .. } => {
+                    cost += 100;
+                    return false;
+                }
+                _ => 1,
+            };
+            true
+        },
+        |_| {},
+    );
+    cost
 }
 
 fn fd_groupkey_minimize_enabled() -> bool {
@@ -7194,98 +7040,10 @@ fn collect_in_subquery_consumer_domains_expr(
     cte_names: &[String],
     out: &mut HashMap<String, Vec<Select>>,
 ) {
-    match expr {
-        Expr::Subquery(s) | Expr::Exists { subquery: s, .. } => {
-            collect_in_subquery_consumer_domains_select(s, cte_name, cte_names, out)
-        }
-        Expr::InSubquery { subquery, .. } => {
-            collect_in_subquery_consumer_domains_select(subquery, cte_name, cte_names, out)
-        }
-        Expr::QuantifiedComparison { left, right, .. } => {
-            collect_in_subquery_consumer_domains_expr(left, cte_name, cte_names, out);
-            match right {
-                QuantifiedComparisonRight::Subquery(s) => {
-                    collect_in_subquery_consumer_domains_select(s, cte_name, cte_names, out)
-                }
-                QuantifiedComparisonRight::List(items) => {
-                    for item in items {
-                        collect_in_subquery_consumer_domains_expr(item, cte_name, cte_names, out);
-                    }
-                }
-            }
-        }
-        Expr::Binary { left, right, .. } => {
-            collect_in_subquery_consumer_domains_expr(left, cte_name, cte_names, out);
-            collect_in_subquery_consumer_domains_expr(right, cte_name, cte_names, out);
-        }
-        Expr::Unary { expr, .. }
-        | Expr::IsNull(expr)
-        | Expr::IsNotNull(expr)
-        | Expr::GroupKeyRef { expr, .. } => {
-            collect_in_subquery_consumer_domains_expr(expr, cte_name, cte_names, out)
-        }
-        Expr::Function { args, .. } => {
-            for arg in args {
-                collect_in_subquery_consumer_domains_expr(arg, cte_name, cte_names, out);
-            }
-        }
-        Expr::WindowFunction { args, spec, .. } => {
-            let crate::parser::WindowSpec {
-                partition_by,
-                order_by,
-                ..
-            } = spec.as_ref();
-
-            for arg in args {
-                collect_in_subquery_consumer_domains_expr(arg, cte_name, cte_names, out);
-            }
-            for expr in partition_by {
-                collect_in_subquery_consumer_domains_expr(expr, cte_name, cte_names, out);
-            }
-            for item in order_by {
-                collect_in_subquery_consumer_domains_expr(&item.expr, cte_name, cte_names, out);
-            }
-        }
-        Expr::Case {
-            operand,
-            conditions,
-            results,
-            else_result,
-        } => {
-            if let Some(operand) = operand {
-                collect_in_subquery_consumer_domains_expr(operand, cte_name, cte_names, out);
-            }
-            for expr in conditions.iter().chain(results.iter()) {
-                collect_in_subquery_consumer_domains_expr(expr, cte_name, cte_names, out);
-            }
-            if let Some(expr) = else_result {
-                collect_in_subquery_consumer_domains_expr(expr, cte_name, cte_names, out);
-            }
-        }
-        Expr::InList { expr, list, .. } => {
-            collect_in_subquery_consumer_domains_expr(expr, cte_name, cte_names, out);
-            for item in list {
-                collect_in_subquery_consumer_domains_expr(item, cte_name, cte_names, out);
-            }
-        }
-        Expr::Between {
-            expr, low, high, ..
-        } => {
-            collect_in_subquery_consumer_domains_expr(expr, cte_name, cte_names, out);
-            collect_in_subquery_consumer_domains_expr(low, cte_name, cte_names, out);
-            collect_in_subquery_consumer_domains_expr(high, cte_name, cte_names, out);
-        }
-        Expr::Like { expr, pattern, .. } => {
-            collect_in_subquery_consumer_domains_expr(expr, cte_name, cte_names, out);
-            collect_in_subquery_consumer_domains_expr(pattern, cte_name, cte_names, out);
-        }
-        Expr::Tuple(items) => {
-            for item in items {
-                collect_in_subquery_consumer_domains_expr(item, cte_name, cte_names, out);
-            }
-        }
-        _ => {}
-    }
+    any_cte_subquery(expr, CteExprScope::InConsumers, |select, _| {
+        collect_in_subquery_consumer_domains_select(select, cte_name, cte_names, out);
+        false
+    });
 }
 
 fn simple_in_subquery_cte_key(expr: &Expr, cte_name: &str) -> Option<(String, Expr)> {
@@ -8091,61 +7849,10 @@ fn collect_pushable_sites_expr(
     map: &HashMap<String, Expr>,
     sites: &mut Vec<Vec<Expr>>,
 ) {
-    match expr {
-        Expr::Subquery(s)
-        | Expr::InSubquery { subquery: s, .. }
-        | Expr::Exists { subquery: s, .. } => collect_pushable_sites_select(s, name, map, sites),
-        Expr::Binary { left, right, .. } => {
-            collect_pushable_sites_expr(left, name, map, sites);
-            collect_pushable_sites_expr(right, name, map, sites);
-        }
-        Expr::Unary { expr, .. }
-        | Expr::IsNull(expr)
-        | Expr::IsNotNull(expr)
-        | Expr::GroupKeyRef { expr, .. } => collect_pushable_sites_expr(expr, name, map, sites),
-        Expr::Function { args, .. } => args
-            .iter()
-            .for_each(|a| collect_pushable_sites_expr(a, name, map, sites)),
-        Expr::Case {
-            operand,
-            conditions,
-            results,
-            else_result,
-        } => {
-            if let Some(e) = operand {
-                collect_pushable_sites_expr(e, name, map, sites);
-            }
-            conditions
-                .iter()
-                .for_each(|c| collect_pushable_sites_expr(c, name, map, sites));
-            results
-                .iter()
-                .for_each(|r| collect_pushable_sites_expr(r, name, map, sites));
-            if let Some(e) = else_result {
-                collect_pushable_sites_expr(e, name, map, sites);
-            }
-        }
-        Expr::InList { expr, list, .. } => {
-            collect_pushable_sites_expr(expr, name, map, sites);
-            list.iter()
-                .for_each(|e| collect_pushable_sites_expr(e, name, map, sites));
-        }
-        Expr::Between {
-            expr, low, high, ..
-        } => {
-            collect_pushable_sites_expr(expr, name, map, sites);
-            collect_pushable_sites_expr(low, name, map, sites);
-            collect_pushable_sites_expr(high, name, map, sites);
-        }
-        Expr::Like { expr, pattern, .. } => {
-            collect_pushable_sites_expr(expr, name, map, sites);
-            collect_pushable_sites_expr(pattern, name, map, sites);
-        }
-        Expr::Tuple(items) => items
-            .iter()
-            .for_each(|i| collect_pushable_sites_expr(i, name, map, sites)),
-        _ => {}
-    }
+    any_cte_subquery(expr, CteExprScope::Pushdown, |select, _| {
+        collect_pushable_sites_select(select, name, map, sites);
+        false
+    });
 }
 
 /// Split an expression tree on top-level `AND` into conjuncts.
@@ -8532,6 +8239,7 @@ fn try_inline_cte_into_select(
 ) -> bool {
     let make_inner = || {
         let mut inner = cte_body.clone();
+        inner.inlined_cte = true;
         inner.no_merge = inner.no_merge || no_merge;
         SubQuery::Select(Box::new(inner))
     };
@@ -8659,104 +8367,15 @@ fn count_mergeable_cte_refs(select: &Select, name: &str) -> usize {
 }
 
 fn count_in_subquery_from_refs_expr(expr: &Expr, name: &str) -> usize {
-    match expr {
-        Expr::InSubquery { subquery, .. } => {
-            count_mergeable_cte_refs(subquery, name)
-                + count_in_subquery_from_refs_select(subquery, name)
+    let mut count = 0;
+    any_cte_subquery(expr, CteExprScope::InConsumers, |select, parent| {
+        if matches!(parent, Expr::InSubquery { .. }) {
+            count += count_mergeable_cte_refs(select, name);
         }
-        Expr::Subquery(s) | Expr::Exists { subquery: s, .. } => {
-            count_in_subquery_from_refs_select(s, name)
-        }
-        Expr::QuantifiedComparison { left, right, .. } => {
-            count_in_subquery_from_refs_expr(left, name)
-                + match right {
-                    QuantifiedComparisonRight::Subquery(s) => {
-                        count_in_subquery_from_refs_select(s, name)
-                    }
-                    QuantifiedComparisonRight::List(list) => list
-                        .iter()
-                        .map(|e| count_in_subquery_from_refs_expr(e, name))
-                        .sum(),
-                }
-        }
-        Expr::Binary { left, right, .. } => {
-            count_in_subquery_from_refs_expr(left, name)
-                + count_in_subquery_from_refs_expr(right, name)
-        }
-        Expr::Unary { expr, .. }
-        | Expr::IsNull(expr)
-        | Expr::IsNotNull(expr)
-        | Expr::GroupKeyRef { expr, .. } => count_in_subquery_from_refs_expr(expr, name),
-        Expr::Function { args, .. } => args
-            .iter()
-            .map(|a| count_in_subquery_from_refs_expr(a, name))
-            .sum(),
-        Expr::WindowFunction { args, spec, .. } => {
-            let crate::parser::WindowSpec {
-                partition_by,
-                order_by,
-                ..
-            } = spec.as_ref();
-
-            args.iter()
-                .map(|a| count_in_subquery_from_refs_expr(a, name))
-                .sum::<usize>()
-                + partition_by
-                    .iter()
-                    .map(|e| count_in_subquery_from_refs_expr(e, name))
-                    .sum::<usize>()
-                + order_by
-                    .iter()
-                    .map(|o| count_in_subquery_from_refs_expr(&o.expr, name))
-                    .sum::<usize>()
-        }
-        Expr::Case {
-            operand,
-            conditions,
-            results,
-            else_result,
-        } => {
-            operand
-                .as_ref()
-                .map(|e| count_in_subquery_from_refs_expr(e, name))
-                .unwrap_or(0)
-                + conditions
-                    .iter()
-                    .map(|e| count_in_subquery_from_refs_expr(e, name))
-                    .sum::<usize>()
-                + results
-                    .iter()
-                    .map(|e| count_in_subquery_from_refs_expr(e, name))
-                    .sum::<usize>()
-                + else_result
-                    .as_ref()
-                    .map(|e| count_in_subquery_from_refs_expr(e, name))
-                    .unwrap_or(0)
-        }
-        Expr::InList { expr, list, .. } => {
-            count_in_subquery_from_refs_expr(expr, name)
-                + list
-                    .iter()
-                    .map(|e| count_in_subquery_from_refs_expr(e, name))
-                    .sum::<usize>()
-        }
-        Expr::Between {
-            expr, low, high, ..
-        } => {
-            count_in_subquery_from_refs_expr(expr, name)
-                + count_in_subquery_from_refs_expr(low, name)
-                + count_in_subquery_from_refs_expr(high, name)
-        }
-        Expr::Like { expr, pattern, .. } => {
-            count_in_subquery_from_refs_expr(expr, name)
-                + count_in_subquery_from_refs_expr(pattern, name)
-        }
-        Expr::Tuple(items) => items
-            .iter()
-            .map(|e| count_in_subquery_from_refs_expr(e, name))
-            .sum(),
-        _ => 0,
-    }
+        count += count_in_subquery_from_refs_select(select, name);
+        false
+    });
+    count
 }
 
 fn inline_cte_into_in_subqueries_stmt<'q>(
@@ -9024,64 +8643,22 @@ fn select_has_nondeterministic(s: &Select) -> bool {
 }
 
 pub(in crate::engine::executor) fn expr_is_nondeterministic(expr: &Expr) -> bool {
-    match expr {
-        Expr::Function { name, args, .. } => {
-            function_is_nondeterministic(name) || args.iter().any(expr_is_nondeterministic)
-        }
-        Expr::WindowFunction {
-            name, args, spec, ..
-        } => {
-            let crate::parser::WindowSpec {
-                partition_by,
-                order_by,
-                ..
-            } = spec.as_ref();
-
-            function_is_nondeterministic(name)
-                || args.iter().any(expr_is_nondeterministic)
-                || partition_by.iter().any(expr_is_nondeterministic)
-                || order_by.iter().any(|o| expr_is_nondeterministic(&o.expr))
-        }
-        Expr::Binary { left, right, .. } => {
-            expr_is_nondeterministic(left) || expr_is_nondeterministic(right)
-        }
-        Expr::Unary { expr, .. }
-        | Expr::IsNull(expr)
-        | Expr::IsNotNull(expr)
-        | Expr::GroupKeyRef { expr, .. } => expr_is_nondeterministic(expr),
-        Expr::Case {
-            operand,
-            conditions,
-            results,
-            else_result,
-        } => {
-            operand
-                .as_ref()
-                .is_some_and(|e| expr_is_nondeterministic(e))
-                || conditions.iter().any(expr_is_nondeterministic)
-                || results.iter().any(expr_is_nondeterministic)
-                || else_result
-                    .as_ref()
-                    .is_some_and(|e| expr_is_nondeterministic(e))
-        }
-        Expr::InList { expr, list, .. } => {
-            expr_is_nondeterministic(expr) || list.iter().any(expr_is_nondeterministic)
-        }
-        Expr::Between {
-            expr, low, high, ..
-        } => {
-            expr_is_nondeterministic(expr)
-                || expr_is_nondeterministic(low)
-                || expr_is_nondeterministic(high)
-        }
-        Expr::Like { expr, pattern, .. } => {
-            expr_is_nondeterministic(expr) || expr_is_nondeterministic(pattern)
-        }
-        Expr::Tuple(items) => items.iter().any(expr_is_nondeterministic),
-        // A subquery's volatility is its own concern; conservatively treat it as
-        // pure here (it is materialised/decorrelated independently).
-        _ => false,
-    }
+    // Subqueries own their volatility checks, including query predicates.
+    crate::parser::visit::any_expr_matching(
+        expr,
+        |node| match node {
+            Expr::Function { name, .. } | Expr::WindowFunction { name, .. } => {
+                function_is_nondeterministic(name)
+            }
+            _ => false,
+        },
+        |node| {
+            !matches!(
+                node,
+                Expr::InSubquery { .. } | Expr::QuantifiedComparison { .. }
+            )
+        },
+    )
 }
 
 // --- reference counting (mirrors the `*_references_cte` traversal) -----------
@@ -9174,102 +8751,33 @@ fn count_select_refs(select: &Select, name: &str) -> usize {
 }
 
 fn count_expr_refs(expr: &Expr, name: &str) -> usize {
-    match expr {
-        Expr::Subquery(s)
-        | Expr::InSubquery { subquery: s, .. }
-        | Expr::Exists { subquery: s, .. } => count_select_refs(s, name),
-        Expr::QuantifiedComparison { left, right, .. } => {
-            count_expr_refs(left, name)
-                + match right {
-                    QuantifiedComparisonRight::Subquery(s) => count_select_refs(s, name),
-                    QuantifiedComparisonRight::List(list) => {
-                        list.iter().map(|e| count_expr_refs(e, name)).sum()
-                    }
-                }
-        }
-        Expr::Binary { left, right, .. } => {
-            count_expr_refs(left, name) + count_expr_refs(right, name)
-        }
-        Expr::Unary { expr, .. }
-        | Expr::IsNull(expr)
-        | Expr::IsNotNull(expr)
-        | Expr::GroupKeyRef { expr, .. } => count_expr_refs(expr, name),
-        Expr::Function { args, .. } => args.iter().map(|a| count_expr_refs(a, name)).sum(),
-        Expr::WindowFunction { args, spec, .. } => {
-            let crate::parser::WindowSpec {
-                partition_by,
-                order_by,
-                frame,
-                ..
-            } = spec.as_ref();
-
-            args.iter().map(|a| count_expr_refs(a, name)).sum::<usize>()
-                + partition_by
-                    .iter()
-                    .map(|e| count_expr_refs(e, name))
-                    .sum::<usize>()
-                + order_by
-                    .iter()
-                    .map(|o| count_expr_refs(&o.expr, name))
-                    .sum::<usize>()
-                + frame
-                    .as_ref()
-                    .map(|f| count_frame_refs(f, name))
-                    .unwrap_or(0)
-        }
-        Expr::Case {
-            operand,
-            conditions,
-            results,
-            else_result,
-        } => {
-            operand
-                .as_ref()
-                .map(|e| count_expr_refs(e, name))
-                .unwrap_or(0)
-                + conditions
-                    .iter()
-                    .map(|c| count_expr_refs(c, name))
-                    .sum::<usize>()
-                + results
-                    .iter()
-                    .map(|r| count_expr_refs(r, name))
-                    .sum::<usize>()
-                + else_result
-                    .as_ref()
-                    .map(|e| count_expr_refs(e, name))
-                    .unwrap_or(0)
-        }
-        Expr::InList { expr, list, .. } => {
-            count_expr_refs(expr, name)
-                + list.iter().map(|e| count_expr_refs(e, name)).sum::<usize>()
-        }
-        Expr::Between {
-            expr, low, high, ..
-        } => count_expr_refs(expr, name) + count_expr_refs(low, name) + count_expr_refs(high, name),
-        Expr::Like { expr, pattern, .. } => {
-            count_expr_refs(expr, name) + count_expr_refs(pattern, name)
-        }
-        Expr::Tuple(items) => items.iter().map(|i| count_expr_refs(i, name)).sum(),
-        _ => 0,
-    }
-}
-
-fn count_frame_refs(frame: &crate::parser::WindowFrame, name: &str) -> usize {
-    count_frame_bound_refs(&frame.start, name) + count_frame_bound_refs(&frame.end, name)
-}
-
-fn count_frame_bound_refs(bound: &crate::parser::WindowFrameBound, name: &str) -> usize {
-    match bound {
-        crate::parser::WindowFrameBound::Preceding(expr)
-        | crate::parser::WindowFrameBound::Following(expr) => count_expr_refs(expr, name),
-        _ => 0,
-    }
+    let mut count = 0;
+    any_cte_subquery(expr, CteExprScope::References, |select, _| {
+        count += count_select_refs(select, name);
+        false
+    });
+    count
 }
 
 #[cfg(test)]
 mod audit1027_scope_tests {
     use super::*;
+
+    #[test]
+    fn cte_subquery_scopes_distinguish_probe_and_consumer() {
+        let expr =
+            crate::parser::parse_expr_fragment("(SELECT x FROM probe) IN (SELECT y FROM consumer)")
+                .unwrap();
+        assert!(!expr_references_cte(&expr, "probe"));
+        assert_eq!(count_expr_refs(&expr, "consumer"), 1);
+        assert_eq!(count_in_subquery_from_refs_expr(&expr, "consumer"), 1);
+        let mut positive = Vec::new();
+        any_cte_subquery(&expr, CteExprScope::Existence, |_, parent| {
+            positive.push(matches!(parent, Expr::InSubquery { negated: false, .. }));
+            false
+        });
+        assert_eq!(positive, [false, true]);
+    }
 
     #[test]
     fn audit1027_cte_scopes_restore_after_unwind() {

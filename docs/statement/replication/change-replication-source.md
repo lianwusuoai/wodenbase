@@ -52,7 +52,7 @@ IO reconnects and [SQL transaction retries](start-replica.md#transaction-retries
 | SOURCE_SSL_VERIFY_SERVER_CERT | Compatibility verification boolean; enabling selects identity verification where needed |
 | REPLICATE_DO_DB / REPLICATE_IGNORE_DB | Database include/exclude lists |
 | REPLICATE_DO_TABLE / REPLICATE_IGNORE_TABLE | Exact db.table include/exclude lists |
-| REPLICATE_WILD_DO_TABLE / REPLICATE_WILD_IGNORE_TABLE | LIKE-style db.table rules; %/_ are wildcards; deny rules take precedence |
+| REPLICATE_WILD_DO_TABLE / REPLICATE_WILD_IGNORE_TABLE | LIKE-style db.table rules; %/_ are wildcards; backslash escapes a literal %, _ or backslash; deny rules take precedence |
 
 Filters accept the implemented comma-separated string/list forms; quote names/values deliberately. SOURCE_* options have the documented MASTER_* legacy aliases. Public-key-path, bind/network namespace and selected transport or probing options remain advisory and emit warning 1287 where implemented. Unknown options remain errors.
 

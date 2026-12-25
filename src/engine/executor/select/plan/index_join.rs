@@ -55,6 +55,51 @@ fn projected_inlj_schema(table: &PlanTable, columns: &[usize]) -> TableSchema {
     schema
 }
 
+// A fully qualified right predicate on a chain of distinct table names
+// does not require building a hash set of every left column. Decline
+// self-joins, unqualified names and any source with synthetic columns.
+fn qualified_right_residual(left: &PhysicalPlan, right: &PlanTable, predicate: &Expr) -> bool {
+    let alias = right.alias.as_deref().unwrap_or(&right.schema.name);
+    for conjunct in expr_conjuncts(predicate) {
+        let mut column = false;
+        if crate::parser::visit::any_expr(conjunct, |expr| match expr {
+            Expr::CompoundIdentifier(parts)
+                if parts.len() == 2
+                    && parts[0].eq_ignore_ascii_case(alias)
+                    && right.schema.live_column(&parts[1]).is_some() =>
+            {
+                column = true;
+                false
+            }
+            Expr::Identifier(_)
+            | Expr::CompoundIdentifier(_)
+            | Expr::Subquery(_)
+            | Expr::InSubquery { .. }
+            | Expr::QuantifiedComparison { .. }
+            | Expr::Exists { .. } => true,
+            _ => false,
+        }) || !column
+        {
+            return false;
+        }
+    }
+    !left.any(|node| {
+        let table = match node {
+            PhysicalPlan::IndexNestedLoopJoin { right_table, .. } => right_table,
+            PhysicalPlan::SeqScan { table, .. }
+            | PhysicalPlan::IndexRangeScan { table, .. }
+            | PhysicalPlan::ZoneMapScan { table, .. } => table,
+            PhysicalPlan::Filter { .. } => return false,
+            _ => return true,
+        };
+        table.schema.name.eq_ignore_ascii_case(alias)
+            || table
+                .alias
+                .as_deref()
+                .is_some_and(|a| a.eq_ignore_ascii_case(alias))
+    })
+}
+
 pub(in crate::engine::executor::select) fn prepare_index_lookup_residual(
     db: &Arc<Database>,
     txn: TxnView,
@@ -62,9 +107,10 @@ pub(in crate::engine::executor::select) fn prepare_index_lookup_residual(
     right: &PlanTable,
     lookup: &mut IndexLookupPlan,
 ) -> Result<(), QueryError> {
-    let Some(residual) = lookup.residual.as_ref() else {
+    let Some(residual) = lookup.residual.as_mut() else {
         return Ok(());
     };
+    crate::planner::date_filter::bind_probe_clock(residual);
     if !crate::parser::visit::value_expr_contains_subquery(residual) {
         return Ok(());
     }
@@ -194,10 +240,9 @@ pub(in crate::engine::executor::select) fn compile_index_lookup_plan(
     right_table: &PlanTable,
     right_index: &IndexSchema,
 ) -> Result<IndexLookupPlan, QueryError> {
-    let conjunct_refs = expr_conjuncts(condition);
-    // Owned copies so the per-row hot path doesn't need to keep the
-    // condition AST alive separately.
-    let conjuncts: Vec<Expr> = conjunct_refs.into_iter().cloned().collect();
+    // Borrow predicates while matching the key. Only the retained bounds
+    // and residuals need to outlive the condition.
+    let conjuncts = expr_conjuncts(condition);
     let mut consumed = vec![false; conjuncts.len()];
 
     let mut eq_exprs = Vec::new();
@@ -460,7 +505,8 @@ pub(in crate::engine::executor::select) fn compile_index_lookup_plan(
     let residual_parts: Vec<Expr> = conjuncts
         .into_iter()
         .enumerate()
-        .filter_map(|(i, c)| if consumed[i] { None } else { Some(c) })
+        .filter(|(i, _)| !consumed[*i])
+        .map(|(_, c)| c.clone())
         .collect();
     let residual = crate::planner::combine_conjuncts(residual_parts);
 
@@ -830,16 +876,18 @@ pub(in crate::engine::executor::select) fn execute_index_nested_loop_join(
     )
 }
 
-/// S5 (WS-4): whether an INLJ can run chunk-streamed as the probe source of a
-/// chained streaming join. Pure shape check; the GUC gate (`WB_HASH_JOIN_STREAM_INLJ`) sits on the join_stream side.
-///
-/// Supports INNER/LEFT/SEMI/ANTI. SEMI/ANTI share the same chunked MRR source
-/// with the other types; existence semantics are handled by the generic INLJ
-/// kernel, so no separate fused executor is kept for Q21-style queries. A missing
-/// condition (the NLJ-fallback shape) or a condition containing subqueries still cannot be expressed by this source.
+/// The streaming route and the operator must accept the same lookup bounds.
 pub(in crate::engine::executor::select) fn inlj_chunk_stream_applicable(
     plan: &PhysicalPlan,
 ) -> bool {
+    streaming_index_lookup(plan).is_some()
+}
+
+/// Retain the preflight lookup for the operator opening this stream. Runtime
+/// clocks and scalar subqueries are still bound separately for each execution.
+pub(in crate::engine::executor::select) fn streaming_index_lookup(
+    plan: &PhysicalPlan,
+) -> Option<IndexLookupPlan> {
     let PhysicalPlan::IndexNestedLoopJoin {
         join_type,
         condition,
@@ -848,7 +896,7 @@ pub(in crate::engine::executor::select) fn inlj_chunk_stream_applicable(
         ..
     } = plan
     else {
-        return false;
+        return None;
     };
     if !matches!(
         join_type,
@@ -857,30 +905,25 @@ pub(in crate::engine::executor::select) fn inlj_chunk_stream_applicable(
             | crate::parser::JoinType::Semi
             | crate::parser::JoinType::Anti
     ) {
-        return false;
+        return None;
     }
-    let Some(condition) = condition else {
-        return false;
-    };
-    let Ok(lookup) = compile_index_lookup_plan(condition, right_table, right_index) else {
-        return false;
-    };
+    let lookup = compile_index_lookup_plan(condition.as_ref()?, right_table, right_index).ok()?;
     // Residual subqueries already run with (db, txn) and the captured CTE
     // context in serial and parallel probes. Rejecting them here forced
     // bounded INLJs to materialize the complete fact-table output.
     // Bounds still use a scalar evaluator, so subqueries in key/range
     // expressions retain the existing fallback.
-    lookup
-        .eq_exprs
-        .iter()
-        .all(|expr| !crate::engine::executor::select::simple::expr_has_subquery(expr))
-        && lookup.range.as_ref().is_none_or(|range| {
-            range
-                .low
-                .iter()
-                .chain(range.high.iter())
-                .all(|(expr, _)| !crate::engine::executor::select::simple::expr_has_subquery(expr))
-        })
+    let supported =
+        lookup
+            .eq_exprs
+            .iter()
+            .all(|expr| !crate::engine::executor::select::simple::expr_has_subquery(expr))
+            && lookup.range.as_ref().is_none_or(|range| {
+                range.low.iter().chain(range.high.iter()).all(|(expr, _)| {
+                    !crate::engine::executor::select::simple::expr_has_subquery(expr)
+                })
+            });
+    supported.then_some(lookup)
 }
 
 /// Whether the top two INLJ levels satisfy every metadata-only prerequisite
@@ -1599,8 +1642,12 @@ pub(super) fn execute_index_nested_loop_join_from_left_rows_inner(
     let split_residual;
     let (right_only_residual, joined_residual) = if let Some(prepared) = &plan.prepared_residual {
         (prepared.right_only.as_ref(), prepared.joined.as_ref())
-    } else if plan.residual.is_none() {
-        (None, None)
+    } else if plan
+        .residual
+        .as_ref()
+        .is_none_or(|expr| qualified_right_residual(left, right_table, expr))
+    {
+        (plan.residual.as_ref(), None)
     } else {
         let mut left_fields = Vec::new();
         collect_plan_fields(left, &mut left_fields);
@@ -1702,6 +1749,10 @@ pub(super) fn execute_index_nested_loop_join_from_left_rows_inner(
     };
     let entries_cache: &mut MrrBoundsCache<Arc<Vec<(IndexKey, RowId)>>> = &mut caches.entries;
     let ids_cache: &mut MrrBoundsCache<Arc<Vec<RowId>>> = &mut caches.ids;
+    // A selective outer input can be much smaller than the configured
+    // pull window. Reserve for that first chunk, retaining the full LRU cap.
+    entries_cache.limit_initial_reservation(left_rows.len());
+    ids_cache.limit_initial_reservation(left_rows.len());
     let covering_projector = right_covering
         .then(|| IndexEntryProjector::new(right_table, right_index, right_projected_columns));
     let mut residual_pre = LazyJoinedResidualPre::new();
@@ -1716,6 +1767,32 @@ pub(super) fn execute_index_nested_loop_join_from_left_rows_inner(
         && !txn.dirty_read
         && !semi_or_anti
         && !crate::engine::rls::statement_security_enabled(db, &right_table.schema)?;
+    // For a strict integer range, the first visible row passing the
+    // residual settles an anti probe. Avoid collecting and caching every
+    // suffix of a hot group. Keep expressions that can raise diagnostics
+    // on later candidates on the ordinary path.
+    let stream_anti = join_type == crate::parser::JoinType::Anti
+        && !right_covering
+        && !txn.dirty_read
+        && !txn.historical
+        && right_table.schema.partitioning.is_none()
+        && !right_table.schema.row_security.enabled
+        && !right_index.has_expression_parts()
+        && !right_index.has_multi_valued_parts()
+        && !right_index.has_prefix_columns()
+        && right_only_residual.is_none()
+        && matches!(joined_residual, Some(Expr::Binary {left, op: BinaryOp::Gt | BinaryOp::Lt, right})
+            if matches!(&**left, Expr::CompoundIdentifier(_))
+                && matches!(&**right, Expr::CompoundIdentifier(_)))
+        && plan.range.as_ref().is_some_and(|r| {
+            matches!(
+                r.target,
+                crate::storage::ParamTarget::Int | crate::storage::ParamTarget::UInt
+            )
+        });
+    if stream_anti {
+        db.check_index_read_view(&right_table.schema, right_index, txn)?;
+    }
     for left_row in left_rows {
         crate::engine::cancel::check_cancelled()?;
         let bounds_opt = build_bounds_from_plan(&plan, left_row)?;
@@ -1762,7 +1839,7 @@ pub(super) fn execute_index_nested_loop_join_from_left_rows_inner(
                         Arc::clone(cached)
                     } else {
                         let (low, high) = bounds.clone();
-                        let mut new = db.range_index_bounds_entries_visible_with_handle(
+                        let new = db.range_index_bounds_entries_visible_with_handle(
                             &index_handle,
                             &right_table.schema,
                             right_index,
@@ -1770,16 +1847,6 @@ pub(super) fn execute_index_nested_loop_join_from_left_rows_inner(
                             high,
                             txn,
                         )?;
-                        let heap = db.cached_heap_handle(right_table.schema.id)?;
-                        let visible_mask = db.filter_visible_index_entries_mask_with_handle(
-                            &heap,
-                            &right_table.schema,
-                            right_index,
-                            &new,
-                            txn,
-                        )?;
-                        let mut visible_iter = visible_mask.into_iter();
-                        new.retain(|_| visible_iter.next().unwrap_or(false));
                         let arc = Arc::new(new);
                         let retained_bytes = arc
                             .capacity()
@@ -1847,19 +1914,40 @@ pub(super) fn execute_index_nested_loop_join_from_left_rows_inner(
                 );
             }
         } else {
-            let ids: Arc<Vec<RowId>> = match &bounds_opt {
-                None => Arc::new(Vec::new()),
+            let mut cursor = None;
+            let cached_ids = match &bounds_opt {
+                None => None,
+                // A lossy outer value leaves only the equality prefix in
+                // build_bounds_from_plan. Never short-circuit that residual.
+                Some((low, high))
+                    if stream_anti
+                        && low
+                            .iter()
+                            .chain(high)
+                            .any(|bound| bound.key.0.len() > plan.eq_exprs.len()) =>
+                {
+                    cursor = Some(db.range_index_snapshot_cursor(
+                        &right_table.schema,
+                        right_index,
+                        low.clone(),
+                        high.clone(),
+                        txn,
+                    )?);
+                    None
+                }
                 Some(bounds) => {
                     if let Some(cached) = ids_cache.get(bounds) {
                         capture = RangeCapture::start(reuse_range, cached.len());
-                        Arc::clone(cached)
+                        Some(Arc::clone(cached))
                     } else {
                         let (low, high) = bounds.clone();
-                        let new = db.range_index_bounds_with_handle(
+                        let new = db.join_index_row_ids_with_handle(
                             &index_handle,
+                            &right_table.schema,
                             right_index,
                             low,
                             high,
+                            txn,
                         )?;
                         let arc = Arc::new(new);
                         ids_cache.insert(
@@ -1867,10 +1955,11 @@ pub(super) fn execute_index_nested_loop_join_from_left_rows_inner(
                             Arc::clone(&arc),
                             arc.capacity().saturating_mul(std::mem::size_of::<RowId>()),
                         );
-                        arc
+                        Some(arc)
                     }
                 }
             };
+            let ids = cached_ids.as_deref().map_or(&[][..], Vec::as_slice);
             let heap = heap_handle
                 .as_ref()
                 .expect("non-covering path has heap handle");
@@ -1901,12 +1990,51 @@ pub(super) fn execute_index_nested_loop_join_from_left_rows_inner(
                 continue;
             }
 
-            for row_id in ids.iter() {
+            let mut pending = ids.iter().copied();
+            let mut entries = Vec::new();
+            let mut verify_keys = false;
+            loop {
+                let row_id = if let Some(cursor) = &mut cursor {
+                    if matched {
+                        break;
+                    }
+                    crate::engine::cancel::check_cancelled()?;
+                    // A repair merge can return several entries in one pull.
+                    // A newer physical key may also have moved INTO this
+                    // range while its visible version belongs to another
+                    // group. The residual no longer contains the equality.
+                    if entries.is_empty() {
+                        let version = db.index_repair_version();
+                        entries = cursor.next_chunk(1)?;
+                        verify_keys = db.has_pending_index_repairs_for(
+                            right_table.schema.id,
+                            &right_index.name,
+                        ) || version != db.index_repair_version();
+                    }
+                    let Some((key, id)) = entries.pop() else {
+                        break;
+                    };
+                    if verify_keys
+                        && !db.is_index_entry_version_visible(
+                            &right_table.schema,
+                            right_index,
+                            &key,
+                            id,
+                            txn,
+                        )?
+                    {
+                        continue;
+                    }
+                    id
+                } else {
+                    let Some(id) = pending.next() else { break };
+                    id
+                };
                 let right_row = if let Some(projection) = right_projected_columns {
                     let Some(values) = db.read_row_columns_with_handle(
                         heap,
                         &right_table.schema,
-                        *row_id,
+                        row_id,
                         txn,
                         projection,
                     )?
@@ -1916,7 +2044,7 @@ pub(super) fn execute_index_nested_loop_join_from_left_rows_inner(
                     projected_values_to_plan_row(right_table, projection, values)?
                 } else {
                     let Some(row) =
-                        db.read_row_with_handle(heap, &right_table.schema, *row_id, txn)?
+                        db.read_row_with_handle(heap, &right_table.schema, row_id, txn)?
                     else {
                         continue;
                     };
@@ -2130,6 +2258,7 @@ pub(super) fn inlj_probe_bloom_config() -> InljProbeBloomConfig {
 /// - `expected_entries` takes the larger of the inner row count and the leaf-page estimate, keeping FPR ≈ 1%
 pub(super) fn try_build_inlj_probe_bloom(
     db: &Arc<Database>,
+    txn: TxnView,
     right_table: &PlanTable,
     right_index: &IndexSchema,
     index_handle: &IndexHandle,
@@ -2182,28 +2311,26 @@ pub(super) fn try_build_inlj_probe_bloom(
         .max(outer_distinct_keys)
         .min(10_000_000);
 
-    let mut bloom = BloomFilter::new(expected_entries);
-    let mut inserted = 0usize;
-    let completed = db.for_each_index_leaf_key_prefix_with_handle(
-        index_handle,
-        eq_prefix_len,
-        cfg.max_build_pages,
-        |prefix: &[KeyPart]| {
-            // Hash the IndexKey prefix; the contains side hashes an outer key of
-            // the same length, so hashes agree (both use the derived Hash of [KeyPart]).
-            bloom.insert(prefix);
-            inserted += 1;
-        },
-    )?;
-    if !completed {
-        // Page cap hit mid-scan — the bloom is incomplete; drop it to avoid false negatives
+    // Retired keys can still match the snapshot but are absent from the leaves.
+    let bloom = db.try_physical_index_probe(&right_table.schema, right_index, txn, || {
+        let mut bloom = BloomFilter::new(expected_entries);
+        let mut inserted = 0usize;
+        let completed = db.for_each_index_leaf_key_prefix_with_handle(
+            index_handle,
+            eq_prefix_len,
+            cfg.max_build_pages,
+            |prefix: &[KeyPart]| {
+                // Hash the IndexKey prefix; the contains side hashes an outer key of
+                // the same length, so hashes agree (both use the derived Hash of [KeyPart]).
+                bloom.insert(prefix);
+                inserted += 1;
+            },
+        )?;
+        Ok((completed && inserted != 0).then_some(bloom))
+    })?;
+    let Some(bloom) = bloom.flatten() else {
         return Ok(None);
-    }
-    if inserted == 0 {
-        // An empty index could also be handled correctly, but the caller already has an
-        // unmatched path for empty entries; return None here and let the original path take unmatched_batched_inlj_rows naturally.
-        return Ok(None);
-    }
+    };
     INLJ_PROBE_BLOOM_BUILDS.fetch_add(1, Ordering::Relaxed);
     Ok(Some(bloom))
 }
@@ -2276,6 +2403,12 @@ impl<V> MrrBoundsCache<V> {
             },
             charge: crate::engine::executor::mem_budget::ScopedCharge::new(0),
             byte_limit,
+        }
+    }
+
+    fn limit_initial_reservation(&mut self, rows: usize) {
+        if let MrrBoundsStorage::Deferred { initial, .. } = &mut self.storage {
+            *initial = (*initial).min(rows);
         }
     }
 
@@ -2403,7 +2536,12 @@ fn mrr_bounds_cache_allocates_only_after_scalar_insert_and_keeps_policy() {
         )
     };
     for lru in [true, false] {
-        let mut cache = MrrBoundsCache::with_initial_capacity(4, lru, 1);
+        let mut cache = MrrBoundsCache::with_initial_capacity(4, lru, 4);
+        cache.limit_initial_reservation(1);
+        assert!(matches!(
+            cache.storage,
+            MrrBoundsStorage::Deferred { initial: 1, .. }
+        ));
         assert!(matches!(cache.storage, MrrBoundsStorage::Deferred { .. }));
         assert_eq!(cache.get(&key(0)), None);
         assert!(matches!(cache.storage, MrrBoundsStorage::Deferred { .. }));
@@ -2429,6 +2567,25 @@ fn mrr_bounds_cache_allocates_only_after_scalar_insert_and_keeps_policy() {
 /// small malloc/free per query — `RawVec::grow_one` + `Entry::or_default` in profiles are them.
 /// After inlining, the common shape allocates nothing; overflowing multi-value keys still fall back to the heap.
 pub(super) type LeftIndexList = smallvec::SmallVec<[usize; 1]>;
+
+/// Compile once against the batch schema. NULL keys have no matches, but
+/// retain the original row ordinals for outer and anti join output.
+fn prepare_inlj_keys(
+    plan: &IndexLookupPlan,
+    left_rows: &[PlanRow],
+) -> Result<(Vec<IndexKey>, Vec<LeftIndexList>), QueryError> {
+    let Some(first) = left_rows.first() else {
+        return Ok((Vec::new(), Vec::new()));
+    };
+    let compiled = compile_probe_keys(plan, first);
+    let mut keyed = Vec::with_capacity(left_rows.len());
+    for (idx, row) in left_rows.iter().enumerate() {
+        if let Some(key) = build_eq_prefix_from_plan_compiled(plan, Some(&compiled), row)? {
+            keyed.push((key, idx));
+        }
+    }
+    Ok(group_sorted_inlj_keys(keyed))
+}
 
 /// Build the sorted, distinct probe-key array and its parallel outer-row
 /// adjacency lists in one pass over a sorted `(key, left-row)` vector.
@@ -2510,33 +2667,8 @@ pub(super) fn execute_batched_inlj_covering(
     _right_runtime_filters: &[RuntimeFilter],
 ) -> Result<Vec<PlanRow>, QueryError> {
     let index_handle = db.cached_index_handle(right_table.schema.id, &right_index.name)?;
-    // Covering scans project values straight out of the index entry,
-    // so the materialised `IndexKey` per match is still required.
-    // eq prefix expressions are compiled once per batch (same as the non-covering path),
-    // replacing the per-row legacy name-based resolution.
-    let compiled_eq_exprs: Option<Vec<crate::engine::executor::select::eval::CompiledPlanExpr>> =
-        left_rows.first().map(|first_row| {
-            let schema =
-                crate::engine::executor::select::eval::input_schema_for_plan_row(first_row);
-            plan.eq_exprs
-                .iter()
-                .map(|expr| {
-                    crate::engine::executor::select::eval::CompiledPlanExpr::compile_once(
-                        expr, &schema,
-                    )
-                })
-                .collect()
-        });
-    let mut keyed_left = Vec::with_capacity(left_rows.len());
-    for (idx, left_row) in left_rows.iter().enumerate() {
-        let Some(key) =
-            build_eq_prefix_from_plan_compiled(plan, compiled_eq_exprs.as_deref(), left_row)?
-        else {
-            continue;
-        };
-        keyed_left.push((key, idx));
-    }
-    if keyed_left.is_empty() {
+    let (mut lookup_keys, mut left_for_key) = prepare_inlj_keys(plan, left_rows)?;
+    if lookup_keys.is_empty() {
         return Ok(unmatched_batched_inlj_rows(
             left_rows,
             right_table,
@@ -2544,11 +2676,6 @@ pub(super) fn execute_batched_inlj_covering(
             right_projected_columns,
         ));
     }
-    // The B-tree router requires sorted keys. Sort `(key, outer-row)` once and
-    // build the parallel adjacency lists directly instead of building a hash
-    // table, cloning all of its keys into a second vector, and sorting again.
-    // This is the same representation used by the non-covering batch path.
-    let (mut lookup_keys, mut left_for_key) = group_sorted_inlj_keys(keyed_left);
     let eq_len = plan.eq_exprs.len();
     let semi_or_anti = matches!(
         join_type,
@@ -2570,6 +2697,7 @@ pub(super) fn execute_batched_inlj_covering(
     // beyond max_build_pages / empty index. The caller then continues on the original path.
     let probe_bloom = try_build_inlj_probe_bloom(
         db,
+        txn,
         right_table,
         right_index,
         &index_handle,
@@ -4128,35 +4256,14 @@ pub(super) fn execute_fused_semi_anti_inlj(
         ));
     }
 
-    let compiled_eq_exprs: Vec<crate::engine::executor::select::eval::CompiledPlanExpr> = {
-        let schema =
-            crate::engine::executor::select::eval::input_schema_for_plan_row(&left_rows[0]);
-        plan.eq_exprs
-            .iter()
-            .map(|expr| {
-                crate::engine::executor::select::eval::CompiledPlanExpr::compile_once(expr, &schema)
-            })
-            .collect()
-    };
-
-    // Group left rows by key (same as the unfused batched path).
-    let mut keyed_left = Vec::with_capacity(left_rows.len());
-    for (idx, left_row) in left_rows.iter().enumerate() {
-        let Some(key) =
-            build_eq_prefix_from_plan_compiled(plan, Some(&compiled_eq_exprs), left_row)?
-        else {
-            continue;
-        };
-        keyed_left.push((key, idx));
-    }
-    if keyed_left.is_empty() {
+    let (lookup_keys, left_for_key) = prepare_inlj_keys(plan, left_rows)?;
+    if lookup_keys.is_empty() {
         return Ok(unmatched_fused_semi_anti_inlj_rows(
             left_rows,
             inner_join_type,
             outer_join_type,
         ));
     }
-    let (lookup_keys, left_for_key) = group_sorted_inlj_keys(keyed_left);
     let mut left_to_key = vec![usize::MAX; left_rows.len()];
     for (key_idx, left_indices) in left_for_key.iter().enumerate() {
         for &left_idx in left_indices {
@@ -4550,38 +4657,8 @@ pub(super) fn execute_batched_inlj_noncovering(
     right_runtime_filters: &[RuntimeFilter],
     force_serial_filter: bool,
 ) -> Result<Vec<PlanRow>, QueryError> {
-    // Pre-compile the equality-prefix expressions once per batch. The
-    // legacy `eval_plan_expr` path resolves identifiers via a per-row
-    // `FieldLookup` hash lookup; for the Q3-shape INLJ that's ~728K
-    // `o_orderkey` lookups in the key-builder loop alone. Pre-compiling
-    // against the first left row's schema collapses each per-row eval
-    // to either an `Option<&Value>` borrow (simple field ref — the
-    // common case for INLJ join keys) or a single `ExprNode::eval`
-    // call.
-    let compiled_eq_exprs: Option<Vec<crate::engine::executor::select::eval::CompiledPlanExpr>> =
-        left_rows.first().map(|first_row| {
-            let schema =
-                crate::engine::executor::select::eval::input_schema_for_plan_row(first_row);
-            plan.eq_exprs
-                .iter()
-                .map(|expr| {
-                    crate::engine::executor::select::eval::CompiledPlanExpr::compile_once(
-                        expr, &schema,
-                    )
-                })
-                .collect()
-        });
-
-    let mut keyed_left = Vec::with_capacity(left_rows.len());
-    for (idx, left_row) in left_rows.iter().enumerate() {
-        let Some(key) =
-            build_eq_prefix_from_plan_compiled(plan, compiled_eq_exprs.as_deref(), left_row)?
-        else {
-            continue;
-        };
-        keyed_left.push((key, idx));
-    }
-    if keyed_left.is_empty() {
+    let (mut lookup_keys, mut left_for_key) = prepare_inlj_keys(plan, left_rows)?;
+    if lookup_keys.is_empty() {
         return Ok(unmatched_batched_inlj_rows(
             left_rows,
             right_table,
@@ -4589,7 +4666,6 @@ pub(super) fn execute_batched_inlj_noncovering(
             right_projected_columns,
         ));
     }
-    let (mut lookup_keys, mut left_for_key) = group_sorted_inlj_keys(keyed_left);
     let index_handle = db.cached_index_handle(right_table.schema.id, &right_index.name)?;
 
     // INLJ probe-side bloom (P0-B): same idea as the covering path. After the bloom
@@ -4598,6 +4674,7 @@ pub(super) fn execute_batched_inlj_noncovering(
     // with semantics identical to running without this optimization.
     let probe_bloom = try_build_inlj_probe_bloom(
         db,
+        txn,
         right_table,
         right_index,
         &index_handle,
@@ -6005,6 +6082,14 @@ pub(super) fn filter_batched_right_row_ids_serial(
 
 #[derive(Clone)]
 pub(in crate::engine::executor::select) enum CompiledRowPredicate {
+    // Bound at scan open, never in a reusable physical plan.
+    DateDiffCandidate {
+        column_pos: usize,
+        clock_day: i64,
+        clock_first: bool,
+        op: BinaryOp,
+        bound: Value,
+    },
     Cmp {
         column_pos: usize,
         op: BinaryOp,
@@ -6107,6 +6192,29 @@ impl CompiledRowPredicate {
         values: &[Value],
     ) -> Result<bool, QueryError> {
         match self {
+            CompiledRowPredicate::DateDiffCandidate {
+                column_pos,
+                clock_day,
+                clock_first,
+                op,
+                bound,
+            } => {
+                let Some(value) = values.get(*column_pos) else {
+                    return Ok(true);
+                };
+                if matches!(value, Value::Null) {
+                    return Ok(false);
+                }
+                let Some(day) = crate::planner::date_filter::calendar_day(value) else {
+                    return Ok(true);
+                };
+                let difference = if *clock_first {
+                    *clock_day - day
+                } else {
+                    day - *clock_day
+                };
+                eval_compiled_cmp(Some(&Value::Int(difference)), *op, bound)
+            }
             CompiledRowPredicate::ConstantSet(predicate) => predicate.eval(values),
             CompiledRowPredicate::Cmp {
                 column_pos,
@@ -6349,12 +6457,36 @@ pub(in crate::engine::executor::select) fn compile_projected_row_predicate(
             Some(CompiledRowPredicate::And(Box::new(left), Box::new(right)))
         }
         Expr::Binary { left, op, right } if *op == BinaryOp::Or => {
+            // Compile only the planner's guarded prefilter. Ordinary
+            // DATEDIFF still owns diagnostics at its SQL evaluation site.
+            if let Some(test) = crate::planner::date_filter::guarded_comparison(left, right) {
+                let column_pos = projected_column_position(test.column, schema)?;
+                let clock = crate::engine::expr::eval_const(test.clock).ok()?;
+                let clock_day = crate::planner::date_filter::calendar_day(&clock)?;
+                return Some(CompiledRowPredicate::DateDiffCandidate {
+                    column_pos,
+                    clock_day,
+                    clock_first: test.clock_first,
+                    op: test.op,
+                    bound: crate::engine::expr::eval_const(test.bound).ok()?,
+                });
+            }
             let left = compile_projected_row_predicate(left, schema)?;
             let right = compile_projected_row_predicate(right, schema)?;
             Some(CompiledRowPredicate::Or(Box::new(left), Box::new(right)))
         }
         Expr::Binary { left, op, right } if crate::parser::boolean::is_comparison!(*op) => {
             compile_projected_cmp(left, *op, right, schema)
+        }
+        Expr::Function {
+            name,
+            args,
+            distinct: false,
+        } if name.eq_ignore_ascii_case("ISNULL") => {
+            let [column] = args.as_slice() else {
+                return None;
+            };
+            projected_column_position(column, schema).map(CompiledRowPredicate::IsNull)
         }
         Expr::IsNull(expr) => {
             projected_column_position(expr, schema).map(CompiledRowPredicate::IsNull)
@@ -6695,6 +6827,39 @@ pub(super) fn default_inlj_outer_parallel_degree() -> usize {
     crate::planner::default_parallel_degree() as usize
 }
 
+// Use the existing row descriptor for direct references. A chain of
+// lookups otherwise builds a complete typed InputSchema for every prefix,
+// even if each key just borrows a couple of fields from the preceding row.
+fn compile_probe_keys(
+    plan: &IndexLookupPlan,
+    row: &PlanRow,
+) -> Vec<super::super::eval::CompiledPlanExpr> {
+    use super::super::eval::{input_schema_for_plan_row, CompiledPlanExpr};
+    let mut schema = None;
+    plan.eq_exprs
+        .iter()
+        .map(|expr| {
+            let field = match expr {
+                Expr::Identifier(name) => Some((None, name.as_str())),
+                Expr::CompoundIdentifier(parts) => match parts.as_slice() {
+                    [.., table, name] => Some((Some(table.as_str()), name.as_str())),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some((table, name)) = field {
+                if let Ok(index) = row.schema.resolve_index(&row.fields, table, name) {
+                    return CompiledPlanExpr::SimpleField(index);
+                }
+            }
+            CompiledPlanExpr::compile_once(
+                expr,
+                schema.get_or_insert_with(|| input_schema_for_plan_row(row)),
+            )
+        })
+        .collect()
+}
+
 /// Variant of [`build_eq_prefix_from_plan`] that takes precompiled
 /// equality expressions. The compiled form sidesteps `eval_plan_expr`'s
 /// legacy interpreter, which resolves identifier references via a
@@ -6714,7 +6879,7 @@ pub(super) fn build_eq_prefix_from_plan_compiled(
     if plan.forced_empty || plan.eq_exprs.is_empty() || plan.range.is_some() {
         return Ok(None);
     }
-    let mut parts = Vec::with_capacity(plan.eq_exprs.len());
+    let mut parts = smallvec::SmallVec::<[KeyPart; 4]>::with_capacity(plan.eq_exprs.len());
     match compiled {
         Some(programs) if programs.len() == plan.eq_exprs.len() => {
             for (i, target) in plan.eq_targets.iter().enumerate() {
@@ -7118,12 +7283,19 @@ pub(super) fn expr_refs_right_inner(
 /// lookup key for the index part `a`.
 fn expr_reads_plan_table(expr: &Expr, table: &PlanTable) -> bool {
     let reads_column = |node: &Expr| {
-        table
-            .schema
-            .columns
-            .iter()
-            .any(|column| expr_matches_plan_table_column(node, table, &column.name))
+        // Most probe keys are qualified outer columns. Resolve the owner
+        // once, before scanning any columns of a potentially wide inner row.
+        plan_table_column_name(node, table).is_some_and(|name| {
+            table
+                .schema
+                .columns
+                .iter()
+                .any(|column| column.name.eq_ignore_ascii_case(name))
+        })
     };
+    if matches!(expr, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) {
+        return reads_column(expr);
+    }
     let direct = crate::parser::visit::try_inspect_value_expr(expr, |node| {
         if matches!(node, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) && reads_column(node) {
             Err(())
@@ -7150,32 +7322,22 @@ pub(in crate::engine::executor::select) fn expr_matches_plan_table_column(
     table: &PlanTable,
     column: &str,
 ) -> bool {
+    plan_table_column_name(expr, table).is_some_and(|name| name.eq_ignore_ascii_case(column))
+}
+
+fn plan_table_column_name<'a>(expr: &'a Expr, table: &PlanTable) -> Option<&'a str> {
     match expr {
-        Expr::Identifier(name) => name.eq_ignore_ascii_case(column),
+        Expr::Identifier(name) => Some(name),
         Expr::CompoundIdentifier(parts) => {
-            let Some(expr_column) = parts.last() else {
-                return false;
-            };
-            if !expr_column.eq_ignore_ascii_case(column) {
-                return false;
-            }
-            let qualifier = if parts.len() >= 2 {
-                Some(parts[parts.len() - 2].as_str())
-            } else {
-                None
-            };
-            qualifier.is_none_or(|qualifier| {
-                // An alias hides the base name. In a self join, accepting both
-                // can mistake the outer column for the indexed inner column
-                // and compile an inner-only expression as the outer probe key.
-                table
-                    .alias
-                    .as_deref()
-                    .unwrap_or(&table.schema.name)
-                    .eq_ignore_ascii_case(qualifier)
-            })
+            let (column, prefix) = parts.split_last()?;
+            // An alias hides the base name, including in a self join.
+            let owner = table.alias.as_deref().unwrap_or(&table.schema.name);
+            prefix
+                .last()
+                .is_none_or(|q| q.eq_ignore_ascii_case(owner))
+                .then_some(column)
         }
-        _ => false,
+        _ => None,
     }
 }
 

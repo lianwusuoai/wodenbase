@@ -647,6 +647,7 @@ pub(crate) struct IndexFile {
     page_latch_mask: u64,
     mutation_generation: AtomicU64,
     active_mutations: AtomicUsize,
+    probe_directory: parking_lot::Mutex<exact_probes::ProbeDirectory>,
     order_stats_cache: parking_lot::Mutex<HashMap<RangeOrderStatsKey, Arc<CachedRangeOrderStats>>>,
     rel_path: String,
     /// A speculative cache-miss opener that loses the install race shares
@@ -3250,6 +3251,7 @@ impl IndexFile {
             page_latch_mask,
             mutation_generation: AtomicU64::new(0),
             active_mutations: AtomicUsize::new(0),
+            probe_directory: Default::default(),
             order_stats_cache: parking_lot::Mutex::new(HashMap::new()),
             rel_path,
             flush_on_drop: true,
@@ -3309,6 +3311,7 @@ impl IndexFile {
             page_latch_mask,
             mutation_generation: AtomicU64::new(0),
             active_mutations: AtomicUsize::new(0),
+            probe_directory: Default::default(),
             order_stats_cache: parking_lot::Mutex::new(HashMap::new()),
             rel_path,
             flush_on_drop: true,
@@ -3610,6 +3613,7 @@ impl IndexFile {
             page_latch_mask,
             mutation_generation: AtomicU64::new(0),
             active_mutations: AtomicUsize::new(0),
+            probe_directory: Default::default(),
             order_stats_cache: parking_lot::Mutex::new(HashMap::new()),
             rel_path,
             flush_on_drop: true,
@@ -4033,6 +4037,7 @@ impl IndexFile {
             page_latch_mask,
             mutation_generation: AtomicU64::new(0),
             active_mutations: AtomicUsize::new(0),
+            probe_directory: Default::default(),
             order_stats_cache: parking_lot::Mutex::new(HashMap::new()),
             rel_path,
             flush_on_drop: true,
@@ -10219,14 +10224,27 @@ impl IndexFile {
     }
 
     fn flush(&self) -> Result<(), QueryError> {
-        self.flush_with_sync(true)
+        self.flush_with_sync(
+            true,
+            #[cfg(all(test, target_os = "macos"))]
+            None,
+        )
     }
 
     fn flush_without_sync(&self) -> Result<(), QueryError> {
-        self.flush_with_sync(false)
+        self.flush_with_sync(
+            false,
+            #[cfg(all(test, target_os = "macos"))]
+            None,
+        )
     }
 
-    fn flush_with_sync(&self, sync: bool) -> Result<(), QueryError> {
+    fn flush_with_sync(
+        &self,
+        sync: bool,
+        #[cfg(all(test, target_os = "macos"))]
+        closing: Option<&mut crate::platform::fs::DeviceSyncBatch>,
+    ) -> Result<(), QueryError> {
         if let Some(spatial) = &self.spatial {
             return if sync {
                 spatial.flush()
@@ -10276,10 +10294,12 @@ impl IndexFile {
             .map_err(io_err)?;
         file.flush().map_err(io_err)?;
         if sync {
-            self.buffer_pool.sync_cached_and_direct_file(
+            self.buffer_pool.sync_cached_and_direct_file_inner(
                 &self.file_key,
                 file,
                 self.durability == DurabilityMode::Strict,
+                #[cfg(all(test, target_os = "macos"))]
+                closing,
             )?;
         }
         self.dirty_meta.store(false, Ordering::Release);
@@ -12831,6 +12851,37 @@ fn btree_two_leaf_in_place_enabled() -> bool {
             .map(|value| !matches!(value.trim(), "0" | "off" | "false" | "no"))
             .unwrap_or(true)
     })
+}
+
+// Only batch the dirty indexes whose last handle is being dropped. Do not
+// flush extra pages, checkpoint the database, or change WAL barriers. Every
+// file is drained as in IndexFile::drop, and the device barrier completes
+// before the fixture releases its directory lock.
+#[cfg(all(test, target_os = "macos"))]
+fn flush_closing_fixture_indexes(cache: &mut IndexCacheMap) {
+    let mut closing = crate::platform::fs::DeviceSyncBatch::new();
+    for (_, handle) in cache.drain() {
+        let Ok(lock) = Arc::try_unwrap(handle) else {
+            continue;
+        };
+        let mut index = lock.into_inner();
+        if index.flush_on_drop {
+            index.flush_on_drop = false;
+            if let Err(err) = index.flush_with_sync(true, Some(&mut closing)) {
+                eprintln!(
+                    "index flush failed for {}: {}",
+                    index.path.display(),
+                    err.message()
+                );
+            }
+        }
+    }
+    if let Err(err) = closing.finish() {
+        if !std::thread::panicking() {
+            panic!("sync closing fixture indexes: {err}");
+        }
+        eprintln!("sync closing fixture indexes: {err}");
+    }
 }
 
 impl Drop for IndexFile {
@@ -19350,7 +19401,7 @@ fn visit_repairing_leaf_chunks<F>(
     mut visitor: F,
 ) -> Result<(), QueryError>
 where
-    F: FnMut(&[(&IndexKey, RowId)], u64) -> Result<(), QueryError>,
+    F: FnMut(&[(&IndexKey, RowId)], u64) -> Result<bool, QueryError>,
 {
     loop {
         let (entries, bound) = next()?;
@@ -19359,7 +19410,9 @@ where
         }
         let borrowed: Vec<(&IndexKey, RowId)> =
             entries.iter().map(|(key, row_id)| (key, *row_id)).collect();
-        visitor(&borrowed, bound)?;
+        if !visitor(&borrowed, bound)? {
+            return Ok(());
+        }
     }
 }
 
@@ -20316,6 +20369,22 @@ impl IndexRangeCursor {
     where
         F: FnMut(&[(&IndexKey, RowId)], u64) -> Result<(), QueryError>,
     {
+        self.visit_entries_with_bound_while(|entries, bound| visitor(entries, bound).map(|()| true))
+    }
+
+    /// Stop the range walk when the consumer has enough rows. A stopped
+    /// cursor cannot be resumed in the middle of the borrowed leaf.
+    pub(crate) fn visit_entries_while(
+        mut self,
+        mut visitor: impl FnMut(&[(&IndexKey, RowId)]) -> Result<bool, QueryError>,
+    ) -> Result<(), QueryError> {
+        self.visit_entries_with_bound_while(|entries, _| visitor(entries))
+    }
+
+    fn visit_entries_with_bound_while(
+        &mut self,
+        mut visitor: impl FnMut(&[(&IndexKey, RowId)], u64) -> Result<bool, QueryError>,
+    ) -> Result<(), QueryError> {
         if self.repairs.is_some() {
             return visit_repairing_leaf_chunks(|| self.next_leaf_chunk(VISIT_LEAF_CHUNK), visitor);
         }
@@ -20337,8 +20406,8 @@ impl IndexRangeCursor {
                 .iter()
                 .map(|entry| (&entry.key, entry.row_id))
                 .collect();
-            if !buf.is_empty() {
-                visitor(&buf, page_bound)?;
+            if !buf.is_empty() && !visitor(&buf, page_bound)? {
+                break;
             }
             if pulled.terminal {
                 self.finished = true;
@@ -20899,6 +20968,21 @@ impl IndexRangeReverseCursor {
     where
         F: FnMut(&[(&IndexKey, RowId)]) -> Result<(), QueryError>,
     {
+        self.visit_entries_inner(|entries| visitor(entries).map(|()| true))
+    }
+
+    /// As for the forward cursor, false discards the remaining range.
+    pub(crate) fn visit_entries_while(
+        mut self,
+        visitor: impl FnMut(&[(&IndexKey, RowId)]) -> Result<bool, QueryError>,
+    ) -> Result<(), QueryError> {
+        self.visit_entries_inner(visitor)
+    }
+
+    fn visit_entries_inner(
+        &mut self,
+        mut visitor: impl FnMut(&[(&IndexKey, RowId)]) -> Result<bool, QueryError>,
+    ) -> Result<(), QueryError> {
         if self.repairs.is_some() {
             return visit_repairing_leaf_chunks(
                 || self.next_leaf_chunk(VISIT_LEAF_CHUNK),
@@ -20944,8 +21028,8 @@ impl IndexRangeReverseCursor {
             if self.entry_idx < entry_idx_before {
                 self.resume_before = Some(leaf.entries[self.entry_idx].clone());
             }
-            if !buf.is_empty() {
-                visitor(&buf)?;
+            if !buf.is_empty() && !visitor(&buf)? {
+                break;
             }
             if terminal {
                 self.finished = true;
@@ -21606,6 +21690,47 @@ mod range_cursor_topology_tests {
                     .collect::<Vec<_>>();
                 assert_eq!(actual, expected, "position={position} cap={cap}");
             }
+        }
+    }
+
+    #[test]
+    fn cursor_stops_lending_leaves_when_the_consumer_is_full() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = Arc::new(parking_lot::Mutex::new(
+            crate::wal::LogManager::open(&dir.path().join("wal")).unwrap(),
+        ));
+        let file = IndexFile::open(dir.path().join("stop.idx"), log).unwrap();
+        let entries = (0..4096u16)
+            .map(|n| IndexEntry {
+                key: IndexKey::from(vec![KeyPart::Int(i64::from(n))]),
+                row_id: RowId {
+                    page_id: 1,
+                    slot_id: n,
+                },
+            })
+            .collect::<Vec<_>>();
+        file.bulk_load_sorted(txn_id_for_ddl(), entries).unwrap();
+        let index = Arc::new(parking_lot::RwLock::new(file));
+        for reverse in [false, true] {
+            let mut calls = 0;
+            let stop = |batch: &[(&IndexKey, RowId)]| {
+                calls += 1;
+                assert!(batch.len() < 4096);
+                assert_eq!(batch[0].1.slot_id, if reverse { 4095 } else { 0 });
+                Ok(false)
+            };
+            if reverse {
+                IndexRangeReverseCursor::new(index.clone(), true, None, None)
+                    .unwrap()
+                    .visit_entries_while(stop)
+                    .unwrap();
+            } else {
+                IndexRangeCursor::new(index.clone(), true, None, None)
+                    .unwrap()
+                    .visit_entries_while(stop)
+                    .unwrap();
+            }
+            assert_eq!(calls, 1);
         }
     }
 

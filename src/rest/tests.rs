@@ -1633,3 +1633,116 @@ async fn release_report_session_admission_concurrency_and_failed_init_release_qu
     }
     assert_eq!(state.slots.available_permits(), 8);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rest_sql_diagnostics_carry_locations_and_warning_details() {
+    let (_dir, engine) = engine();
+    let state = runtime::State::new(
+        RestConfig::from_startup().unwrap(),
+        engine.clone(),
+        engine.registry().clone(),
+    );
+    let session = create_session(state.clone(), identity(&engine), Some("test".into()))
+        .await
+        .unwrap();
+    let sql = "SELECT '中文',\n  1 +";
+    for stream in [false, true] {
+        let (_, bytes) = query(
+            state.clone(),
+            session.clone(),
+            json!({
+                "statements": [{"sql":"SELECT 1"}, {"sql":sql}]
+            }),
+            stream,
+        )
+        .await;
+        let body: Value = if stream {
+            let text = std::str::from_utf8(&bytes).unwrap();
+            serde_json::from_str(text.lines().last().unwrap()).unwrap()
+        } else {
+            serde_json::from_slice(&bytes).unwrap()
+        };
+        let error = &body["error"];
+        assert_eq!(error["mysql_errno"], 1064, "{body}");
+        assert_eq!(error["sqlstate"], "42000");
+        assert_eq!(error["statement_index"], 1);
+        assert_eq!(
+            error["details"]["position"],
+            json!({
+                "line": 2, "column": 6, "byte_start": sql.len(), "byte_end": sql.len()
+            })
+        );
+    }
+
+    let (status, _) = query(
+        state.clone(),
+        session.clone(),
+        json!({"sql":
+            "CREATE TABLE rest_diagnostic (v TINYINT)"
+        }),
+        false,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, bytes) = query(state.clone(), session.clone(), json!({"sql":
+        "INSERT IGNORE INTO rest_diagnostic VALUES (1),(?)", "params":[{"type":"int64","value":"999"}]
+    }), false).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&bytes)
+    );
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    let warning = &body["results"][0]["diagnostics"]["warnings"][0];
+    assert_eq!(warning["mysql_errno"], 1264, "{body}");
+    assert_eq!(
+        warning["details"],
+        json!({
+            "schema":"test", "table":"rest_diagnostic", "column":"v", "row_number":2
+        })
+    );
+    for stream in [false, true] {
+        for (sql, errno) in [
+            ("INSERT INTO rest_diagnostic VALUES ('privateInput')", 1366),
+            (
+                "INSERT IGNORE INTO rest_diagnostic VALUES ('privateInput')",
+                1366,
+            ),
+            (
+                "SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='privateInput'",
+                1644,
+            ),
+            ("SELECT 1 + ) /* privateInput */", 1064),
+        ] {
+            let (_, bytes) =
+                query(state.clone(), session.clone(), json!({"sql":sql}), stream).await;
+            let text = std::str::from_utf8(&bytes).unwrap();
+            assert!(text.contains(&format!("\"mysql_errno\":{errno}")), "{text}");
+            assert!(!text.contains("privateInput"));
+            assert!(!text.contains("value_preview"));
+        }
+    }
+
+    for (sql, clause) in [
+        (
+            "SELECT v FROM rest_diagnostic WHERE missing = 1",
+            "where clause",
+        ),
+        (
+            "SELECT v FROM rest_diagnostic ORDER BY missing",
+            "order clause",
+        ),
+        (
+            "SELECT v FROM rest_diagnostic HAVING missing",
+            "having clause",
+        ),
+    ] {
+        let (_, bytes) = query(state.clone(), session.clone(), json!({"sql":sql}), false).await;
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"]["mysql_errno"], 1054, "{body}");
+        assert_eq!(body["error"]["details"]["column"], "missing", "{body}");
+        assert_eq!(body["error"]["details"]["clause"], clause, "{body}");
+    }
+    session.close().await.unwrap();
+}

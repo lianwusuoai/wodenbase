@@ -1,8 +1,11 @@
 # Property graphs and GraphRAG
 
-wodenbase supports an open property graph in an existing MySQL database. Use the
-same MySQL connection for GQL, SQL, and transaction control. A graph contains
-nodes, directed and undirected edges, labels, and scalar properties. Parallel
+Store a property graph alongside relational tables in a wodenbase database.
+Use the same MySQL client connection for GQL, SQL and transaction control.
+[GRAPH_TABLE](#use-a-graph-as-a-sql-table) lets you join paths to business
+records or [expand vector matches into related passages](#retrieve-passages-in-one-snapshot).
+
+A graph contains nodes, directed and undirected edges, labels, and scalar properties. Parallel
 edges and self-loops have distinct identities. Graph names are
 case-insensitive ASCII identifiers up to 51 bytes. Labels and property names
 are case-sensitive.
@@ -11,6 +14,11 @@ For a runnable MySQL Connector/J example covering parameterized node and edge
 writes, GQL and `GRAPH_TABLE` reads, commit/rollback, savepoints, and visibility
 across two connections, see the
 [Java property graph example](../examples/README.md#java-property-graph-example).
+
+Run the example in a fresh `test` database with autocommit on and session
+binary logging off. The traversal follows the citation from `p1` to `p2`
+and returns `p2` at one hop. See [transaction rules](#transactions-and-privileges)
+for graph writes and DDL.
 
 ```sql
 CREATE GRAPH knowledge ANY PROPERTY GRAPH;
@@ -299,7 +307,7 @@ with a fresh data directory:
 
 ```sh
 cargo build --locked --bin wodenbase
-./target/debug/wodenbase --host 127.0.0.1 --port 4837 \
+./target/debug/wodenbase --port 4837 \
   --data-dir /tmp/mydb/graph-rag-example/data
 ```
 

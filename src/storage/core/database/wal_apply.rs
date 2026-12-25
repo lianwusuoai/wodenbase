@@ -1551,14 +1551,20 @@ impl Database {
                                 .tables
                                 .retain(|_, existing| existing.id != *object_id);
                             if let Some(table) = table {
-                                // Promotion allocates from the live catalog. Physical
-                                // partition IDs share the same namespace as table IDs.
-                                let max_id = table
-                                    .storage_ids()
-                                    .into_iter()
-                                    .chain(std::iter::once(table.id))
-                                    .max()
-                                    .unwrap_or(table.id);
+                                // Even a metadata-only ALTER can invalidate a cached write
+                                // binding after promotion. Fence the logical table and its
+                                // physical leaves before publishing the new definition.
+                                self.table_locks_sharded
+                                    .set_schema_floor(table.id, table.schema_version);
+                                let mut max_id = table.id;
+                                if let Some(partitioning) = &table.partitioning {
+                                    for id in partitioning.storage_ids() {
+                                        self.table_locks_sharded
+                                            .set_schema_floor(id, table.schema_version);
+                                        max_id = max_id.max(id);
+                                    }
+                                }
+                                // Promotion allocates from the same namespace for tables and leaves.
                                 catalog.next_table_id =
                                     catalog.next_table_id.max(max_id.saturating_add(1));
                                 for column in &table.columns {
@@ -1574,16 +1580,6 @@ impl Database {
                                 if table.row_generation_txn_id == txn_id {
                                     self.primary_definition_highwater
                                         .fetch_max(commit_scn, Ordering::Release);
-                                }
-                                if table.primary_definition_scn != 0
-                                    || table.row_generation_txn_id == txn_id
-                                {
-                                    self.table_locks_sharded
-                                        .set_schema_floor(table.id, table.schema_version);
-                                    for id in table.storage_ids() {
-                                        self.table_locks_sharded
-                                            .set_schema_floor(id, table.schema_version);
-                                    }
                                 }
                                 catalog.tables.insert(table.qualified_name(), table.clone());
                             }
@@ -1891,7 +1887,8 @@ impl Database {
         bytes: &[u8],
         lsn: u64,
     ) -> Result<(), QueryError> {
-        if let Some((txn_id, key, row_id)) = spatial_index::deleted_key(bytes)? {
+        let batch = spatial_index::batch_pages(bytes)?;
+        if let Some((txn_id, key, row_id)) = spatial_index::deleted_key(&batch)? {
             if let Some((storage_id, name)) = self.parse_index_table_and_name(path) {
                 let head = self
                     .txns
@@ -1919,7 +1916,9 @@ impl Database {
             }
         }
         let abs = self.data_dir.join(path);
-        let cache = self.index_cache.write();
+        // Serialize replay and pin the cache entry (or its absence)
+        // through frame invalidation. Unrelated cached reads may proceed.
+        let cache = self.index_cache.upgradable_read();
         let handle = cache.values().find(|h| h.read().path == abs).cloned();
         if let Some(handle) = handle {
             let index = handle.read();
@@ -1933,9 +1932,9 @@ impl Database {
                         "invalid spatial replay target",
                     )
                 })?
-                .replay(&self.data_dir, bytes, lsn)?;
+                .replay(&self.data_dir, &batch, lsn)?;
         } else {
-            spatial_index::redo(&self.data_dir, path, bytes, lsn)?;
+            spatial_index::redo_batch(&self.data_dir, path, &batch, lsn)?;
             self.buffer_pool.discard_pages_for_path(&abs)?;
         }
         Ok(())

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Real-client cancellation, timeout and cursor admission regression.
+"""Real-client DML fallback, cancellation, timeout and cursor admission regression.
 
 Uses only the requested binary and new local data under --output. Requires the
 PyMySQL, mysql-connector-python and cryptography pins in requirements.txt.
@@ -60,13 +60,13 @@ def connection_id(connection):
         return statement(cursor, "SELECT CONNECTION_ID()")[0][0]
 
 
-def execute_async(connection, sql):
+def execute_async(connection, sql, args=None):
     result = []
 
     def run():
         try:
             with connection.cursor() as cursor:
-                result.append(("ok", statement(cursor, sql)))
+                result.append(("ok", statement(cursor, sql, args)))
         except pymysql.MySQLError as error:
             result.append(("error", error.args[0]))
 
@@ -78,6 +78,39 @@ def execute_async(connection, sql):
 def kill(admin, query_id):
     with admin.cursor() as cursor:
         statement(cursor, f"KILL QUERY {int(query_id)}")
+
+
+def check_upsert_fallback(admin, writer, writer_id):
+    # The first COM_QUERY publishes the text shape. On a cache hit the
+    # compiled DML path declines ON DUPLICATE KEY UPDATE after admission.
+    with writer.cursor() as cur:
+        statement(cur, "CREATE TABLE wl_upsert(batch_id VARCHAR(64), group_id VARCHAR(32), "
+                       "run_id VARCHAR(64) UNIQUE, PRIMARY KEY(batch_id, group_id))")
+    sql = ("INSERT /*Data-Replication*/ INTO test.wl_upsert (batch_id, group_id, run_id) "
+           "VALUES ('batch','one',%s),('batch',%s,%s) "
+           "ON DUPLICATE KEY UPDATE run_id=VALUES(run_id)")
+    before = status(admin)
+    for values in (("a", "two", "b"), ("c", "three", "d")):
+        thread, result = execute_async(writer, sql, values)
+        thread.join(5)
+        if thread.is_alive():
+            snapshot = status(admin)
+            kill(admin, writer_id)
+            thread.join(3)
+            raise AssertionError(f"upsert stalled during admission: {snapshot}")
+        assert result and result[0][0] == "ok", result
+    after = status(admin)
+    for key in ("classified", "completed"):
+        counter = "wb_workload_low_" + key
+        assert after[counter] - before[counter] == 2, (before, after)
+    assert after["wb_workload_low_active"] == after["wb_workload_low_queued"] == 0, after
+    assert after["wb_workload_low_cancelled"] == before["wb_workload_low_cancelled"], after
+    with admin.cursor() as cur:
+        assert ("test",) in statement(cur, "SHOW DATABASES")
+        assert ("test",) in statement(cur, "SELECT SCHEMA_NAME FROM information_schema.SCHEMATA")
+        rows = statement(cur, "SELECT group_id,run_id FROM wl_upsert ORDER BY group_id")
+        assert rows == (("one", "c"), ("three", "d"), ("two", "b")), rows
+    return rows
 
 
 def main():
@@ -98,6 +131,7 @@ def main():
         admin, owner, queued = [connect(server.port) for _ in range(3)]
         connections += [admin, owner, queued]
         owner_id, queued_id = connection_id(owner), connection_id(queued)
+        report["upsert_fallback"] = check_upsert_fallback(admin, owner, owner_id)
         first, _ = execute_async(owner, "SELECT SLEEP(30)")
         active.append((first, owner_id))
         wait_for(lambda: status(admin)["wb_workload_low_active"] == 1, "first LOW did not acquire admission")

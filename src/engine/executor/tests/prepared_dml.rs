@@ -47,6 +47,40 @@ fn result_rows(response: QueryResponse) -> Vec<Vec<Value>> {
 }
 
 #[test]
+fn prepared_upsert_fallback_reuses_external_admission_and_executes_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    engine
+        .execute("CREATE TABLE t(id INT PRIMARY KEY, v INT)")
+        .unwrap();
+    engine.execute("INSERT INTO t VALUES (1, 10)").unwrap();
+    let mut session = SessionContext::default();
+    let sql = "INSERT INTO t VALUES (?, ?) ON DUPLICATE KEY UPDATE v = v + VALUES(v)";
+    let params = [Value::Int(1), Value::Int(3)];
+    let parsed = engine
+        .prepare_cached(&mut session, sql, params.len())
+        .unwrap();
+    let admission = engine
+        .prepare_execution(&mut session, sql, Some(&parsed), &params)
+        .unwrap()
+        .unwrap();
+    let permit = admission.ticket.acquire_sync(|| Ok(())).unwrap().unwrap();
+    session.workload = Some(Arc::clone(&admission));
+    session.workload_external = true;
+    let mut state = PreparedDmlState::default();
+    assert!(fast(&engine, &mut session, &mut state, &parsed, sql, &params).is_none());
+    // Fail before entering a second admission wait on single-slot hosts.
+    assert!(session.workload_external);
+    legacy(&engine, &mut session, &parsed, sql, &params).unwrap();
+    assert!(Arc::ptr_eq(session.workload.as_ref().unwrap(), &admission));
+    drop(permit);
+    assert_eq!(
+        result_rows(engine.execute("SELECT v FROM t WHERE id=1").unwrap()),
+        vec![vec![Value::Int(13)]]
+    );
+}
+
+#[test]
 fn prepared_range_delete_compiled_predicate_rebinds_types_and_restores_indexes() {
     std::fs::create_dir_all("/tmp/mydb").unwrap();
     let dir = tempfile::tempdir_in("/tmp/mydb").unwrap();
@@ -3332,4 +3366,299 @@ fn prepared_point_captured_patch_preserves_nullable_decimal_and_old_layout() {
         ),
         original
     );
+}
+
+fn concurrent_delete_replacement(prepared: bool, suffix: &str, replacement: i32, expected: u64) {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = std::sync::Arc::new(engine_with_lock_wait_ms(dir.path(), 5000));
+    engine.execute("CREATE TABLE repl_del(id INT PRIMARY KEY, g VARCHAR(20), k INT, n INT, v INT, UNIQUE KEY uk(g,k,n), KEY by_g(g))").unwrap();
+    engine
+        .execute("INSERT INTO repl_del VALUES(1,'Ab',2,3,10),(2,'Ab',7,3,10)")
+        .unwrap();
+    let mut owner = SessionContext::default();
+    owner.connection_id = 511;
+    let run = |s: &mut SessionContext, sql: &str| engine.execute_with_session(s, sql).unwrap();
+    let multiple = suffix == "LIMIT 2";
+    if multiple {
+        run(&mut owner, "INSERT INTO repl_del VALUES(5,'Ab',2,4,10)");
+    }
+    let gated = suffix.is_empty() || suffix == "IGNORE";
+    if gated {
+        run(&mut owner, "SELECT GET_LOCK('del_pause',5)");
+    } else {
+        run(&mut owner, "BEGIN");
+        run(&mut owner, "SELECT id FROM repl_del WHERE id=1 FOR UPDATE");
+    }
+    let worker = engine.clone();
+    let arg = if prepared { "?" } else { "'ab'" };
+    let predicate = if gated {
+        "AND GET_LOCK('del_seen',5)=1 AND GET_LOCK('del_pause',5)=1"
+    } else {
+        suffix
+    };
+    let delete = if suffix == "IGNORE" {
+        "DELETE IGNORE"
+    } else {
+        "DELETE"
+    };
+    let sql = format!("{delete} FROM repl_del WHERE g={arg} AND k=2 AND v=10 {predicate}");
+    let waiter = std::thread::spawn(move || {
+        let mut s = SessionContext::default();
+        s.connection_id = 512;
+        worker
+            .execute_with_session(
+                &mut s,
+                "SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ",
+            )
+            .unwrap();
+        worker.execute_with_session(&mut s, "BEGIN").unwrap();
+        worker
+            .execute_with_session(&mut s, "SELECT * FROM repl_del")
+            .unwrap();
+        worker.execute_with_session(&mut s, "SAVEPOINT d").unwrap();
+        let response = if prepared {
+            let parsed = worker.prepare_cached(&mut s, &sql, 1).unwrap();
+            fast(
+                &worker,
+                &mut s,
+                &mut PreparedDmlState::default(),
+                &parsed,
+                &sql,
+                &[Value::String("ab".into())],
+            )
+            .expect("prepared DELETE")
+            .unwrap()
+        } else {
+            worker.execute_with_session(&mut s, &sql).unwrap()
+        };
+        let n = affected(response);
+        if gated {
+            worker
+                .execute_with_session(&mut s, "SELECT RELEASE_ALL_LOCKS()")
+                .unwrap();
+        }
+        if n == 2 && multiple {
+            worker
+                .execute_with_session(
+                    &mut s,
+                    "INSERT INTO repl_del VALUES(4,'Ab',2,3,20),(7,'Ab',2,4,20)",
+                )
+                .unwrap();
+        } else if n == 1 {
+            worker
+                .execute_with_session(&mut s, "INSERT INTO repl_del VALUES(4,'Ab',2,3,20)")
+                .unwrap();
+        }
+        worker
+            .execute_with_session(&mut s, "ROLLBACK TO SAVEPOINT d")
+            .unwrap();
+        worker.execute_with_session(&mut s, "COMMIT").unwrap();
+        n
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let waiting = if gated {
+            result_rows(run(&mut owner, "SELECT IS_USED_LOCK('del_seen')"))[0][0] != Value::Null
+        } else {
+            engine.db_for_tests().storage_status().active_lock_waits > 0
+        };
+        if waiting {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline && !waiter.is_finished(),
+            "DELETE did not reach the barrier"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    if gated {
+        run(&mut owner, "BEGIN");
+    }
+    run(&mut owner, "DELETE FROM repl_del WHERE id=1");
+    if multiple {
+        run(&mut owner, "DELETE FROM repl_del WHERE id=5");
+        run(&mut owner, "INSERT INTO repl_del VALUES(6,'AB',2,4,10)");
+    }
+    run(
+        &mut owner,
+        &format!("INSERT INTO repl_del VALUES(3,'AB',2,3,{replacement})"),
+    );
+    run(&mut owner, "COMMIT");
+    if gated {
+        run(&mut owner, "SELECT RELEASE_LOCK('del_pause')");
+    }
+    assert_eq!(waiter.join().unwrap(), expected, "{prepared:?} {suffix}");
+    let mut remaining = vec![vec![Value::Int(2)], vec![Value::Int(3)]];
+    if multiple {
+        remaining.push(vec![Value::Int(6)]);
+    }
+    assert_eq!(
+        result_rows(
+            engine
+                .execute("SELECT id FROM repl_del WHERE g='ab' ORDER BY id")
+                .unwrap()
+        ),
+        remaining
+    );
+}
+
+#[test]
+fn delete_replacement_prefix_and_residual() {
+    concurrent_delete_replacement(false, "", 10, 1);
+    concurrent_delete_replacement(false, "", 11, 0);
+}
+
+#[test]
+fn delete_replacement_prepared_prefix_and_residual() {
+    concurrent_delete_replacement(true, "", 10, 1);
+    concurrent_delete_replacement(true, "", 11, 0);
+}
+
+#[test]
+fn delete_replacement_limit_after_row_wait() {
+    for prepared in [false, true] {
+        concurrent_delete_replacement(prepared, "LIMIT 1", 10, 1);
+        concurrent_delete_replacement(prepared, "LIMIT 1", 11, 0);
+        concurrent_delete_replacement(prepared, "LIMIT 2", 10, 2);
+    }
+}
+
+#[test]
+fn delete_replacement_ordered_limit_after_row_wait() {
+    for prepared in [false, true] {
+        concurrent_delete_replacement(prepared, "ORDER BY n LIMIT 1", 10, 1);
+    }
+}
+
+#[test]
+fn delete_replacement_prepared_ignore() {
+    concurrent_delete_replacement(true, "IGNORE", 10, 1);
+}
+
+#[test]
+fn delete_replacement_ordered_limit_reranks_before_modifying() {
+    for prepared in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = std::sync::Arc::new(engine_with_lock_wait_ms(dir.path(), 5000));
+        engine.execute("CREATE TABLE ordered_repl(id INT PRIMARY KEY, g INT, k INT, v INT, UNIQUE KEY uk(g,k))").unwrap();
+        engine
+            .execute("INSERT INTO ordered_repl VALUES(1,1,1,10),(2,1,2,20),(3,2,1,1)")
+            .unwrap();
+        let mut owner = SessionContext::default();
+        engine.execute_with_session(&mut owner, "BEGIN").unwrap();
+        engine
+            .execute_with_session(
+                &mut owner,
+                "SELECT * FROM ordered_repl WHERE id=1 FOR UPDATE",
+            )
+            .unwrap();
+        let worker = engine.clone();
+        let waiter = std::thread::spawn(move || {
+            let mut session = SessionContext::default();
+            if prepared {
+                let sql = "DELETE FROM ordered_repl WHERE g=? ORDER BY v LIMIT 1";
+                let parsed = worker.prepare_cached(&mut session, sql, 1).unwrap();
+                affected(
+                    fast(
+                        &worker,
+                        &mut session,
+                        &mut PreparedDmlState::default(),
+                        &parsed,
+                        sql,
+                        &[Value::Int(1)],
+                    )
+                    .unwrap()
+                    .unwrap(),
+                )
+            } else {
+                affected(
+                    worker
+                        .execute_with_session(
+                            &mut session,
+                            "DELETE FROM ordered_repl WHERE g=1 ORDER BY v LIMIT 1",
+                        )
+                        .unwrap(),
+                )
+            }
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while engine.db_for_tests().storage_status().active_lock_waits == 0 {
+            assert!(std::time::Instant::now() < deadline && !waiter.is_finished());
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        engine
+            .execute_with_session(&mut owner, "DELETE FROM ordered_repl WHERE id=1")
+            .unwrap();
+        engine
+            .execute_with_session(&mut owner, "INSERT INTO ordered_repl VALUES(4,1,1,15)")
+            .unwrap();
+        engine.execute_with_session(&mut owner, "COMMIT").unwrap();
+        assert_eq!(waiter.join().unwrap(), 1);
+        assert_eq!(
+            result_rows(
+                engine
+                    .execute("SELECT id FROM ordered_repl ORDER BY id")
+                    .unwrap()
+            ),
+            vec![vec![Value::Int(2)], vec![Value::Int(3)]]
+        );
+    }
+}
+
+#[test]
+fn prepared_unique_delete_limits_recheck_bound_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    engine
+        .execute("CREATE TABLE limit_key (id INT PRIMARY KEY, a INT, b INT, UNIQUE KEY uk(a,b))")
+        .unwrap();
+    engine
+        .execute("INSERT INTO limit_key VALUES (1,1,2),(2,1,3),(3,1,NULL),(4,1,NULL)")
+        .unwrap();
+    let mut s = SessionContext::default();
+    engine.execute_with_session(&mut s, "BEGIN").unwrap();
+    for (limit, cases) in [
+        ("0", vec![(vec![Value::Int(2)], 0)]),
+        (
+            "1",
+            vec![
+                (vec![Value::Null], 0),
+                (vec![Value::Int(2)], 1),
+                (vec![Value::Int(2)], 0),
+            ],
+        ),
+        (
+            "?",
+            vec![
+                (vec![Value::Int(3), Value::Int(0)], 0),
+                (vec![Value::Int(3), Value::Int(2)], 1),
+            ],
+        ),
+    ] {
+        let sql = format!("DELETE FROM limit_key WHERE a=1 AND b=? LIMIT {limit}");
+        let parsed = engine
+            .prepare_cached(&mut s, &sql, cases[0].0.len())
+            .unwrap();
+        let mut state = PreparedDmlState::default();
+        for (params, expected) in cases {
+            let response = fast(&engine, &mut s, &mut state, &parsed, &sql, &params)
+                .unwrap()
+                .unwrap();
+            assert_eq!(affected(response), expected, "{sql} {params:?}");
+        }
+    }
+    assert_eq!(
+        result_rows(
+            engine
+                .execute_with_session(&mut s, "SELECT id FROM limit_key ORDER BY id")
+                .unwrap()
+        ),
+        vec![vec![Value::Int(3)], vec![Value::Int(4)]]
+    );
+    engine.execute_with_session(&mut s, "ROLLBACK").unwrap();
+    assert_eq!(
+        result_rows(engine.execute("SELECT COUNT(*) FROM limit_key").unwrap()),
+        vec![vec![Value::Int(4)]]
+    );
+    engine.db_for_tests().check_consistency().unwrap();
 }

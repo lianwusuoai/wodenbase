@@ -10,6 +10,14 @@ Schema and table lookup remains ASCII case-insensitive. For example,
 Metadata listings publish the canonical name. String comparisons against those
 listings follow the column collation or an explicitly requested binary comparison.
 
+## Indexed column names
+
+For user tables, `SHOW INDEX` (including `SHOW KEYS` and `SHOW INDEXES`) and
+the `information_schema` views `STATISTICS`, `KEY_COLUMN_USAGE` and
+`INNODB_FIELDS` report column names with the spelling used in the column
+definition. For example, if a column is declared as `UserID` and the primary
+key references `userid`, these interfaces report `UserID`, matching `SHOW COLUMNS`.
+
 ## Result column names
 
 An unaliased system metadata column reference returns the name published by its source relation.

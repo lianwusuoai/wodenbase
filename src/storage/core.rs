@@ -1421,6 +1421,9 @@ pub struct Database {
     index_repair_epochs: Arc<IndexRepairEpochs>,
     retained_index_deletes: Arc<AtomicU64>,
     retained_index_purge_frontier: AtomicU64,
+    // Serializes retention transitions and ledger pruning against historical
+    // view selection through snapshot registration. Never held by a cursor.
+    temporal_admission: parking_lot::RwLock<()>,
     undo_purge_serial: parking_lot::Mutex<()>,
     deferred_index_purge_rows: AtomicU64,
     deferred_index_purge_us: AtomicU64,
@@ -1650,6 +1653,8 @@ pub struct Database {
     copy_file_stage_test_hook: Mutex<Option<(u8, Arc<DdlBackfillTestHook>)>>,
     #[cfg(test)]
     copy_sync_failure: AtomicBool,
+    // Drop after storage workers and log handles have finished teardown.
+    _wal_sync_policy: crate::wal::WalSyncPolicyGuard,
 }
 
 #[cfg(not(test))]
@@ -4914,6 +4919,7 @@ include!("core/database/slot_cache.rs");
 include!("core/database/row_lock_shard.rs");
 include!("core/database/guards.rs");
 include!("core/database/facade.rs");
+include!("core/database/release_audit_upgrade.rs");
 include!("core/database/catalog_store.rs");
 include!("core/database/catalog_ops.rs");
 include!("core/database/ai.rs");
@@ -4998,6 +5004,10 @@ impl Drop for Database {
         // contract. Flushing here can persist pages from active
         // transactions without a matching durable checkpoint.
         self.buffer_pool.shutdown_flusher();
+        #[cfg(all(test, target_os = "macos"))]
+        if self.config.durability == DurabilityMode::Strict {
+            flush_closing_fixture_indexes(self.index_cache.get_mut());
+        }
         crate::storage::temp_quota::clear_database(&self.data_dir);
     }
 }
@@ -5320,6 +5330,7 @@ mod zone_map_page;
 include!("core/heap.rs");
 include!("core/overflow.rs");
 include!("core/btree.rs");
+mod exact_probes;
 include!("core/root_routing.rs");
 include!("core/packed_index_leaf.rs");
 include!("core/vector_page_io.rs");

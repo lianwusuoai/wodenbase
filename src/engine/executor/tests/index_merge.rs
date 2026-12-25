@@ -265,3 +265,43 @@ fn unsafe_or_branch_falls_back_and_same_column_or_stays_single_index() {
     assert!(!same.contains("Index merge"), "{same}");
     assert!(same.contains("Index multi lookup"), "{same}");
 }
+
+#[test]
+fn dict_kernel_merge_reuses_plan_until_index_ddl() {
+    let (_dir, engine) = fixture();
+    let sql = "SELECT id FROM im_t WHERE a=1 OR b=2 ORDER BY id";
+    assert!(explain_analyze_tree(&engine, sql).contains("Index merge union"));
+    let mut session = SessionContext::default();
+    let mut run = || result_rows(engine.execute_with_session(&mut session, sql).unwrap());
+    let expected = run();
+    assert_eq!(expected.len(), 3);
+    let before = engine.db_for_tests().storage_status();
+    assert_eq!(run(), expected);
+    let after = engine.db_for_tests().storage_status();
+    assert_eq!(
+        after.select_operator_compiles,
+        before.select_operator_compiles
+    );
+    assert!(after.select_compiled_plan_hits > before.select_compiled_plan_hits);
+    engine.execute("DROP INDEX idx_b ON im_t").unwrap();
+    assert_eq!(run(), expected);
+    assert!(!explain_analyze_tree(&engine, sql).contains("Index merge union"));
+}
+
+#[test]
+fn dict_kernel_costs_unordered_intersection_and_respects_hint() {
+    let (_dir, engine) = fixture();
+    engine
+        .execute("INSERT INTO im_t SELECT n+9000,7,n+12000,n FROM generate_series(1,40) g(n)")
+        .unwrap();
+    engine.execute("ANALYZE TABLE im_t").unwrap();
+    let sql = "SELECT id,ts FROM im_t WHERE a=7 AND b IN (12001,12002,12003,12004,12005,12006,12007,12008,12009,12010,12011) ORDER BY ts";
+    let forced = sql.replace("SELECT ", "SELECT /*+ INDEX_MERGE(im_t idx_a idx_b) */ ");
+    let normal = explain_analyze_tree(&engine, sql);
+    let hinted = explain_analyze_tree(&engine, &forced);
+    assert!(!normal.contains("Index merge intersection"), "{normal}");
+    assert!(hinted.contains("Index merge intersection"), "{hinted}");
+    let rows = result_rows(engine.execute(sql).unwrap());
+    assert_eq!(rows.len(), 11);
+    assert_eq!(rows, result_rows(engine.execute(&forced).unwrap()));
+}

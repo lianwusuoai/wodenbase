@@ -2690,12 +2690,10 @@ fn parses_expression_compatibility_placeholders() {
     let expr = select_first_projection("SELECT 1 = ANY (SELECT 1)");
     assert!(matches!(
         expr,
-        Expr::QuantifiedComparison {
-            op: BinaryOp::Eq,
-            quantifier: SubqueryQuantifier::Any,
-            right: QuantifiedComparisonRight::Subquery(_),
-            ..
-        }
+        Expr::InSubquery { expr, subquery, negated: false }
+            if matches!(*expr, Expr::Literal(Literal::Int(1)))
+                && matches!(subquery.projection.as_slice(),
+                    [SelectItem::Expr { expr: Expr::Literal(Literal::Int(1)), .. }])
     ));
 
     let expr = select_first_projection("SELECT 1 < SOME (SELECT 2)");

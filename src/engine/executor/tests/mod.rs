@@ -3,6 +3,7 @@ mod ai;
 mod audit_five_resolution;
 mod audit_fixes_1127;
 mod audit_repair_20261209;
+mod audit_replication;
 mod audit_reports_20261207;
 mod auth_management;
 mod availability;
@@ -48,7 +49,9 @@ mod release_audit_1123;
 mod release_audit_1201;
 mod release_audit_1219;
 mod release_audit_1220;
+mod release_audit_1221;
 mod release_audit_20261203;
+mod release_audit_correctness;
 mod release_audit_followup_1107;
 mod release_audit_p0p1_20261211;
 mod release_wal_audit_20261207;
@@ -194,6 +197,14 @@ fn explain_analyze_tree(engine: &StorageQueryEngine, sql: &str) -> String {
         .and_then(|row| row.first())
         .map(Value::to_display_string)
         .expect("EXPLAIN ANALYZE should return a plan")
+}
+
+/// Keep diagnostics outside the new database. Even an empty log in the
+/// database directory would prevent cloning the clean nextest seed.
+fn crash_child_log() -> (std::fs::File, tempfile::TempPath) {
+    tempfile::NamedTempFile::new_in(crate::util::file::test_temp_dir())
+        .unwrap()
+        .into_parts()
 }
 
 fn open_strict_test_engine(dir: &std::path::Path) -> StorageQueryEngine {
@@ -542,6 +553,7 @@ mod select;
 mod select_audit;
 mod sequence;
 mod show_memory;
+mod snapshot_index_reads;
 mod sort_group_contract;
 mod stats_estimation;
 mod stats_surface;
@@ -702,3 +714,5 @@ mod report_20261204;
 mod workload_priority;
 
 mod audit_verification_20261208;
+
+mod release_audit_1222;

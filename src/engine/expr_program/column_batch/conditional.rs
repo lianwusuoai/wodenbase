@@ -424,3 +424,56 @@ impl<'a> Conditional<'a> {
         })
     }
 }
+
+// An escaped comparison can publish conversion warnings. Keep that leaf
+// on the scalar oracle, but let the compiled row program short-circuit
+// the surrounding predicates. This is not a parallel column contract.
+impl ExprProgram {
+    pub(crate) fn has_ordered_integer_case(&self, schema: &BatchSchema) -> bool {
+        fn predicate(node: &ExprNode, schema: &BatchSchema) -> bool {
+            match node {
+                ExprNode::Binary {
+                    left,
+                    op: BinaryOp::And | BinaryOp::Or,
+                    right,
+                    ..
+                } => predicate(left, schema) && predicate(right, schema),
+                ExprNode::LegacyEscape { expr, .. } => {
+                    let leaf = |e: &Expr| {
+                        matches!(
+                            e,
+                            Expr::Identifier(_)
+                                | Expr::Literal(Literal::Int(_) | Literal::UInt(_))
+                                | Expr::BoundValue(Value::Int(_) | Value::UInt(_))
+                        )
+                    };
+                    matches!(expr.as_ref(), Expr::Binary{left,op,right}
+                        if comparison(*op) && leaf(left) && leaf(right))
+                }
+                _ => contract(node, schema).is_some_and(|c| {
+                    c.parallel
+                        && matches!(
+                            c.domain,
+                            Domain::Integer(..) | Domain::Unsigned | Domain::Null
+                        )
+                }),
+            }
+        }
+        let ExprNode::Case {
+            operand: None,
+            conditions,
+            results,
+            else_result,
+            ..
+        } = &self.root
+        else {
+            return false;
+        };
+        self.capability.legacy_escape
+            && results
+                .iter()
+                .chain(else_result.as_deref())
+                .all(|node| matches!(node, ExprNode::Const(Value::Int(_) | Value::Null)))
+            && conditions.iter().all(|node| predicate(node, schema))
+    }
+}

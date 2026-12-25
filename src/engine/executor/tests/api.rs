@@ -3850,6 +3850,9 @@ fn prepared_limit_offset_and_dml_order_limit_execute() {
         json_table: None,
         derived: None,
         no_merge: false,
+        pruned_join_wildcard: false,
+        inlined_cte: false,
+        merged_output: None,
         straight_join: false,
         joins: Vec::new(),
         selection: None,
@@ -4329,7 +4332,20 @@ fn prepared_describe_uses_placeholder_context_and_type_session_variables() {
         .describe_prepared_statement(&mut session, "SELECT GROUP_CONCAT(v) FROM t WHERE v <> ?")
         .unwrap();
     assert_eq!(long[0].column_type, ColumnType::Blob);
-    assert_eq!(long[0].source.length, Some(65_536));
+    // COM_STMT_PREPARE on MySQL 8.0.46 advertises 16,384 bytes for
+    // this utf8mb4 result. The result charset multiplier belongs to
+    // ColumnDefinition41 and must be applied exactly once.
+    assert_eq!(long[0].source.length, Some(4_096));
+    let packet = crate::mysql::protocol::column_definition_packet_full_with_fallback(
+        &long[0].name,
+        long[0].column_type,
+        &long[0].source,
+        255,
+    );
+    let fixed = &packet[packet.len() - 12..];
+    assert_eq!(u16::from_le_bytes(fixed[..2].try_into().unwrap()), 255);
+    assert_eq!(u32::from_le_bytes(fixed[2..6].try_into().unwrap()), 16_384);
+    assert_eq!(fixed[6], crate::mysql::protocol::MYSQL_TYPE_LONG_BLOB);
 
     let control = engine
         .describe_prepared_statement(

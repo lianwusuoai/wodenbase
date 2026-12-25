@@ -51,6 +51,18 @@ pub struct Column {
     pub source: ColumnSource,
 }
 
+/// A derived field may have a different protocol origin from the catalog
+/// column used to infer its domain. Keep this data off base-table fields.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct DerivedOrigin {
+    pub name: std::sync::Arc<str>,
+    pub table: Option<String>,
+    pub merged: bool,
+}
+
+/// Signed display size of a MySQL COUNT result, distinct from a BIGINT column.
+pub(crate) const COUNT_DISPLAY_WIDTH: u32 = 21;
+
 /// Per-column catalog origin for protocol column definitions. All fields are
 /// empty/zero by default; a `Default` value means "no schema source, use
 /// type-derived metadata".
@@ -68,6 +80,13 @@ pub struct ColumnSource {
     /// Published spelling belongs to a system-metadata result. This provenance
     /// survives computed projections without claiming a physical catalog origin.
     pub canonical_metadata_name: bool,
+    /// A direct temporal MIN/MAX expression has different protocol attributes from
+    /// its input field and from a materialized copy of the same value.
+    pub temporal_extremum: bool,
+    /// GROUP_CONCAT is a computed string until a consumer reads it as a field.
+    pub group_concat: bool,
+    /// A materialized numeric result is a field, even without a catalog origin.
+    pub numeric_field: bool,
     /// Catalog wire representation when the execution type intentionally
     /// groups several SQL domains (e.g. BINARY/VARBINARY as byte vectors).
     pub wire_type: Option<u8>,
@@ -79,6 +98,9 @@ pub struct ColumnSource {
     pub org_table: String,
     /// Real underlying column name (`org_name`); differs from `name` on alias.
     pub org_name: String,
+    /// Derived output name for the wire org_name. Keep the physical name
+    /// above intact for CTAS and view type inference.
+    pub derived_origin: Option<std::sync::Arc<DerivedOrigin>>,
     /// MySQL column-definition flags (NOT_NULL / PRI_KEY / UNSIGNED /
     /// AUTO_INCREMENT / ...). Most flags are catalog-derived, but semantic
     /// result flags such as UNSIGNED are also populated for expressions with
@@ -107,23 +129,73 @@ pub struct ColumnSource {
 }
 
 impl ColumnSource {
+    pub(crate) fn materialize_aggregate_field(&mut self) {
+        if self.group_concat {
+            self.decimals = Some(0);
+            if self.wire_type == Some(crate::mysql::protocol::MYSQL_TYPE_LONG_BLOB) {
+                self.wire_type = Some(crate::mysql::protocol::MYSQL_TYPE_BLOB);
+                self.flags |= crate::mysql::protocol::BLOB_FLAG;
+            }
+        }
+    }
+
+    pub(crate) fn wire_origin(&self) -> (&str, &str) {
+        match &self.derived_origin {
+            Some(origin) => (
+                origin.table.as_deref().unwrap_or(&self.org_table),
+                &origin.name,
+            ),
+            None => (&self.org_table, &self.org_name),
+        }
+    }
+    pub(crate) fn publishes_name(&self) -> bool {
+        self.canonical_metadata_name || self.derived_origin.as_ref().is_some_and(|o| o.merged)
+    }
+    pub(crate) fn publish_derived(&mut self, alias: &str, name: std::sync::Arc<str>, merged: bool) {
+        if !merged {
+            // A materialized result has no declared keys or automatic
+            // update behavior of its input tables.
+            use crate::mysql::protocol::{AUTO_INCREMENT_FLAG, ON_UPDATE_NOW_FLAG, TIMESTAMP_FLAG};
+            self.temporal_extremum = false;
+            self.materialize_aggregate_field();
+            self.flags &=
+                !(Self::KEY_FLAGS | AUTO_INCREMENT_FLAG | TIMESTAMP_FLAG | ON_UPDATE_NOW_FLAG);
+        }
+        // Merging exposes the innermost visible table alias. A materialized
+        // boundary uses the physical origin until a parent merges over it.
+        let table = match &self.derived_origin {
+            _ if !merged => None,
+            Some(inner) if inner.merged => inner.table.clone(),
+            Some(_) => Some(self.table.clone()),
+            None if !self.table.is_empty() && self.table != self.org_table => {
+                Some(self.table.clone())
+            }
+            None => None,
+        };
+        self.table.clear();
+        self.table.push_str(alias);
+        self.derived_origin = Some(std::sync::Arc::new(DerivedOrigin {
+            name,
+            table,
+            merged,
+        }));
+    }
+
+    const KEY_FLAGS: u16 = crate::mysql::protocol::PRI_KEY_FLAG
+        | crate::mysql::protocol::UNIQUE_KEY_FLAG
+        | crate::mysql::protocol::MULTIPLE_KEY_FLAG
+        | crate::mysql::protocol::PART_KEY_FLAG;
+
     /// A field selected by an internal grouping slot keeps its native domain.
     pub(crate) fn nullable_field(mut self) -> Self {
-        use crate::mysql::protocol::{
-            AUTO_INCREMENT_FLAG, MULTIPLE_KEY_FLAG, NOT_NULL_FLAG, NO_DEFAULT_VALUE_FLAG,
-            PRI_KEY_FLAG, UNIQUE_KEY_FLAG,
-        };
-        self.flags &= !(NOT_NULL_FLAG
-            | PRI_KEY_FLAG
-            | UNIQUE_KEY_FLAG
-            | MULTIPLE_KEY_FLAG
-            | AUTO_INCREMENT_FLAG
-            | NO_DEFAULT_VALUE_FLAG);
+        use crate::mysql::protocol::{AUTO_INCREMENT_FLAG, NOT_NULL_FLAG, NO_DEFAULT_VALUE_FLAG};
+        self.flags &=
+            !(NOT_NULL_FLAG | Self::KEY_FLAGS | AUTO_INCREMENT_FLAG | NO_DEFAULT_VALUE_FLAG);
         self
     }
     /// MIN/MAX preserve result representation, but produce an expression,
     /// without a catalog field identity or native ENUM/SET ordinal domain.
-    pub(crate) fn nullable_aggregate(mut self) -> Self {
+    pub(crate) fn nullable_aggregate(mut self, column_type: ColumnType) -> Self {
         use crate::mysql::protocol::{ENUM_FLAG, MYSQL_TYPE_STRING, SET_FLAG};
         if self.flags & (ENUM_FLAG | SET_FLAG) != 0 {
             self.wire_type = Some(MYSQL_TYPE_STRING);
@@ -132,8 +204,17 @@ impl ColumnSource {
         self.table.clear();
         self.org_table.clear();
         self.org_name.clear();
+        self.derived_origin = None;
+        self.numeric_field = false;
+        self.temporal_extremum = matches!(
+            column_type,
+            ColumnType::Date | ColumnType::Time | ColumnType::DateTime | ColumnType::Timestamp
+        );
         self = self.nullable_field();
-        self.flags &= !(ENUM_FLAG | SET_FLAG);
+        self.flags &= !(ENUM_FLAG
+            | SET_FLAG
+            | crate::mysql::protocol::TIMESTAMP_FLAG
+            | crate::mysql::protocol::ON_UPDATE_NOW_FLAG);
         self.enum_set_values = None;
         self
     }

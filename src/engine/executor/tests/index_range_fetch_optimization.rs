@@ -1,7 +1,7 @@
 //! Non-covering index range scan and heap-fetch optimization regressions.
 //!
 //! Cover four implemented changes:
-//! P0-2: read_plan_table_ids_range_chunked_limited uses ICP for LIMIT queries
+//! P0-2: read_plan_table_ids_range_chunked uses ICP for LIMIT queries
 //! through the same IndexConditionPushdown::try_new entry as unlimited scans.
 //! P0-3: icp_safe_column admits BINARY/VARBINARY/BLOB and binary-collation
 //! CHAR/VARCHAR/TEXT into its safe set.
@@ -655,4 +655,61 @@ fn range_residual_kernels_match_vector_oracle_across_types() {
     engine
         .execute_with_session(&mut writer, "ROLLBACK")
         .unwrap();
+}
+
+#[test]
+fn index_range_limit_counts_only_visible_sparse_matches_in_both_directions() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    engine.execute("CREATE TABLE sparse_r(id INT PRIMARY KEY, k INT, flag INT, payload INT, INDEX ix(k,flag))").unwrap();
+    let values = (1..=1024)
+        .map(|i| format!("({i},{i},{},{i})", i % 2))
+        .collect::<Vec<_>>()
+        .join(",");
+    engine
+        .execute(&format!("INSERT INTO sparse_r VALUES {values}"))
+        .unwrap();
+    let check = || {
+        for direction in ["ASC", "DESC"] {
+            let sql = format!("SELECT payload FROM sparse_r FORCE INDEX(ix) WHERE k BETWEEN 1 AND 1024 AND flag=1 AND payload % 101=0 ORDER BY k {direction}");
+            let rows = |suffix: &str| {
+                let QueryResponse::ResultSet(result) = engine
+                    .execute(&format!("{sql}{suffix}"))
+                    .unwrap()
+                    .materialize()
+                    .unwrap()
+                else {
+                    panic!("expected rows")
+                };
+                result.rows
+            };
+            let mut expected = vec![101, 303, 505, 707, 909];
+            if direction == "DESC" {
+                expected.reverse();
+            }
+            let expected = expected
+                .into_iter()
+                .map(|v| vec![Value::Int(v)])
+                .collect::<Vec<_>>();
+            assert_eq!(rows(""), expected);
+            assert!(rows(" LIMIT 0").is_empty());
+            assert_eq!(rows(" LIMIT 1"), expected[..1]);
+            assert_eq!(rows(" LIMIT 2 OFFSET 2"), expected[2..4]);
+            assert!(rows(" LIMIT 1 OFFSET 5").is_empty());
+        }
+    };
+    check();
+    let mut writer = SessionContext::default();
+    engine.execute_with_session(&mut writer, "BEGIN").unwrap();
+    engine
+        .execute_with_session(
+            &mut writer,
+            "UPDATE sparse_r SET k=2000, payload=0 WHERE id IN (101,505,909)",
+        )
+        .unwrap();
+    check();
+    engine
+        .execute_with_session(&mut writer, "ROLLBACK")
+        .unwrap();
+    check();
 }

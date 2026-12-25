@@ -6,6 +6,7 @@
 //! files actually receive the right rows.
 
 use super::*;
+use crate::platform::fs::FixtureSyncBatch;
 
 #[test]
 fn partition_audit_1001_exchange_recovers_auto_increment_highwater() {
@@ -6080,6 +6081,7 @@ fn partition_ddl_process_crash_child() {
         return;
     };
     let engine = open_partition_recovery_test_engine(std::path::Path::new(&path));
+    let setup = FixtureSyncBatch::new(engine.database().data_dir()).unwrap();
     let kind = std::env::var("WB_PARTITION_CRASH_KIND");
     if kind
         .as_ref()
@@ -6104,6 +6106,7 @@ fn partition_ddl_process_crash_child() {
             }
             other => panic!("unknown crash fixture {other}"),
         };
+        setup.finish().unwrap();
         engine.execute(sql).unwrap();
         panic!("global partition crash injection was not reached");
     }
@@ -6113,6 +6116,7 @@ fn partition_ddl_process_crash_child() {
     engine
         .execute("INSERT INTO t VALUES(1,REPEAT('a',9000)),(2,REPEAT('b',9000))")
         .unwrap();
+    setup.finish().unwrap();
     engine
         .execute(
             if std::env::var("WB_PARTITION_CRASH_KIND").as_deref() == Ok("add") {
@@ -6270,8 +6274,7 @@ fn partition_global_indexes_recover_moving_publications() {
                 (_, true) => "abort_after_swap",
             };
             let dir = tempfile::tempdir_in("/tmp/mydb").unwrap();
-            let log_path = dir.path().join("child.log");
-            let log = std::fs::File::create(&log_path).unwrap();
+            let (log, log_path) = crash_child_log();
             let status = std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
@@ -6341,8 +6344,7 @@ fn partition_global_indexes_recover_across_drop_publication() {
     std::fs::create_dir_all("/tmp/mydb").unwrap();
     for (point, committed) in [("abort_before_swap", false), ("abort_after_swap", true)] {
         let dir = tempfile::tempdir_in("/tmp/mydb").unwrap();
-        let log_path = dir.path().join("child.log");
-        let log = std::fs::File::create(&log_path).unwrap();
+        let (log, log_path) = crash_child_log();
         let status = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
@@ -6388,7 +6390,7 @@ fn partition_global_indexes_recover_across_drop_publication() {
 fn partition_online_reorg_recovers_after_abrupt_process_exit() {
     for point in ["abort_before_swap", "abort_after_swap"] {
         let dir = tempfile::tempdir_in("/tmp/mydb").unwrap();
-        let log = std::fs::File::create(dir.path().join("child.log")).unwrap();
+        let (log, log_path) = crash_child_log();
         let status = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
@@ -6405,7 +6407,7 @@ fn partition_online_reorg_recovers_after_abrupt_process_exit() {
             status.code(),
             Some(86),
             "{}",
-            std::fs::read_to_string(dir.path().join("child.log")).unwrap()
+            std::fs::read_to_string(log_path).unwrap()
         );
         let engine = open_partition_recovery_test_engine(dir.path());
         assert_eq!(
@@ -6803,6 +6805,7 @@ fn partition_compiled_select_revalidates_definition_under_mdl() {
         &engine.db,
         &session,
         &memo,
+        &parsed,
         txn,
         session.connection_id as u64,
     );
@@ -7023,7 +7026,7 @@ fn partition_add_failure_is_recoverable_and_rejects_followup_writes() {
 fn partition_add_recovers_after_abrupt_process_exit() {
     for point in ["abort_before_swap", "abort_after_swap"] {
         let dir = tempfile::tempdir_in("/tmp/mydb").unwrap();
-        let log = std::fs::File::create(dir.path().join("child.log")).unwrap();
+        let (log, log_path) = crash_child_log();
         let status = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
@@ -7041,7 +7044,7 @@ fn partition_add_recovers_after_abrupt_process_exit() {
             status.code(),
             Some(86),
             "{}",
-            std::fs::read_to_string(dir.path().join("child.log")).unwrap()
+            std::fs::read_to_string(log_path).unwrap()
         );
         let engine = open_partition_recovery_test_engine(dir.path());
         assert_eq!(

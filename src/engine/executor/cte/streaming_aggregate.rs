@@ -78,15 +78,21 @@ pub(crate) fn try_execute(
     let Some(plan) = try_plan(db, select)? else {
         return Ok(None);
     };
-    let mut response = execute_fused_plan(db, txn, plan)?;
-    if let Some(QueryResponse::StreamingResultSet(stream)) = &mut response {
-        let mut described = super::super::select::describe_select_columns(db, select)?;
-        for (column, native) in described.iter_mut().zip(&stream.columns) {
-            if native.source.collation_coercibility.is_some() {
-                column.source.collation_coercibility = native.source.collation_coercibility;
+    let plan = Arc::new(plan);
+    let mut response = execute_fused_plan(db, txn, Arc::clone(&plan))?;
+    if let Some(result) = &mut response {
+        if let QueryResponse::StreamingResultSet(stream) = result {
+            let mut described = super::super::select::describe_select_columns(db, select)?;
+            if super::cte_materialization_active() {
+                for (column, native) in described.iter_mut().zip(&stream.columns) {
+                    if native.source.collation_coercibility.is_some() {
+                        column.source.collation_coercibility = native.source.collation_coercibility;
+                    }
+                }
             }
+            stream.columns = described;
         }
-        stream.columns = described;
+        super::super::select::plan::publish_group_fields(select, &plan, result);
     }
     Ok(response)
 }
@@ -330,7 +336,7 @@ pub(crate) fn try_plan(
 fn execute_fused_plan(
     db: &Arc<Database>,
     txn: TxnView,
-    plan: PhysicalPlan,
+    plan: Arc<PhysicalPlan>,
 ) -> Result<Option<QueryResponse>, QueryError> {
     let budget = super::super::mem_budget::current_budget()
         .unwrap_or_else(|| Arc::new(super::super::mem_budget::MemBudget::from_env()));
@@ -339,12 +345,7 @@ fn execute_fused_plan(
             super::super::select::execution_context::ExecutionContext::capture_with_budget(
                 txn, budget,
             );
-        super::super::select::vec_bridge::try_stream_native_plan(
-            Arc::clone(db),
-            txn,
-            Arc::new(plan),
-            context,
-        )
+        super::super::select::vec_bridge::try_stream_native_plan(Arc::clone(db), txn, plan, context)
     }?;
     let Some(stream) = stream else {
         return Ok(None);

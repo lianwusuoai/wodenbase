@@ -31,7 +31,8 @@ mod tests;
 pub(crate) use compare::{compare, compare_nodes, equality_key};
 pub(crate) use jsonb::write_json_string as append_quoted_text;
 pub(crate) use jsonb::{
-    build_array, build_object, encode_charged, key_order, ArrayIter, JsonType, JsonbRef, ObjectIter,
+    build_array, build_object, encode_charged, key_order, ArrayIter, JsonType, JsonbRef,
+    ObjectIter, TextOutput,
 };
 
 pub(crate) fn quote_text(text: &str) -> String {

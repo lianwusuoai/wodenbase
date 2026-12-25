@@ -1678,6 +1678,10 @@ pub(crate) fn with_prepared_statement_texts<R>(
     })
 }
 
+pub(crate) fn statement_digest_override() -> Option<Arc<str>> {
+    STATEMENT_DIGEST_SQL_OVERRIDE.with(|slot| slot.borrow().clone())
+}
+
 pub(crate) fn with_statement_digest_sql_override<R>(
     sql: impl Into<Arc<str>>,
     f: impl FnOnce() -> R,

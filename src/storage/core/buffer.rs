@@ -4112,13 +4112,31 @@ impl BufferPool {
         self.sync_cached_file(file)
     }
 
-    /// Complete a flush after the owner has updated its direct file metadata.
-    /// On macOS, identical vnode handles need only one full device barrier.
+    #[cfg(test)]
     fn sync_cached_and_direct_file(
         &self,
         key: &BufferPageFileKey,
         direct: &File,
         sync_direct: bool,
+    ) -> Result<(), QueryError> {
+        self.sync_cached_and_direct_file_inner(
+            key,
+            direct,
+            sync_direct,
+            #[cfg(all(test, target_os = "macos"))]
+            None,
+        )
+    }
+
+    /// Complete a flush after the owner has updated its direct file metadata.
+    /// On macOS, identical vnode handles need only one full device barrier.
+    fn sync_cached_and_direct_file_inner(
+        &self,
+        key: &BufferPageFileKey,
+        direct: &File,
+        sync_direct: bool,
+        #[cfg(all(test, target_os = "macos"))]
+        closing: Option<&mut crate::platform::fs::DeviceSyncBatch>,
     ) -> Result<(), QueryError> {
         if !sync_direct {
             return self.sync_cached_file(key);
@@ -4152,6 +4170,10 @@ impl BufferPool {
                     }
                 }
                 batch.sync_file(direct.try_clone()?, &key.path)?;
+                #[cfg(all(test, target_os = "macos"))]
+                if let Some(closing) = closing {
+                    return closing.merge(batch);
+                }
                 batch.finish()
             })();
             if let Err(error) = result {
@@ -7456,6 +7478,9 @@ impl BufferPool {
     /// for non-scan frames keeps the working set protected while
     /// letting prefetch run wide for the bulk scan.
     fn scan_origin_pressure(&self) -> bool {
+        if crate::engine::memory_reclaimer::pressure_backoff() {
+            return true;
+        }
         // The maintained cold queue makes scan admissions self-recycling:
         // newly prefetched pages replace older cold pages in O(1) without
         // displacing promoted working-set frames. The legacy 75% throttle

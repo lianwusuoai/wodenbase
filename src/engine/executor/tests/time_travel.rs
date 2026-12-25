@@ -288,6 +288,139 @@ fn for_system_time_prepared_parameter_can_be_rebound() {
     );
 }
 
+fn open_temporal_fixture(path: &std::path::Path, startup_ms: u64) -> StorageQueryEngine {
+    StorageQueryEngine::open_with_storage_config_without_background_workers(
+        path,
+        StorageConfig {
+            durability: crate::storage::DurabilityMode::Strict,
+            undo_retention: Duration::from_millis(startup_ms),
+            startup_validation: crate::storage::StartupValidationMode::Auto,
+            startup_validate_indexes: true,
+            ..memory_test_storage_config()
+        },
+    )
+    .unwrap()
+}
+
+#[test]
+fn persisted_retention_precedes_undo_recovery_and_baseline_initialization() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_temporal_fixture(dir.path(), 0);
+    engine
+        .execute("SET PERSIST wb_undo_retention_ms=3600000")
+        .unwrap();
+    let baseline = engine
+        .database()
+        .storage_status()
+        .temporal_earliest_available_unix_us;
+    engine
+        .execute(
+            "CREATE TABLE tt_p (id BIGINT PRIMARY KEY, k BIGINT, v VARCHAR(16), INDEX idx_k(k))",
+        )
+        .unwrap();
+    engine
+        .execute("INSERT INTO tt_p VALUES (1,10,NULL),(2,10,'deleted')")
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(2));
+    let at = utc_timestamp_literal_now();
+    std::thread::sleep(Duration::from_millis(2));
+    engine
+        .execute("UPDATE tt_p SET k=20,v='current' WHERE id=1")
+        .unwrap();
+    engine.execute("DELETE FROM tt_p WHERE id=2").unwrap();
+    let sql = format!("SELECT id,v FROM tt_p FOR SYSTEM_TIME AS OF '{at}' WHERE k=10 ORDER BY id");
+    let expected = vec![
+        vec![Value::Int(1), Value::Null],
+        vec![Value::Int(2), Value::String("deleted".into())],
+    ];
+    assert_eq!(rows(engine.execute(&sql).unwrap()), expected);
+    engine.database().checkpoint().unwrap();
+    drop(engine);
+    std::thread::sleep(Duration::from_millis(3));
+    for startup_ms in [0, 1, 60_000] {
+        let engine = open_temporal_fixture(dir.path(), startup_ms);
+        let db = engine.database();
+        assert_eq!(db.undo_retention_ms(), 3_600_000);
+        assert_eq!(
+            db.storage_status().temporal_earliest_available_unix_us,
+            baseline
+        );
+        db.gc_committed_txn_slots();
+        db.purge_obsolete_undo();
+        assert_eq!(rows(engine.execute(&sql).unwrap()), expected);
+        assert_eq!(
+            rows(engine.execute("SELECT k FROM tt_p").unwrap()),
+            vec![vec![Value::Int(20)]]
+        );
+        db.checkpoint().unwrap();
+    }
+}
+
+#[test]
+fn temporal_persist_only_and_reset_preserve_real_disabled_gap() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_temporal_fixture(dir.path(), 60_000);
+    engine
+        .execute("CREATE TABLE tt_gap (id INT PRIMARY KEY)")
+        .unwrap();
+    engine.execute("INSERT INTO tt_gap VALUES (1)").unwrap();
+    let at = utc_timestamp_literal_now();
+    std::thread::sleep(Duration::from_millis(2));
+    engine
+        .execute("SET PERSIST_ONLY wb_undo_retention_ms=0")
+        .unwrap();
+    assert_eq!(engine.database().undo_retention_ms(), 60_000);
+    drop(engine);
+    let engine = open_temporal_fixture(dir.path(), 60_000);
+    assert_eq!(engine.database().undo_retention_ms(), 0);
+    engine.execute("INSERT INTO tt_gap VALUES (2)").unwrap();
+    engine
+        .execute("SET PERSIST_ONLY wb_undo_retention_ms=3600000")
+        .unwrap();
+    assert_eq!(engine.database().undo_retention_ms(), 0);
+    drop(engine);
+    let engine = open_temporal_fixture(dir.path(), 0);
+    assert_eq!(engine.database().undo_retention_ms(), 3_600_000);
+    let old = format!("SELECT id FROM tt_gap FOR SYSTEM_TIME AS OF '{at}'");
+    assert_eq!(engine.execute(&old).unwrap_err().code(), 50040);
+    engine
+        .execute("RESET PERSIST wb_undo_retention_ms")
+        .unwrap();
+    assert_eq!(engine.database().undo_retention_ms(), 3_600_000);
+    drop(engine);
+    assert_eq!(
+        open_temporal_fixture(dir.path(), 0)
+            .database()
+            .undo_retention_ms(),
+        0
+    );
+}
+
+#[test]
+fn temporal_retention_in_row_expressions_tracks_live_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    engine
+        .execute("CREATE TABLE tt_vars (id BIGINT PRIMARY KEY)")
+        .unwrap();
+    engine.execute("INSERT INTO tt_vars VALUES (1)").unwrap();
+    for ms in [123456, 0, 900000] {
+        engine.database().set_undo_retention_ms(ms).unwrap();
+        let result = rows(
+            engine
+                .execute("SELECT @@global.wb_undo_retention_ms, id FROM tt_vars")
+                .unwrap(),
+        );
+        assert_eq!(result[0][0].to_display_string(), ms.to_string());
+        let filtered = rows(
+            engine
+                .execute("SELECT id FROM tt_vars WHERE @@global.wb_undo_retention_ms > 0")
+                .unwrap(),
+        );
+        assert_eq!(filtered.len(), usize::from(ms != 0));
+    }
+}
+
 #[test]
 fn for_system_time_ledger_and_undo_survive_restart() {
     let dir = tempfile::tempdir().unwrap();
@@ -626,4 +759,36 @@ fn for_system_time_works_in_cte_and_union_and_rejects_view_qualification() {
         .execute("SELECT * FROM temporal_shape_v FOR SYSTEM_TIME AS OF NOW(6)")
         .unwrap_err();
     assert_eq!(err.code(), 1235);
+}
+
+#[test]
+fn historical_reader_after_slot_gc_survives_retention_disable_and_purge() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_temporal_fixture(dir.path(), 60_000);
+    let db = engine.database();
+    engine
+        .execute("CREATE TABLE tt_pin (id BIGINT PRIMARY KEY, v BIGINT)")
+        .unwrap();
+    engine.execute("INSERT INTO tt_pin VALUES (1,10)").unwrap();
+    let snapshot = crate::storage::TxnView::historical(db.visible_scn());
+    engine.execute("UPDATE tt_pin SET v=20 WHERE id=1").unwrap();
+    db.gc_committed_txn_slots();
+    let guard = db.register_statement_snapshot(snapshot.snapshot_scn);
+    db.set_undo_retention_ms(0).unwrap();
+    std::thread::sleep(Duration::from_millis(2));
+    db.gc_committed_txn_slots();
+    db.purge_obsolete_undo();
+    assert_eq!(
+        db.scan_rows("test.tt_pin", snapshot).unwrap()[0].values[1],
+        Value::Int(10)
+    );
+    drop(guard);
+    db.gc_committed_txn_slots();
+    db.purge_obsolete_undo();
+    let table = db.table("test.tt_pin").unwrap();
+    assert!(!db
+        .collect_undo_history()
+        .unwrap()
+        .iter()
+        .any(|r| r.table_id == table.id));
 }

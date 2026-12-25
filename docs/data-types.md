@@ -207,6 +207,13 @@ second range. With both log_bin and sql_log_bin enabled, values outside that wir
 are rejected with 1264 before row mutation. Native WAL replication preserves the full range;
 sql_log_bin=0 permits local extended-range writes that are absent from the MySQL binlog.
 
+DATE assignment distinguishes numeric values from character fields: numeric `127`
+represents `2000-01-27`, while the incomplete character date `'127'` raises 1292
+in strict mode, or stores the zero date with a warning in non-strict mode.
+Complete compact character dates such as `'000127'` and `'20240101'` are accepted.
+The deprecated `YEAR(4)` type declaration emits a warning; calls to the `YEAR()`
+function in partition or column expressions do not emit that type warning.
+
 Two-digit input to `YEAR` maps `1..69` to 2001..2069 and `70..99` to 1970..1999. Invalid
 times, zero dates, zero month/day, and dates with only valid components are governed by
 `STRICT_*`, `NO_ZERO_DATE`, `NO_ZERO_IN_DATE`, and `ALLOW_INVALID_DATES`. Do not rely on
@@ -225,10 +232,14 @@ status ENUM('pending', 'paid', 'cancelled') NOT NULL
 ```
 
 `ENUM` allows at most 65,535 unique members, each at most 255 characters, and the member list
-cannot be empty. Members receive 1-based ordinals in declaration order; numeric `1..N` writes
-the corresponding member, and ordinal 0 is the special empty-string sentinel used for invalid
-input. Duplicate member detection and lookup follow the column collation, and ordinary
-trailing spaces in declared values are stripped first.
+cannot be empty. Members receive 1-based ordinals in declaration order. Numeric assignments
+select a member by ordinal. As in MySQL 8.0.46, wodenbase converts `DECIMAL` to `DOUBLE`
+first and truncates floating-point values toward zero. For example, with `ENUM('a','b','2.9')`,
+numeric `2.9` selects `'b'`, while the string `'2.9'` matches the third member by name.
+
+An ordinal outside `1..N` raises error 1265 in strict mode. In non-strict mode it stores the
+empty-string sentinel (ordinal 0) with warning 1265. Duplicate member detection and lookup
+follow the column collation, and ordinary trailing spaces in declared values are stripped first.
 
 `ENUM` fits cases where the member set is small, stable, and declaration order carries
 business meaning. For states that change frequently, require foreign-key metadata, or need
@@ -245,6 +256,11 @@ contain commas. The physical value is a 64-bit mask aligned to declaration order
 input selects members bitwise, text input is a comma-separated member list, and reads always
 output in declaration order. Unknown members raise an error in strict mode and are dropped
 with a warning where downgrading is permitted.
+
+Integer assignments preserve all 64 mask bits. As in MySQL 8.0.46, `DECIMAL` assignments
+first convert to `DOUBLE`. Floating-point inputs truncate toward zero and clamp to the
+signed `BIGINT` range before the resulting bits select members. For `SET('a','b','c')`,
+`1.9999999999999999` becomes `2` in double precision and selects `'b'`.
 
 `SET` suits closed and very small bit sets. When arbitrary tags, member attributes, or
 high-selectivity queries are needed, an association table is usually clearer.
@@ -406,6 +422,9 @@ ALTER COPY share the same core conversion rules. The main behaviors:
   inheriting an explicitly empty GLOBAL mode also run in non-strict mode.
 - Statements such as `INSERT IGNORE` and `UPDATE IGNORE` can downgrade some row-level errors
   but do not bypass structural errors, memory errors, or unsupported type shapes.
+- Binary prepared statements preserve the numeric type and scale of valid `MYSQL_TYPE_DECIMAL`
+  and `MYSQL_TYPE_NEWDECIMAL` values through 65 digits of precision and 30 fractional digits.
+  Column conversion then follows the same rules as for a decimal literal.
 - `NO_UNSIGNED_SUBTRACTION` affects the result type of unsigned subtraction.
 - `REAL_AS_FLOAT` affects the declared type of `REAL`.
 - `TIME_TRUNCATE_FRACTIONAL`, `NO_ZERO_DATE`, `NO_ZERO_IN_DATE`, and `ALLOW_INVALID_DATES`

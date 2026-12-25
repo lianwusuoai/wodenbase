@@ -14,11 +14,11 @@ the Visual C++ runtime and Universal CRT.
 ## Operating systems
 
 Choose a prebuilt package or build from source for the platforms below.
-[wodenbase 1.1.2](release-notes-1.1.2.md#downloads) provides macOS Apple Silicon,
+[wodenbase 1.1.5](release-notes-1.1.5.md#downloads) provides macOS Apple Silicon,
 Linux x86_64, Linux ARM64 and Windows x64 archives. Linux packages target glibc
 2.17 or newer. All four archives use PGO. Linux ARM64 package validation uses
 user-mode emulation on an x86_64 build host. See the
-[distribution notes](release-notes-1.1.2.md#distribution) for build and validation
+[distribution notes](release-notes-1.1.5.md#validation-and-distribution) for build and validation
 details. The [Docker guide](docker.md) covers published images and local
 builds. Use the documentation and format registry matching the selected release.
 See [platforms and distribution](../README.md#platforms-and-distribution).

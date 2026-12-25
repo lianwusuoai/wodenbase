@@ -1588,6 +1588,18 @@ pub(super) fn execute_select_in_transaction(
             }
         }
         let locking = select_has_locking_read(&stmt);
+        // Keep the owning transaction, statement savepoint and current
+        // snapshot. In particular, reads after writes need the live txn id.
+        if !locking && session.xa_branch.is_none() {
+            if let Some(response) = super::select::extremum_join::execute(
+                db,
+                txn,
+                &stmt,
+                &mut session.extremum_projection,
+            )? {
+                return Ok(response);
+            }
+        }
         let response = execute_select(db, txn, stmt, registry)?;
         // Deferred subquery evaluation must acquire locks before the owning
         // statement transaction commits, never from an already committed view.

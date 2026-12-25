@@ -1,8 +1,18 @@
-# AI HTTP and REST Configuration
+# AI, HTTP, REST and MCP configuration
 
-These settings describe the current source checkout. See [startup configuration](configuration.md)
-for option syntax, precedence and persistence, and the [option registry](configuration-registry.md)
-for accepted startup names and validators.
+Use [AI](ai.md) and [HTTP](http.md) functions to call services from SQL.
+Enable [REST SQL](rest-api.md) or [MCP](mcp.md) to let applications and
+agents send requests to wodenbase. The two directions have separate controls.
+
+| Interface | Direction | Default | Startup switch |
+| --- | --- | --- | --- |
+| AI model calls | Outbound | Enabled, requires a configured model and privileges | `ai_enabled` |
+| HTTP functions | Outbound | Enabled, requires `HTTP_USE` | `http_enabled` |
+| REST SQL | Inbound | Disabled | `rest_enabled` |
+| MCP | Inbound | Disabled | `mcp_enabled` |
+
+See [startup configuration](configuration.md) for precedence and persistence
+and the [option registry](configuration-registry.md) for names and validators.
 
 ## External AI calls
 
@@ -35,7 +45,7 @@ HTTP client SQL functions are enabled by default and require `HTTP_USE`. See
 [HTTP SQL Functions](http.md#node-configuration) for the `http_*` startup options,
 node egress policy, private CA bindings, account quotas, and runtime controls.
 
-### Date name locales
+## Date name locales
 
 `lc_time_names` supports `en_US`, `de_DE`, `fr_FR`, `es_ES`, `it_IT`,
 `pt_BR`, `zh_CN`, `ja_JP`, and `ko_KR`. Unsupported names return error 1649;
@@ -45,8 +55,7 @@ output setting, matching MySQL 8.0.
 
 ## REST SQL listener
 
-The shared REST SQL/MCP listener is disabled by default and shares the SQL engine and
-account resource limits with MySQL. See [REST SQL API](rest-api.md) for
+REST SQL and MCP use the same SQL engine and account limits as the MySQL listener. See [REST SQL API](rest-api.md) for
 credentials, full key retrieval, transactions, result formats and recovery.
 All options below also support CLI `--rest-...` and `WB_REST_*` variables.
 The listener starts when either `rest_enabled` or `mcp_enabled` is ON; REST

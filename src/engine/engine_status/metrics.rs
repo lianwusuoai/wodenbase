@@ -64,6 +64,34 @@ macro_rules! status_rows {
     };
 }
 
+/// smaps_rollup walks page tables. Only sample on explicit diagnostics
+/// and cache failures as well as successes for a minute.
+#[cfg(target_os = "linux")]
+fn anonymous_huge_pages() -> String {
+    use std::time::{Duration, Instant};
+    static LAST: parking_lot::Mutex<Option<(Instant, Option<u64>)>> = parking_lot::Mutex::new(None);
+    let Some(mut last) = LAST.try_lock() else {
+        return "unknown".into();
+    };
+    if last.is_none_or(|(at, _)| at.elapsed() >= Duration::from_secs(60)) {
+        let bytes = std::fs::read_to_string("/proc/self/smaps_rollup")
+            .ok()
+            .and_then(|text| {
+                text.lines().find_map(|line| {
+                    line.strip_prefix("AnonHugePages:")?
+                        .split_whitespace()
+                        .next()?
+                        .parse::<u64>()
+                        .ok()?
+                        .checked_mul(1024)
+                })
+            });
+        *last = Some((Instant::now(), bytes));
+    }
+    last.and_then(|(_, value)| value)
+        .map_or_else(|| "unknown".into(), |v| v.to_string())
+}
+
 pub(super) fn collect(db: &Database) -> Vec<(String, String)> {
     let status = db.storage_status();
     let exec_permit = crate::util::exec_permit::status_snapshot();
@@ -94,7 +122,19 @@ pub(super) fn collect(db: &Database) -> Vec<(String, String)> {
     let controlled_rejections_by_category =
         crate::engine::executor::mem_budget::controlled_memory_rejections_by_category();
     let work_area = crate::engine::executor::work_area::snapshot();
+    let (reactors, reactor_collections, reactor_collect_us) =
+        crate::util::connection_dispatch::reactor_stats();
+    #[cfg(target_os = "linux")]
+    let (thp, huge_pages) = (
+        crate::util::system_memory::thp_policy(),
+        anonymous_huge_pages(),
+    );
+    #[cfg(not(target_os = "linux"))]
+    let (thp, huge_pages) = ("unsupported", String::from("unsupported"));
     let rows = status_rows! {
+        "process_thp_policy" => thp.to_owned(),
+        "process_anon_huge_pages_bytes" => huge_pages,
+        "memory_pressure_backoff" => u8::from(crate::engine::memory_reclaimer::pressure_backoff()).to_string(),
         "recyclebin_pressure" => db.recyclebin_status()[0].to_string(),
         "recyclebin_pressure_purges" => db.recyclebin_status()[1].to_string(),
         "recyclebin_cleanup_failures" => db.recyclebin_status()[2].to_string(),
@@ -585,6 +625,9 @@ pub(super) fn collect(db: &Database) -> Vec<(String, String)> {
             crate::storage::inline_lock_would_block_retry_count().to_string(),
         "prepared_dml_inline_retry_log_suppressed" =>
             crate::storage::inline_lock_would_block_log_suppressed_count().to_string(),
+        "connection_reactors" => reactors.to_string(),
+        "reactor_heap_collections" => reactor_collections.to_string(),
+        "reactor_heap_collection_us" => reactor_collect_us.to_string(),
         "blocking_pool_base_workers" => crate::util::blocking_pool::stack_budget_status().0.to_string(),
         "blocking_pool_max_workers" => crate::util::blocking_pool::stack_budget_status().1.to_string(),
         "blocking_pool_managed_stack_bytes" =>

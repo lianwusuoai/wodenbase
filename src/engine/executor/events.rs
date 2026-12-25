@@ -526,7 +526,21 @@ async fn scheduler_loop(inner: Arc<EventSchedulerInner>, workers: &EventWorkerPo
                 None => {
                     // Event has expired — drop or DISABLE per
                     // ON COMPLETION clause.
-                    finalize_completed_event(&inner, &event);
+                    // A persisted start watermark may exhaust a one-shot
+                    // schedule while its worker is still running or queued.
+                    let claimed = inner
+                        .claims
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .iter()
+                        .any(|(database, name, version, _)| {
+                            database == &event.database
+                                && name == &event.name
+                                && *version == event.schema_version
+                        });
+                    if !claimed {
+                        finalize_completed_event(&inner, &event);
+                    }
                     continue;
                 }
             };
@@ -626,6 +640,28 @@ async fn scheduler_loop(inner: Arc<EventSchedulerInner>, workers: &EventWorkerPo
 }
 
 fn fire_event(inner: &Arc<EventSchedulerInner>, event: &EventSchema, fire_ms: u64) {
+    // Claim this definition durably before any body statement can commit.
+    // Completion-time persistence would replay partial side effects after a
+    // crash. A stale definition or failed claim must never execute its body.
+    let recorded = match inner.db.record_event_run_checked(
+        &event.database,
+        &event.name,
+        event.schema_version,
+        Some(event.created_ms),
+        fire_ms,
+    ) {
+        Ok(Some(recorded)) => recorded,
+        Ok(None) => return,
+        Err(err) => {
+            crate::util::logging::log_message(format_args!(
+                "event scheduler: cannot persist start of '{}.{}': {}",
+                event.database,
+                event.name,
+                err.message()
+            ));
+            return;
+        }
+    };
     if let Err(err) = run_event_body_with_tracking(
         &inner.db,
         &inner.registry,
@@ -643,18 +679,10 @@ fn fire_event(inner: &Arc<EventSchedulerInner>, event: &EventSchema, fire_ms: u6
             }
         ));
     }
-    // A worker may finish after ALTER. Only its claimed definition may
-    // receive the watermark or completion action.
-    if let Ok(Some(recorded)) = inner.db.record_event_run_checked(
-        &event.database,
-        &event.name,
-        event.schema_version,
-        Some(event.created_ms),
-        fire_ms,
-    ) {
-        if next_due_ms(&recorded, fire_ms.saturating_add(1)).is_none() {
-            finalize_completed_event(inner, &recorded);
-        }
+    // Completion retains the claimed version/creation identity even if ALTER
+    // or DROP raced with the body. This is not an exactly-once body contract.
+    if next_due_ms(&recorded, fire_ms.saturating_add(1)).is_none() {
+        finalize_completed_event(inner, &recorded);
     }
 }
 
@@ -1870,6 +1898,53 @@ pub fn format_ms_as_datetime(ms: u64) -> String {
 #[cfg(test)]
 mod lifecycle_tests {
     use super::*;
+
+    #[test]
+    fn event_start_is_durable_before_body_and_stale_claims_have_no_effects() {
+        let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+        let engine =
+            super::super::StorageQueryEngine::open_with_storage_config_without_background_workers(
+                dir.path(),
+                crate::storage::StorageConfig::from_env(),
+            )
+            .unwrap();
+        engine.execute("CREATE TABLE seen(v INT)").unwrap();
+        engine.execute("CREATE EVENT start_e ON SCHEDULE EVERY 1 HOUR DISABLE DO INSERT INTO seen SELECT LAST_EXECUTED IS NOT NULL FROM information_schema.events WHERE EVENT_NAME='start_e'").unwrap();
+        let event = engine.db.event_definition("test", "start_e").unwrap();
+        let inner = Arc::new(EventSchedulerInner {
+            db: Arc::clone(&engine.db),
+            registry: Arc::new(crate::engine::SessionRegistry::new()),
+            notify: Notify::new(),
+            shutdown: AtomicBool::new(false),
+            fired: Mutex::new(HashMap::new()),
+            claims: Mutex::new(HashSet::new()),
+            active_processes: Mutex::new(HashSet::new()),
+        });
+        fire_event(&inner, &event, current_unix_ms());
+        let QueryResponse::ResultSet(rows) = engine
+            .execute("SELECT v FROM seen")
+            .unwrap()
+            .materialize()
+            .unwrap()
+        else {
+            panic!("expected rows")
+        };
+        assert_eq!(rows.rows, vec![vec![Value::Int(1)]]);
+        engine.execute("DELETE FROM seen").unwrap();
+        engine
+            .execute("ALTER EVENT start_e DO INSERT INTO seen VALUES(99)")
+            .unwrap();
+        fire_event(&inner, &event, current_unix_ms().saturating_add(1));
+        let QueryResponse::ResultSet(rows) = engine
+            .execute("SELECT v FROM seen")
+            .unwrap()
+            .materialize()
+            .unwrap()
+        else {
+            panic!("expected rows")
+        };
+        assert!(rows.rows.is_empty(), "a replaced event definition executed");
+    }
 
     #[test]
     fn final_1107_system_event_timezone_uses_scheduled_instant() {

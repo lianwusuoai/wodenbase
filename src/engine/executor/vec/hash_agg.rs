@@ -6411,7 +6411,7 @@ pub(crate) fn aggregate_output_schema(
         );
         let mut source = if matches!(spec.func, AggregateKind::Min | AggregateKind::Max) {
             input_field
-                .map(|field| field.source.clone().nullable_aggregate())
+                .map(|field| field.source.clone().nullable_aggregate(column_type))
                 .unwrap_or_default()
         } else {
             crate::types::ColumnSource::default()

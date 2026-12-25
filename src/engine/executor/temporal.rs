@@ -137,11 +137,8 @@ fn preflight_bindings(
         return Ok(None);
     }
     db.record_temporal_query();
-    let statement_start_unix_us = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_micros()
-        .min(u128::from(u64::MAX)) as u64;
+    let mut targets =
+        smallvec::SmallVec::<[(u32, u64, u64, String); 2]>::with_capacity(bindings.len());
     for (table_ref, binding, _) in bindings {
         let schema = db.table(&table_ref.name).map_err(|err| {
             error(
@@ -160,23 +157,38 @@ fn preflight_bindings(
             ));
         }
         let target = eval_as_of(&binding)?;
-        let view = db.historical_view_as_of(target, statement_start_unix_us)?;
-        if target < schema.system_time_epoch_us {
+        targets.push((
+            binding.binding_id,
+            target,
+            schema.system_time_epoch_us,
+            table_ref.name,
+        ));
+    }
+    let _admission = db.historical_admission();
+    let visible_scn = db.visible_scn();
+    let statement_start_unix_us = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_micros()
+        .min(u128::from(u64::MAX)) as u64;
+    for (binding_id, target, epoch, name) in targets {
+        let view = db.historical_view_as_of(target, statement_start_unix_us, visible_scn)?;
+        if target < epoch {
             return Err(error(
                 crate::error::catalog::WB_ER_SYSTEM_TIME_SCHEMA_CHANGED,
                 format!(
                     "FOR SYSTEM_TIME AS OF target {target}us predates the current structural epoch {}us of table '{}'",
-                    schema.system_time_epoch_us,
-                    table_ref.name,
+                    epoch,
+                    name,
                 ),
             ));
         }
-        views.insert(binding.binding_id, view);
+        views.insert(binding_id, view);
     }
     let mut distinct_scns = views
         .values()
         .map(|view| view.snapshot_scn)
-        .collect::<Vec<_>>();
+        .collect::<smallvec::SmallVec<[u64; 4]>>();
     distinct_scns.sort_unstable();
     distinct_scns.dedup();
     let guards = db.register_statement_snapshots_atomic(&distinct_scns);

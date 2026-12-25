@@ -2263,15 +2263,17 @@ pub(super) fn validate_enum_set_member_lengths(sql: &str) -> Result<(), ParseErr
                 b'\'' => {
                     let (end, symbols) = quoted_symbol_count(sql, index);
                     if symbols > 255 {
+                        let (line, column) = line_column(sql, index);
                         return Err(ParseError {
                             spec: crate::error::catalog::ER_TOO_LONG_SET_ENUM_VALUE,
                             message:
                                 "String is too long for ENUM/SET (should be no longer than 255)"
                                     .to_string(),
                             span: Span { start: index, end },
-                            line: 1,
-                            column: 1,
+                            line,
+                            column,
                             expected: Vec::new(),
+                            location_known: true,
                         });
                     }
                     index = end;
@@ -4125,6 +4127,7 @@ pub(super) fn rewrite_legacy_text_lengths(
                 let length_text = &sql[number_start..number_end];
                 let length = length_text.parse::<u64>().unwrap_or(u64::MAX);
                 if length > u32::MAX as u64 {
+                    let (line, column) = line_column(sql, number_start);
                     return Err(ParseError {
                         spec: crate::error::catalog::ER_TOO_BIG_DISPLAYWIDTH,
                         message: format!(
@@ -4135,9 +4138,10 @@ pub(super) fn rewrite_legacy_text_lengths(
                             start: number_start,
                             end: number_end,
                         },
-                        line: 1,
-                        column: number_start + 1,
+                        line,
+                        column,
                         expected: Vec::new(),
+                        location_known: true,
                     });
                 }
                 if !is_text {
@@ -4247,6 +4251,7 @@ pub(super) fn validate_cast_type_widths(sql: &str) -> Result<(), ParseError> {
             line,
             column,
             expected: Vec::new(),
+            location_known: true,
         }
     }
 

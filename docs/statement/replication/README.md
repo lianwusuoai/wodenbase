@@ -1,5 +1,10 @@
 # Replication and Binlog Management Statements
 
+Use [MySQL binlog replication](../../mysql-migration.md) to bring changes from
+a MySQL source into wodenbase. The receiver supports [parallel apply](../../configuration.md#parallel-mysql-replication)
+with source-ordered commits. For a physical standby, follow the
+[native two-node example](../../native-replication.md#local-two-node-rehearsal).
+
 | Group | Statements |
 | --- | --- |
 | Binlog source | [STATUS](show-binary-log-status.md) · [LOGS](show-binary-logs.md) · [REPLICAS](show-replicas.md) · [FLUSH](flush-binary-logs.md) · [RESET](reset-binary-logs.md) · [EVENTS](show-binlog-events.md) · [PURGE](purge-binary-logs.md) |

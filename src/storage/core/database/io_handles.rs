@@ -919,6 +919,7 @@ impl Database {
         if self.config.durability == DurabilityMode::Memory {
             return Ok((0, self.next_commit_unix_us()));
         }
+        crate::engine::executor::mem_budget::with_critical_memory_reservations(|| {
         let pre = crate::wal::LogManager::pre_encode_timed_record(txn_id, payload)?;
         crate::wal::LogManager::append_timed_to(
             &self.log,
@@ -926,6 +927,7 @@ impl Database {
             &self.commit_hlc_unix_us,
             Some(&self.temporal_hlc_rollback_total),
         )
+        })
     }
 
     /// The caller serializes updates to this configuration file. Stage first,

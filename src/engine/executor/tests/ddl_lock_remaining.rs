@@ -1,9 +1,11 @@
 use super::*;
+use crate::platform::fs::FixtureSyncBatch;
 
 fn fixture(spatial: bool) -> (tempfile::TempDir, Arc<StorageQueryEngine>) {
     std::fs::create_dir_all("/tmp/mydb").unwrap();
     let dir = tempfile::tempdir_in("/tmp/mydb").unwrap();
     let engine = Arc::new(open_strict_test_engine(dir.path()));
+    let setup = FixtureSyncBatch::new(engine.database().data_dir()).unwrap();
     let extra = if spatial {
         ",g GEOMETRY NOT NULL,SPATIAL sp(g)"
     } else {
@@ -20,6 +22,7 @@ fn fixture(spatial: bool) -> (tempfile::TempDir, Arc<StorageQueryEngine>) {
             "INSERT INTO t VALUES(1,10{extra}),(2,20{extra}),(3,30{extra})"
         ))
         .unwrap();
+    setup.finish().unwrap();
     (dir, engine)
 }
 
@@ -566,10 +569,12 @@ fn remaining_partition_crash_child() {
         return;
     };
     let engine = open_strict_test_engine(std::path::Path::new(&dir));
+    let setup = FixtureSyncBatch::new(engine.database().data_dir()).unwrap();
     engine.execute("CREATE TABLE t(id INT PRIMARY KEY,v INT,g GEOMETRY NOT NULL,INDEX vi(v),SPATIAL sp(g)) PARTITION BY HASH(id) PARTITIONS 2").unwrap();
     engine
         .execute("INSERT INTO t VALUES(1,10,POINT(1,1)),(2,20,POINT(2,2))")
         .unwrap();
+    setup.finish().unwrap();
     let action = std::env::var("WB_REMAINING_PARTITION_ACTION")
         .unwrap_or_else(|_| "REPAIR PARTITION ALL".into());
     engine
@@ -583,7 +588,7 @@ fn remaining_spatial_partition_crash_recovery() {
     for action in ["REPAIR PARTITION ALL", "TRUNCATE PARTITION ALL"] {
         for phase in [3, 4, 5, 6] {
             let dir = tempfile::tempdir_in("/tmp/mydb").unwrap();
-            let log = std::fs::File::create(dir.path().join("child.log")).unwrap();
+            let (log, log_path) = crash_child_log();
             let status = std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
@@ -601,7 +606,7 @@ fn remaining_spatial_partition_crash_recovery() {
                 status.code(),
                 Some(86),
                 "phase {phase}: {}",
-                std::fs::read_to_string(dir.path().join("child.log")).unwrap()
+                std::fs::read_to_string(log_path).unwrap()
             );
             let engine = open_strict_test_engine(dir.path());
             assert_eq!(

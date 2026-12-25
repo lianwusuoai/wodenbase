@@ -197,11 +197,28 @@ pub(super) fn derive(
                             domain
                         }
                     };
-                    if let Some(domain) = self.source(right) {
-                        self.assign(left, promote(domain), true);
+                    // Only placeholders under optional unary minus can
+                    // consume a domain. Do not infer the opposite subtree
+                    // (possibly an entire scalar query) for other operands.
+                    let accepts_domain = |mut target: &Expr| {
+                        while let Expr::Unary {
+                            op: UnaryOp::Neg,
+                            expr,
+                        } = target
+                        {
+                            target = expr;
+                        }
+                        matches!(target, Expr::Placeholder(_))
+                    };
+                    if accepts_domain(left) {
+                        if let Some(domain) = self.source(right) {
+                            self.assign(left, promote(domain), true);
+                        }
                     }
-                    if let Some(domain) = self.source(left) {
-                        self.assign(right, promote(domain), true);
+                    if accepts_domain(right) {
+                        if let Some(domain) = self.source(left) {
+                            self.assign(right, promote(domain), true);
+                        }
                     }
                     if let (Expr::Placeholder(a), Expr::Placeholder(b)) =
                         (left.as_ref(), right.as_ref())

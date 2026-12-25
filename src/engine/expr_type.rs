@@ -810,6 +810,17 @@ impl ExprType {
             } => {
                 source.flags |= BINARY_FLAG;
                 source.wire_type = Some(match self.json_opaque_type {
+                    _ if source.group_concat
+                        && source.decimals == Some(31)
+                        && matches!(
+                            self.kind,
+                            ExprTypeKind::String {
+                                kind: StringKind::Blob
+                            }
+                        ) =>
+                    {
+                        crate::mysql::protocol::MYSQL_TYPE_LONG_BLOB
+                    }
                     Some(254) => 254,
                     Some(252) => 252,
                     _ if matches!(
@@ -891,6 +902,9 @@ impl ExprType {
             }
             ExprTypeKind::Decimal { scale, .. } | ExprTypeKind::Temporal { fsp: scale, .. } => {
                 source.decimals = Some(scale)
+            }
+            ExprTypeKind::String { .. } if self.temporal_string_fsp.is_some() => {
+                source.decimals = Some(31)
             }
             _ => {}
         }
@@ -1908,6 +1922,10 @@ fn cast_type(args: &[Expr], input: ExprType, context: &TypeContext<'_>) -> ExprT
         },
     };
     let mut result = ExprType::new(kind, nullable);
+    if matches!(kind, ExprTypeKind::Temporal { .. }) {
+        // A conversion may yield NULL even for a non-null argument.
+        result.nullable = true;
+    }
     if matches!(kind, ExprTypeKind::String { .. }) {
         result.coercibility = 2;
     }
@@ -1978,13 +1996,11 @@ pub(crate) fn aggregate_result_type(
                 )
             })
             .unwrap_or_else(|| fixed_integer_result(IntegerWidth::Big, true, false)),
-        "COUNT" => ExprType::new(
-            ExprTypeKind::Integer {
-                width: IntegerWidth::Big,
-                unsigned: false,
-            },
-            false,
-        ),
+        "COUNT" => {
+            let mut result = fixed_integer_result(IntegerWidth::Big, false, false);
+            result.max_octets = Some(crate::types::COUNT_DISPLAY_WIDTH);
+            result
+        }
         "MIN" | "MAX" | "__HIDDEN_FIRST_VALUE" => {
             let mut result = argument.unwrap_or_else(|| ExprType::new(ExprTypeKind::Unknown, true));
             result.nullable = true;
@@ -2119,24 +2135,23 @@ pub(crate) fn aggregate_result_type(
                 },
                 true,
             );
-            let protocol_octets = if binary {
-                context.group_concat_max_len
+            // A long text aggregate stores the input charset's byte
+            // extent. ColumnDefinition41 applies the result charset width
+            // exactly once, including when it differs from the input.
+            let width = if binary {
+                1
             } else if context.group_concat_max_len <= 512 {
-                context
-                    .group_concat_max_len
-                    .saturating_mul(u64::from(context.connection_mbmaxlen))
+                context.connection_mbmaxlen
             } else {
-                // MySQL's BLOB-family GROUP_CONCAT metadata expands the byte
-                // cap by mbmaxlen three times (utf8mb4: 64x, utf8mb3: 27x,
-                // gbk: 8x). This is observable in ColumnDefinition41 and is
-                // distinct from the actual execution truncation cap.
-                let mbmax = u64::from(context.connection_mbmaxlen);
-                context
-                    .group_concat_max_len
-                    .saturating_mul(mbmax)
-                    .saturating_mul(mbmax)
-                    .saturating_mul(mbmax)
+                argument
+                    .and_then(|arg| arg.collation_id)
+                    .and_then(crate::charset::resolve_collation_id)
+                    .and_then(|c| crate::charset::resolve_charset(c.charset).ok())
+                    .map_or(context.connection_mbmaxlen, |cs| cs.max_len)
             };
+            let protocol_octets = context
+                .group_concat_max_len
+                .saturating_mul(u64::from(width));
             result.max_octets = Some(protocol_octets.min(u64::from(u32::MAX)) as u32);
             result.collation_id = Some(if binary {
                 63
@@ -3406,9 +3421,29 @@ fn infer_expr_type_checked(expr: &Expr, context: &TypeContext<'_>) -> ExprType {
                             Some(if normalized.as_str() == "TIME_FORMAT" {
                                 (format.len().min(u32::MAX as usize) as u32).saturating_mul(64)
                             } else {
-                                crate::engine::expr::date_format::DateFormatPlan::max_format_bytes(
-                                    format,
-                                )
+                                let width =
+                                    crate::engine::expr::date_format::DateFormatPlan::display_width(
+                                        format,
+                                    );
+                                // The decoded AST is UTF-8. MySQL counts literal bytes in
+                                // the format's character set, including multibyte literals.
+                                if format.is_ascii() {
+                                    width
+                                } else {
+                                    let charset = context.connection_collation_id;
+                                    let encoding = crate::charset::resolve_collation_id(charset)
+                                        .and_then(|info| {
+                                            crate::charset::resolve_charset(info.charset).ok()
+                                        });
+                                    let bytes = crate::charset::encode_string_lossy_cow_info(
+                                        encoding, format,
+                                    )
+                                    .len();
+                                    (u64::from(width) + bytes as u64)
+                                        .saturating_sub(format.len() as u64)
+                                        .min(u64::from(u32::MAX))
+                                        as u32
+                                }
                             })
                         }
                         other => display_octet_bound(&infer_expr_type(other, context))
@@ -3457,6 +3492,7 @@ fn infer_expr_type_checked(expr: &Expr, context: &TypeContext<'_>) -> ExprType {
                             Some(26 * u32::from(context.connection_mbmaxlen)),
                             true,
                         );
+                        result.temporal_string_fsp = Some(6);
                         result.collation_id = Some(context.connection_collation_id);
                         return result;
                     }
@@ -3648,6 +3684,7 @@ fn infer_expr_type_checked(expr: &Expr, context: &TypeContext<'_>) -> ExprType {
                             },
                             true,
                         );
+                        result.temporal_string_fsp = Some(6);
                         result.collation_id = Some(context.connection_collation_id);
                         result
                     }
@@ -4081,10 +4118,9 @@ fn infer_expr_type_checked(expr: &Expr, context: &TypeContext<'_>) -> ExprType {
                 "ROW_NUMBER" | "RANK" | "DENSE_RANK" | "NTILE" => {
                     fixed_integer_result(IntegerWidth::Big, true, false)
                 }
-                "COUNT" => fixed_integer_result(IntegerWidth::Big, false, false),
-                "SUM" | "AVG" | "MIN" | "MAX" | "JSON_ARRAYAGG" | "JSON_OBJECTAGG" => {
-                    aggregate_result_type(normalized.as_str(), argument, context)
-                }
+                "COUNT" => aggregate_result_type(name, argument, context),
+                "SUM" | "AVG" | "MIN" | "MAX" | "JSON_ARRAYAGG" | "JSON_OBJECTAGG"
+                | "ST_COLLECT" => aggregate_result_type(normalized.as_str(), argument, context),
                 "LAG" | "LEAD" | "FIRST_VALUE" | "LAST_VALUE" | "NTH_VALUE" => {
                     let mut result = argument.unwrap_or_else(|| ExprType::new(Unknown, true));
                     if matches!(normalized.as_str(), "LAG" | "LEAD") {
@@ -4502,7 +4538,7 @@ mod tests {
         context.group_concat_max_len = 1024;
         assert_eq!(
             aggregate_result_type("GROUP_CONCAT", None, &context).max_octets,
-            Some(65_536)
+            Some(4096)
         );
         context.connection_mbmaxlen = 1;
         assert_eq!(

@@ -5,10 +5,11 @@ documentation from the matching Git tag when operating a downloaded release.
 [Release notes](README.md#getting-started-and-deployment) and dated benchmark
 reports keep their identified versions, settings and evaluation boundaries.
 
-The current package version is `1.1.2`, officially released on December 17,
-2026. The [published release](https://github.com/yzsind/wodenbase/releases/tag/v1.1.2)
+The current source package version is `1.1.5`.
+The [1.1.5 release](https://github.com/yzsind/wodenbase/releases/tag/v1.1.5)
+was published on December 24, 2026. It
 provides PGO packages, build information and SHA-256 checksums. See the
-[1.1.2 release notes](release-notes-1.1.2.md) for changes and upgrade steps. Read
+[1.1.5 release notes](release-notes-1.1.5.md) for changes and upgrade steps. Read
 [current source changes](current-source.md) and
 [changing versions](changing-versions.md) before reusing a data directory,
 restoring a physical backup, or connecting native replicas. A product version
@@ -25,17 +26,16 @@ Historical release notes and benchmark reports use the wodenbase product name.
 Preserve measurement dates, source revisions, raw build identifiers, format
 signatures and published asset URLs so that results and downloads remain
 verifiable. A naming update does not establish a new measurement.
-Local development paths under `/tmp/mydb` follow repository policy and are not
-product interfaces. The Docker Hub publication copy uses absolute public links
-so that it can be pasted outside this repository.
+The [Docker Hub guide](dockerhub.md) uses absolute links to repository
+resources so that readers can follow them from the image listing.
 
 ## Documentation contracts
 
-Describe wodenbase through supported capabilities, application benefits and
-practical deployment steps. Keep product introductions positive and specific.
-State compatibility, resource, security and migration requirements where they
-help users choose and operate the database. Tie claims to implementation and
-reproducible evidence, and preserve the original scope of historical results.
+The [project README](../README.md) and [Why wodenbase](why-wodenbase.md)
+introduce MySQL migration, HTAP and AI retrieval. For your own evaluation,
+use the [client examples](../examples/README.md), [migration guide](mysql-migration.md)
+and [performance comparison](performance-comparison.md). Each benchmark
+identifies its workload, build and test conditions.
 
 The [feature overview](feature-overview.md) summarizes capabilities, and the
 [MySQL compatibility reference](mysql80-compatibility.md) describes supported

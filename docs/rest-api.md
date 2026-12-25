@@ -1,8 +1,12 @@
 # REST SQL API
 
-The optional REST listener executes SQL against the same engine, accounts,
-privileges, row security policies, transactions, and resource limits as the
-MySQL listener. It supports HTTP/1.1 and HTTPS HTTP/2. SQL execution is always
+Send parameterized SQL over HTTPS, stream results as NDJSON and keep a session
+open for multi-statement transactions. The built-in REST endpoint uses the
+same engine, accounts, privileges, row security policies and resource limits
+as the MySQL listener. For AI clients, the [MCP server](mcp.md) can share
+this listener.
+
+REST supports HTTP/1.1 and HTTPS HTTP/2. SQL execution is always
 POST; SQL and credentials are never accepted in URL parameters.
 
 ## Enable the listener
@@ -294,6 +298,15 @@ available, failure index, execution outcome and transaction state. Batch
 errors retain completed prefix results. Confirmed rollback is reported
 separately. A failed response or timeout does not establish that a write was
 not committed. Neither the server nor examples automatically retry SQL POST.
+
+SQL errors and retained warnings can include an optional `details` object.
+`position` contains `line`, `column`, `byte_start`, and `byte_end` in the SQL
+item identified by the zero-based `statement_index`. Lines and Unicode columns start at 1.
+Byte offsets start at 0 and the end is exclusive. Other available fields are
+`schema`, `table`, `column`, `clause`, `index`, `constraint` and `row_number`.
+JSON and NDJSON use the same diagnostic fields. SQL summaries omit input
+values and custom error text. See
+[Error codes and diagnostics](error-codes.md#diagnostic-details).
 
 Status codes: 400 invalid request; 401 authentication failure; 403 privilege
 failure; 404 inaccessible resource; 406/415 unsupported format; 409 busy,

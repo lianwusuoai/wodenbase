@@ -3044,6 +3044,87 @@ pub(crate) struct PreparedNativeDistance {
     query_squared: f64,
 }
 
+// Vectorize conversion and multiplication, while retaining the typed oracle's
+// scalar addition order. Reassociating the reductions changes cosine ties.
+#[inline]
+fn accumulate_native_cosine(
+    query: &[f32],
+    candidate: &[f32],
+    sum: &mut f64,
+    squared: &mut f64,
+    compute_norm: bool,
+) {
+    #[cfg(target_arch = "aarch64")]
+    let start = {
+        use std::arch::aarch64::*;
+        let mut start = 0;
+        while start + 4 <= query.len() {
+            // SAFETY: NEON is baseline on AArch64; both slices have four
+            // readable elements and the local outputs have four f64 slots.
+            unsafe {
+                let q = vld1q_f32(query.as_ptr().add(start));
+                let c = vld1q_f32(candidate.as_ptr().add(start));
+                let q0 = vcvt_f64_f32(vget_low_f32(q));
+                let q1 = vcvt_high_f64_f32(q);
+                let c0 = vcvt_f64_f32(vget_low_f32(c));
+                let c1 = vcvt_high_f64_f32(c);
+                let mut products = [0.0f64; 4];
+                let mut norms = [0.0f64; 4];
+                vst1q_f64(products.as_mut_ptr(), vmulq_f64(q0, c0));
+                vst1q_f64(products.as_mut_ptr().add(2), vmulq_f64(q1, c1));
+                for product in products {
+                    *sum += product;
+                }
+                if compute_norm {
+                    vst1q_f64(norms.as_mut_ptr(), vmulq_f64(c0, c0));
+                    vst1q_f64(norms.as_mut_ptr().add(2), vmulq_f64(c1, c1));
+                    for norm in norms {
+                        *squared += norm;
+                    }
+                }
+            }
+            start += 4;
+        }
+        start
+    };
+    #[cfg(not(target_arch = "aarch64"))]
+    let start = 0;
+    for (&q, &c) in query[start..].iter().zip(&candidate[start..]) {
+        let (q, c) = (f64::from(q), f64::from(c));
+        *sum += q * c;
+        if compute_norm {
+            *squared += c * c;
+        }
+    }
+}
+
+#[inline]
+fn accumulate_native_cosine_batch4(query: &[f32], rows: &[[f32; 64]; 4], sums: &mut [f64; 4]) {
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use std::arch::aarch64::*;
+        // SAFETY: fixed arrays provide all lanes; NEON is baseline AArch64.
+        let mut lo = vld1q_f64(sums.as_ptr());
+        let mut hi = vld1q_f64(sums.as_ptr().add(2));
+        for (axis, &q) in query.iter().enumerate() {
+            let q = vdupq_n_f64(f64::from(q));
+            let a = vcvt_f64_f32(vld1_f32([rows[0][axis], rows[1][axis]].as_ptr()));
+            let b = vcvt_f64_f32(vld1_f32([rows[2][axis], rows[3][axis]].as_ptr()));
+            lo = vaddq_f64(lo, vmulq_f64(q, a));
+            hi = vaddq_f64(hi, vmulq_f64(q, b));
+        }
+        vst1q_f64(sums.as_mut_ptr(), lo);
+        vst1q_f64(sums.as_mut_ptr().add(2), hi);
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    for (axis, &q) in query.iter().enumerate() {
+        let q = f64::from(q);
+        for row in 0..4 {
+            sums[row] += q * f64::from(rows[row][axis]);
+        }
+    }
+}
+
 impl PreparedNativeDistance {
     pub(crate) fn try_new<V: crate::vector::VectorInput + ?Sized>(
         query: &V,
@@ -3091,6 +3172,55 @@ impl PreparedNativeDistance {
         &self,
         row: &V,
     ) -> Result<f64, crate::types::QueryError> {
+        self.score_with_squared_norm(row, None)
+    }
+
+    /// SIMD lanes represent candidates, never partial sums of one candidate.
+    /// Each lane therefore retains the scalar oracle's dimension order.
+    pub(crate) fn score_batch4_with_squared_norms<V: crate::vector::VectorInput + ?Sized>(
+        &self,
+        rows: [&V; 4],
+        norms: [Option<f64>; 4],
+    ) -> Result<[f64; 4], crate::types::QueryError> {
+        if self.metric != Metric::Cosine
+            || norms.iter().any(Option::is_none)
+            || rows.iter().any(|row| {
+                row.dimension() as usize != self.query.len()
+                    || row.datatype() != self.stored_datatype
+            })
+        {
+            return Ok([
+                self.score_with_squared_norm(rows[0], norms[0])?,
+                self.score_with_squared_norm(rows[1], norms[1])?,
+                self.score_with_squared_norm(rows[2], norms[2])?,
+                self.score_with_squared_norm(rows[3], norms[3])?,
+            ]);
+        }
+        let mut decoded = [[0.0f32; 64]; 4];
+        let mut sums = [0.0f64; 4];
+        for (block, query) in self.query.chunks(64).enumerate() {
+            for i in 0..4 {
+                decode_native_block(rows[i], block * 64, &mut decoded[i][..query.len()]);
+            }
+            accumulate_native_cosine_batch4(query, &decoded, &mut sums);
+        }
+        Ok(std::array::from_fn(|i| {
+            let squared = norms[i].unwrap();
+            if self.query_norm == 0.0 || squared == 0.0 {
+                f64::NAN
+            } else if sums[i] == self.query_squared && self.query_squared == squared {
+                0.0
+            } else {
+                1.0 - (sums[i] / (self.query_norm * squared.sqrt())).clamp(-1.0, 1.0)
+            }
+        }))
+    }
+
+    pub(crate) fn score_with_squared_norm<V: crate::vector::VectorInput + ?Sized>(
+        &self,
+        row: &V,
+        cached_squared: Option<f64>,
+    ) -> Result<f64, crate::types::QueryError> {
         if row.dimension() as usize != self.query.len() {
             return Err(super::VectorError::DimensionMismatch {
                 actual: self.query.len(),
@@ -3104,7 +3234,7 @@ impl PreparedNativeDistance {
             ));
         }
         let mut candidate = [0.0f32; 64];
-        let (mut sum, mut squared) = (0.0, 0.0);
+        let (mut sum, mut squared) = (0.0, cached_squared.unwrap_or(0.0));
         for (index, query) in self.query.chunks(64).enumerate() {
             let candidate = &mut candidate[..query.len()];
             decode_native_block(row, index * 64, candidate);
@@ -3112,11 +3242,13 @@ impl PreparedNativeDistance {
                 Metric::L2 => sum += ordering_distance(query, candidate, Metric::L2),
                 Metric::Dot => sum += ordering_distance(query, candidate, Metric::Dot),
                 Metric::Cosine => {
-                    for (&query, &candidate) in query.iter().zip(candidate.iter()) {
-                        let (query, candidate) = (f64::from(query), f64::from(candidate));
-                        sum += query * candidate;
-                        squared += candidate * candidate;
-                    }
+                    accumulate_native_cosine(
+                        query,
+                        candidate,
+                        &mut sum,
+                        &mut squared,
+                        cached_squared.is_none(),
+                    );
                 }
                 _ => unreachable!(),
             }
@@ -3135,6 +3267,22 @@ impl PreparedNativeDistance {
             _ => unreachable!(),
         })
     }
+}
+
+/// Same candidate-norm accumulation as typed cosine scoring, cached only with
+/// an immutable payload cohort and invalidated together with that cohort.
+pub(crate) fn native_squared_norm<V: crate::vector::VectorInput + ?Sized>(row: &V) -> f64 {
+    let mut block = [0.0f32; 64];
+    let mut squared = 0.0;
+    for start in (0..row.dimension() as usize).step_by(64) {
+        let block = &mut block[..(row.dimension() as usize - start).min(64)];
+        decode_native_block(row, start, block);
+        for &value in block.iter() {
+            let value = f64::from(value);
+            squared += value * value;
+        }
+    }
+    squared
 }
 
 fn decode_native_block<V: crate::vector::VectorInput + ?Sized>(
@@ -3256,6 +3404,66 @@ mod prepared_native_tests {
     }
 
     #[test]
+    fn half_cosine_candidate_batches_preserve_scalar_bits_and_errors() {
+        for stored in [D::Float16, D::BFloat16] {
+            for query_type in [D::Float32, D::Float16, D::BFloat16, D::Int8] {
+                for dimension in [1, 3, 4, 7, 63, 64, 65, 129, 768, 1025] {
+                    for phase in 0..3 {
+                        let query = value(query_type, dimension, phase);
+                        let prepared =
+                            PreparedNativeDistance::try_new(&query, stored, Metric::Cosine)
+                                .unwrap();
+                        let candidates: [_; 4] =
+                            std::array::from_fn(|i| value(stored, dimension, (phase + i) % 3));
+                        for padding in [0, 1] {
+                            let bytes: [Vec<u8>; 4] = std::array::from_fn(|i| {
+                                let mut bytes = vec![0; padding];
+                                bytes.extend_from_slice(&candidates[i].payload);
+                                bytes
+                            });
+                            let views: [_; 4] = std::array::from_fn(|i| crate::vector::VectorRef {
+                                datatype: stored,
+                                dimension: dimension as u32,
+                                payload: &bytes[i][padding..],
+                            });
+                            for missing in [false, true] {
+                                let norms = std::array::from_fn(|i| {
+                                    if missing && i == 1 {
+                                        None
+                                    } else {
+                                        Some(native_squared_norm(&views[i]))
+                                    }
+                                });
+                                let batch = prepared
+                                    .score_batch4_with_squared_norms(
+                                        [&views[0], &views[1], &views[2], &views[3]],
+                                        norms,
+                                    )
+                                    .unwrap();
+                                for i in 0..4 {
+                                    let expected = prepared.score(&views[i]).unwrap();
+                                    if expected.is_nan() {
+                                        assert!(batch[i].is_nan());
+                                    } else {
+                                        assert_eq!(batch[i].to_bits(),expected.to_bits(),"{stored:?}/{query_type:?}/{dimension}/{phase}/{padding}/{i}");
+                                    }
+                                }
+                            }
+                        }
+                        let bad = value(D::Float32, dimension, 0);
+                        assert!(prepared
+                            .score_batch4_with_squared_norms(
+                                [&candidates[0], &candidates[1], &candidates[2], &bad],
+                                [Some(1.0); 4]
+                            )
+                            .is_err());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn half_blocks_decode_the_same_bits_at_both_alignments() {
         for datatype in [D::Float16, D::BFloat16] {
             let source = value(datatype, 129, 0);
@@ -3306,6 +3514,19 @@ mod prepared_native_tests {
                             let prepared =
                                 PreparedNativeDistance::try_new(&query, stored, metric).unwrap();
                             let actual = prepared.score(&candidate).unwrap();
+                            if metric == Metric::Cosine {
+                                let cached = prepared
+                                    .score_with_squared_norm(
+                                        &candidate,
+                                        Some(native_squared_norm(&candidate)),
+                                    )
+                                    .unwrap();
+                                if actual.is_nan() {
+                                    assert!(cached.is_nan());
+                                } else {
+                                    assert_eq!(actual.to_bits(), cached.to_bits());
+                                }
+                            }
                             if expected.is_nan() {
                                 assert!(actual.is_nan());
                             } else {

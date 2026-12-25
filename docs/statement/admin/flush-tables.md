@@ -17,7 +17,7 @@ Flushes dirty pages globally. `FLUSH TABLE` and `FLUSH TABLES` accept the same o
 - Both the bare and table-list forms invoke the global dirty-page/WAL flush. Names absent from the catalog are accepted, as in MySQL; a list does not restrict the physical flush to those tables.
 - LOCAL and NO_WRITE_TO_BINLOG use the same maintenance or locking path. Plain FLUSH TABLES is already local and is not written to the binary log.
 - Bare FLUSH TABLES WITH READ LOCK establishes a global read lock owned by the current session via the binlog management path; it is released with UNLOCK TABLES.
-- A table list combined with WITH READ LOCK/FOR EXPORT returns 1235 rather than pretending that locking succeeded.
+- A table list combined with WITH READ LOCK/FOR EXPORT returns error 1235 and does not acquire the requested lock.
 
 ## Privileges, Transaction, and Result Details
 

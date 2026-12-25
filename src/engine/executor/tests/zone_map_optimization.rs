@@ -550,3 +550,44 @@ fn session_parallel_budget_bounds_hints_and_cached_plans() {
         assert_eq!(rows.len(), 1);
     }
 }
+
+#[test]
+fn formatted_second_bounds_preserve_fractional_rows_and_invalid_dates() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open_strict_test_engine(dir.path());
+    let mut session = SessionContext::default();
+    let mut run = |q: &str| {
+        e.execute_with_session(&mut session, q)
+            .unwrap()
+            .materialize()
+            .unwrap()
+    };
+    run("SET sql_mode='ALLOW_INVALID_DATES'");
+    run("CREATE TABLE instants (id INT PRIMARY KEY, ts DATETIME(6), INDEX by_ts(ts)) ZONE_MAP=ON");
+    run(
+        "INSERT INTO instants VALUES(1,'0000-00-00 00:00:00'),(2,NULL),
+        (3,'1969-12-31 23:59:59.999999'),(4,'1970-01-01 00:00:00'),
+        (5,'2024-02-29 12:34:56.999999'),(6,'2024-02-29 12:34:57'),
+        (7,'9999-12-31 23:59:59.999999'),(8,'2024-11-00 00:00:01')",
+    );
+    run("ANALYZE TABLE instants");
+    let table = e.database().table("test.instants").unwrap();
+    for time in [
+        "1969-12-31 23:59:59",
+        "2024-02-29 12:34:56",
+        "9999-12-31 23:59:59",
+    ] {
+        for op in ["<", "<=", "=", ">=", ">"] {
+            let pred=format!("STR_TO_DATE('{time}','%Y-%m-%d %H:%i:%s') {op} DATE_FORMAT(ts,'%Y-%m-%d %H:%i:%s')");
+            let expr = crate::parser::parse_expr_fragment(&pred).unwrap();
+            assert!(crate::planner::index_bounds::calendar_day_bounds(&table, &expr).is_some());
+            let mut get = |hint: &str, access: &str| {
+                let rows=result_rows(run(&format!("SELECT /*+ {hint}(instants) */ id FROM instants {access} WHERE {pred} ORDER BY id")));
+                (rows, result_rows(run("SHOW WARNINGS")))
+            };
+            let expected = get("FULL_SCAN", "");
+            assert_eq!(get("ZONE_MAP", "IGNORE INDEX(by_ts)"), expected, "{pred}");
+            assert_eq!(get("NO_ZONE_MAP", "FORCE INDEX(by_ts)"), expected, "{pred}");
+        }
+    }
+}

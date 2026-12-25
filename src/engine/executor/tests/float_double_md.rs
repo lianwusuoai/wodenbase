@@ -279,3 +279,42 @@ fn fixed_scale_approximate_avg_uses_declared_scale_plus_increment() {
     };
     assert_eq!(result.rows[0][1], Value::Decimal("1.0000000".to_string()));
 }
+
+#[test]
+fn fixed_scale_qualified_aggregates_preserve_nulls_and_metadata_in_both_modes() {
+    use crate::engine::executor::vec::config::{with_vec_mode, VecMode};
+
+    for mode in [VecMode::Off, VecMode::On] {
+        let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+        let engine = open_test_engine(dir.path());
+        engine
+            .execute("CREATE TABLE t (g INT, v DOUBLE(8,2))")
+            .unwrap();
+        engine
+            .execute("INSERT INTO t VALUES (1,1.25),(1,2.50),(1,NULL),(2,NULL)")
+            .unwrap();
+        let response = with_vec_mode(mode, || {
+            engine
+                .execute("SELECT SUM(a.v), AVG(a.v) FROM t AS a GROUP BY a.g ORDER BY a.g")
+                .unwrap()
+                .materialize()
+                .unwrap()
+        });
+        let QueryResponse::ResultSet(result) = response else {
+            panic!("expected result set");
+        };
+        assert_eq!(result.columns[0].source.decimals, Some(2));
+        // AVG retains the source scale even though its value has four extra places.
+        assert_eq!(result.columns[1].source.decimals, Some(2));
+        assert_eq!(
+            result.rows,
+            vec![
+                vec![
+                    Value::Decimal("3.75".into()),
+                    Value::Decimal("1.875000".into())
+                ],
+                vec![Value::Null, Value::Null],
+            ]
+        );
+    }
+}

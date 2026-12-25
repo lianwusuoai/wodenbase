@@ -54,13 +54,7 @@ fn release_audit_20261203_buffered_index_fallback_failure_preserves_committed_pa
     for mode in ["insert", "delete", "update"] {
         let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
         let db = open_relaxed_test_db(dir.path());
-        db.create_table(
-            "audit_wal",
-            vec![concurrent_index_test_column("id", true)],
-            vec!["id".into()],
-            vec![],
-        )
-        .unwrap();
+        simple_pk_table(&db, "audit_wal");
         let table = db.table("test.audit_wal").unwrap();
         let committed = db.begin_dml_txn().unwrap();
         let rows = db
@@ -144,8 +138,8 @@ fn release_audit_20261203_heap_fallback_failure_retains_unlogged_pins() {
     db.create_table(
         "heap_wal",
         vec![
-            concurrent_index_test_column("id", true),
-            concurrent_index_test_column("v", false),
+            primary_column("id", DataType::Int),
+            required_column("v", DataType::Int),
         ],
         vec!["id".into()],
         vec![],
@@ -802,13 +796,7 @@ fn batched_index_visibility_reads_each_heap_header_once() {
 fn batched_visibility_invisible_insert_needs_no_heap_fallback() {
     let dir = tempfile::tempdir().unwrap();
     let db = open_memory_test_db(dir.path());
-    db.create_table(
-        "invisible_headers",
-        vec![checkpoint_test_pk_column()],
-        vec!["id".into()],
-        vec![],
-    )
-    .unwrap();
+    simple_pk_table(&db, "invisible_headers");
     let pending = db.begin_txn().unwrap();
     db.insert_rows(
         pending,
@@ -846,13 +834,7 @@ fn batched_visibility_cold_page_refills_headers_once() {
     let mut config = test_storage_config(DurabilityMode::Relaxed, false);
     config.buffer_pool_prefetch_pages = 0;
     let db = Database::open_with_config(dir.path(), config).unwrap();
-    db.create_table(
-        "cold_headers",
-        vec![checkpoint_test_pk_column()],
-        vec!["id".into()],
-        vec![],
-    )
-    .unwrap();
+    simple_pk_table(&db, "cold_headers");
     let committed = db.begin_txn().unwrap();
     db.insert_rows(
         committed,
@@ -894,13 +876,7 @@ fn batched_visibility_cold_page_refills_headers_once() {
 fn contiguous_unique_insert_ranges_keep_prepared_lock_snapshots_complete() {
     let dir = tempfile::tempdir().unwrap();
     let db = open_memory_test_db(dir.path());
-    db.create_table(
-        "ranges",
-        vec![checkpoint_test_pk_column()],
-        vec!["id".into()],
-        vec![],
-    )
-    .unwrap();
+    simple_pk_table(&db, "ranges");
     let txn = db.begin_txn().unwrap();
     db.insert_rows(
         txn,
@@ -936,13 +912,7 @@ fn contiguous_unique_insert_ranges_keep_prepared_lock_snapshots_complete() {
 fn typed_integer_column_coercion_matches_canonical_diagnostics() {
     let dir = tempfile::tempdir().unwrap();
     let db = open_memory_test_db(dir.path());
-    db.create_table(
-        "integers",
-        vec![checkpoint_test_pk_column()],
-        vec!["id".into()],
-        vec![],
-    )
-    .unwrap();
+    simple_pk_table(&db, "integers");
     let mut column = db.table("test.integers").unwrap().columns[0].clone();
     let mut values = vec![
         Value::Null,
@@ -1012,13 +982,7 @@ fn typed_integer_column_coercion_matches_canonical_diagnostics() {
 fn typed_text_column_coercion_matches_canonical_charset_and_padding() {
     let dir = tempfile::tempdir().unwrap();
     let db = open_memory_test_db(dir.path());
-    db.create_table(
-        "text_coercion",
-        vec![checkpoint_test_pk_column()],
-        vec!["id".into()],
-        vec![],
-    )
-    .unwrap();
+    simple_pk_table(&db, "text_coercion");
     let mut column = db.table("test.text_coercion").unwrap().columns[0].clone();
     for charset in ["utf8mb4", "utf8mb3", "ascii", "latin1", "binary", "invalid"] {
         column.charset = Some(charset.into());
@@ -1759,13 +1723,7 @@ fn foreground_bulk_ddl_guard_is_nested_and_releases_on_drop() {
 fn catalog_object_header_releases_descriptor_child_capacity() {
     let dir = tempfile::tempdir().unwrap();
     let db = open_memory_test_db(dir.path());
-    db.create_table(
-        "header_capacity",
-        vec![checkpoint_test_pk_column()],
-        vec!["id".into()],
-        vec![],
-    )
-    .unwrap();
+    simple_pk_table(&db, "header_capacity");
     let table = db.table("header_capacity").unwrap();
     let header = CatalogManager::object_header(&table);
     assert_eq!(header.columns.capacity(), 0);
@@ -1780,13 +1738,7 @@ fn catalog_object_header_releases_descriptor_child_capacity() {
 fn catalog_manager_initializes_live_catalog_with_compact_headers() {
     let dir = tempfile::tempdir().unwrap();
     let db = open_relaxed_test_db(dir.path());
-    db.create_table(
-        "lazy_descriptor",
-        vec![checkpoint_test_pk_column()],
-        vec!["id".into()],
-        vec![],
-    )
-    .unwrap();
+    simple_pk_table(&db, "lazy_descriptor");
     let full_catalog = db.catalog_read().unwrap().clone();
     assert_eq!(full_catalog.tables["test.lazy_descriptor"].columns.len(), 1);
     let manager = CatalogManager::new(full_catalog).unwrap();
@@ -1802,13 +1754,7 @@ fn rename_table_uses_name_independent_physical_identity_and_reopens() {
     let physical_path;
     {
         let db = open_relaxed_test_db(dir.path());
-        db.create_table(
-            "rename_old",
-            vec![checkpoint_test_pk_column()],
-            vec!["id".into()],
-            vec![],
-        )
-        .unwrap();
+        simple_pk_table(&db, "rename_old");
         let table_id = db.table("test.rename_old").unwrap().id;
         let before = t_path(dir.path(), "rename_old", table_id, "heap");
         let after = t_path(dir.path(), "rename_new", table_id, "heap");
@@ -1838,30 +1784,8 @@ fn rename_index_preserves_stable_physical_path() {
         vec![],
     )
     .unwrap();
-    db.add_index(
-        "stable_index",
-        IndexSchema {
-            global: None,
-            predicate: None,
-            readable_from_scn: 0,
-            index_id: 0,
-            name: "old_idx".into(),
-            columns: vec!["v".into()],
-            column_prefix_lengths: Vec::new(),
-            column_directions: Vec::new(),
-            key_expressions: Vec::new(),
-            unique: false,
-            primary: false,
-            included_columns: Vec::new(),
-            state: IndexState::Public,
-            index_type: "BTREE".into(),
-            visible: true,
-            comment: String::new(),
-            vector: None,
-            fulltext: None,
-        },
-    )
-    .unwrap();
+    db.add_index("stable_index", test_index("old_idx", &["v"], "BTREE"))
+        .unwrap();
     let before = db.table("stable_index").unwrap();
     let before_id = before
         .indexes
@@ -1933,16 +1857,16 @@ fn value_frequencies_for_assert(frequencies: &[ValueFrequency]) -> Vec<(String, 
         .collect()
 }
 
-fn checkpoint_test_pk_column() -> ColumnDef {
+fn required_column(name: &str, data_type: DataType) -> ColumnDef {
     ColumnDef {
-        name: "id".into(),
-        data_type: DataType::Int,
+        name: name.into(),
+        data_type,
         unsigned: false,
         zerofill: false,
         display_width: None,
         invisible: false,
         nullable: false,
-        primary_key: true,
+        primary_key: false,
         unique: false,
         auto_increment: false,
         default: None,
@@ -1954,14 +1878,60 @@ fn checkpoint_test_pk_column() -> ColumnDef {
     }
 }
 
-fn create_checkpoint_test_table(db: &Database) {
+fn primary_column(name: &str, data_type: DataType) -> ColumnDef {
+    ColumnDef {
+        primary_key: true,
+        ..required_column(name, data_type)
+    }
+}
+
+fn nullable_column(name: &str, data_type: DataType) -> ColumnDef {
+    ColumnDef {
+        nullable: true,
+        ..required_column(name, data_type)
+    }
+}
+
+fn test_index(name: &str, columns: &[&str], kind: &str) -> IndexSchema {
+    IndexSchema {
+        global: None,
+        predicate: None,
+        readable_from_scn: 0,
+        index_id: 0,
+        name: name.into(),
+        columns: columns.iter().map(|column| (*column).into()).collect(),
+        column_prefix_lengths: Vec::new(),
+        column_directions: Vec::new(),
+        key_expressions: Vec::new(),
+        unique: false,
+        primary: false,
+        included_columns: Vec::new(),
+        state: crate::storage::IndexState::Public,
+        index_type: kind.into(),
+        visible: true,
+        comment: String::new(),
+        vector: None,
+        fulltext: None,
+    }
+}
+
+/// Minimal `id INT PRIMARY KEY` table.
+fn simple_pk_table(db: &Database, name: &str) {
     db.create_table(
-        "t",
-        vec![checkpoint_test_pk_column()],
+        name,
+        vec![primary_column("id", DataType::Int)],
         vec!["id".into()],
         vec![],
     )
     .unwrap();
+}
+
+fn checkpoint_test_pk_column() -> ColumnDef {
+    primary_column("id", DataType::Int)
+}
+
+fn create_checkpoint_test_table(db: &Database) {
+    simple_pk_table(db, "t");
 }
 
 fn insert_checkpoint_test_row(db: &Database, id: i64) {
@@ -3209,42 +3179,8 @@ fn secondary_index_rowid_reads_migrated_heap_row() {
     db.create_table(
         "t",
         vec![
-            ColumnDef {
-                name: "id".into(),
-                data_type: DataType::Int,
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: false,
-                primary_key: true,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            },
-            ColumnDef {
-                name: "v".into(),
-                data_type: DataType::VarChar(Some(8000)),
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: true,
-                primary_key: false,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            },
+            primary_column("id", DataType::Int),
+            nullable_column("v", DataType::VarChar(Some(8000))),
         ],
         vec!["id".into()],
         vec![],
@@ -3292,45 +3228,11 @@ fn spatial_index_search_over_persistent_pages() {
     db.create_table(
         "places",
         vec![
-            ColumnDef {
-                name: "id".into(),
-                data_type: DataType::Int,
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: false,
-                primary_key: true,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            },
-            ColumnDef {
-                name: "loc".into(),
-                data_type: DataType::Geometry(
-                    crate::storage::schema::GeometrySubtype::Geometry,
-                    None,
-                ),
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: false,
-                primary_key: false,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            },
+            primary_column("id", DataType::Int),
+            required_column(
+                "loc",
+                DataType::Geometry(crate::storage::schema::GeometrySubtype::Geometry, None),
+            ),
         ],
         vec!["id".into()],
         vec![crate::parser::IndexDef {
@@ -3414,6 +3316,39 @@ fn spatial_index_search_over_persistent_pages() {
     // must still find the pre-delete version through the visibility repair.
     let table = db.table("test.places").unwrap();
     let spatial = table.indexes.iter().find(|i| i.name == "sp").unwrap();
+    // A damaged row must fail maintenance, even if a legitimate empty
+    // geometry in the same column would use the origin sentinel.
+    for invalid in [
+        vec![],
+        vec![Value::Int(1), Value::Null],
+        vec![Value::Int(1), Value::Geometry(vec![0; 4])],
+    ] {
+        assert_eq!(
+            table
+                .spatial_index_key(spatial, &invalid)
+                .unwrap_err()
+                .code(),
+            3037
+        );
+    }
+    let mut unknown = crate::engine::geo::parse_wkt_internal("POINT(1 1)", 0).unwrap();
+    unknown[..4].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(table
+        .spatial_index_key(spatial, &[Value::Int(1), Value::Geometry(unknown)])
+        .unwrap_err()
+        .is(crate::error::catalog::ER_SRS_NOT_FOUND));
+    let key_for = |wkt| {
+        table
+            .spatial_index_key(
+                spatial,
+                &[
+                    Value::Int(1),
+                    Value::Geometry(crate::engine::geo::parse_wkt_internal(wkt, 0).unwrap()),
+                ],
+            )
+            .unwrap()
+    };
+    assert_eq!(key_for("POINT(0 0)"), key_for("GEOMETRYCOLLECTION EMPTY"));
     let old_window = crate::engine::geo::Mbr::new(8.0, 8.0, 8.0, 8.0);
     let reader = db.begin_txn().unwrap();
     let mut cursor = db
@@ -3433,9 +3368,23 @@ fn spatial_index_search_over_persistent_pages() {
         cursor_rows.push(row);
     }
     drop(cursor);
+    // Reject the first allocation, release both guards and allow a
+    // retry on the same snapshot without disturbing the retirement.
+    {
+        use crate::engine::executor::mem_budget::{
+            with_query_budget, with_test_ordinary_storage_pressure, MemBudget,
+        };
+        let budget = std::sync::Arc::new(MemBudget::new(8));
+        let repairs = || db.spatial_visibility_repairs(&table, spatial, old_window, reader);
+        assert!(with_query_budget(budget.clone(), repairs).is_err());
+        assert_eq!(budget.used(), 0);
+        assert!(with_test_ordinary_storage_pressure(repairs).is_err());
+    }
     cursor_rows.extend(
         db.spatial_visibility_repairs(&table, spatial, old_window, reader)
-            .unwrap(),
+            .unwrap()
+            .iter()
+            .copied(),
     );
     assert!(
         cursor_rows.contains(&row_id),
@@ -3493,60 +3442,9 @@ fn char_rows_store_compact_and_read_compact() {
     db.create_table(
         "t",
         vec![
-            ColumnDef {
-                name: "id".into(),
-                data_type: DataType::Int,
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: false,
-                primary_key: true,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            },
-            ColumnDef {
-                name: "c".into(),
-                data_type: DataType::Char(Some(8)),
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: true,
-                primary_key: false,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            },
-            ColumnDef {
-                name: "v".into(),
-                data_type: DataType::Int,
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: true,
-                primary_key: false,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            },
+            primary_column("id", DataType::Int),
+            nullable_column("c", DataType::Char(Some(8))),
+            nullable_column("v", DataType::Int),
         ],
         vec!["id".into()],
         vec![crate::parser::IndexDef {
@@ -3633,42 +3531,8 @@ fn batch_heap_reads_skip_deleted_rows_and_follow_forwarding_rows() {
     db.create_table(
         "t",
         vec![
-            ColumnDef {
-                name: "id".into(),
-                data_type: DataType::Int,
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: false,
-                primary_key: true,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            },
-            ColumnDef {
-                name: "v".into(),
-                data_type: DataType::VarChar(Some(8000)),
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: true,
-                primary_key: false,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            },
+            primary_column("id", DataType::Int),
+            nullable_column("v", DataType::VarChar(Some(8000))),
         ],
         vec!["id".into()],
         vec![],
@@ -3734,42 +3598,8 @@ fn wal_redo_recovers_committed_migrated_heap_row_without_heap_flush() {
     db.create_table(
         "t",
         vec![
-            ColumnDef {
-                name: "id".into(),
-                data_type: DataType::Int,
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: false,
-                primary_key: true,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            },
-            ColumnDef {
-                name: "v".into(),
-                data_type: DataType::VarChar(Some(8000)),
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: true,
-                primary_key: false,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            },
+            primary_column("id", DataType::Int),
+            nullable_column("v", DataType::VarChar(Some(8000))),
         ],
         vec!["id".into()],
         vec![],
@@ -3823,42 +3653,8 @@ fn startup_validation_accepts_persisted_heap_forwarding_stub() {
         db.create_table(
             "t",
             vec![
-                ColumnDef {
-                    name: "id".into(),
-                    data_type: DataType::Int,
-                    unsigned: false,
-                    zerofill: false,
-                    display_width: None,
-                    invisible: false,
-                    nullable: false,
-                    primary_key: true,
-                    unique: false,
-                    auto_increment: false,
-                    default: None,
-                    on_update: None,
-                    checks: Vec::new(),
-                    generated: None,
-                    charset: None,
-                    collation: None,
-                },
-                ColumnDef {
-                    name: "v".into(),
-                    data_type: DataType::VarChar(Some(8000)),
-                    unsigned: false,
-                    zerofill: false,
-                    display_width: None,
-                    invisible: false,
-                    nullable: true,
-                    primary_key: false,
-                    unique: false,
-                    auto_increment: false,
-                    default: None,
-                    on_update: None,
-                    checks: Vec::new(),
-                    generated: None,
-                    charset: None,
-                    collation: None,
-                },
+                primary_column("id", DataType::Int),
+                nullable_column("v", DataType::VarChar(Some(8000))),
             ],
             vec!["id".into()],
             vec![],
@@ -3924,24 +3720,7 @@ fn catalog_survives_reopen() {
         let db = open_relaxed_test_db(dir.path());
         db.create_table(
             "t",
-            vec![ColumnDef {
-                name: "id".into(),
-                data_type: DataType::BigInt,
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: false,
-                primary_key: true,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            }],
+            vec![primary_column("id", DataType::BigInt)],
             vec!["id".into()],
             vec![],
         )
@@ -3983,24 +3762,7 @@ fn concurrent_create_table_flushes_catalog_safely() {
             barrier.wait();
             db.create_table(
                 &format!("t{i}"),
-                vec![ColumnDef {
-                    name: "id".into(),
-                    data_type: DataType::Int,
-                    unsigned: false,
-                    zerofill: false,
-                    display_width: None,
-                    invisible: false,
-                    nullable: false,
-                    primary_key: true,
-                    unique: false,
-                    auto_increment: false,
-                    default: None,
-                    on_update: None,
-                    checks: Vec::new(),
-                    generated: None,
-                    charset: None,
-                    collation: None,
-                }],
+                vec![primary_column("id", DataType::Int)],
                 vec!["id".into()],
                 vec![],
             )
@@ -4152,42 +3914,8 @@ fn add_index_bulk_builds_large_table_without_dirty_index_cache() {
     db.create_table(
         "t",
         vec![
-            ColumnDef {
-                name: "id".into(),
-                data_type: DataType::Int,
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: false,
-                primary_key: true,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            },
-            ColumnDef {
-                name: "v".into(),
-                data_type: DataType::Int,
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: false,
-                primary_key: false,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            },
+            primary_column("id", DataType::Int),
+            required_column("v", DataType::Int),
         ],
         vec!["id".into()],
         vec![],
@@ -4207,30 +3935,8 @@ fn add_index_bulk_builds_large_table_without_dirty_index_cache() {
     db.flush_dirty_data().unwrap();
 
     let before = db.storage_status();
-    db.add_index(
-        "test.t",
-        IndexSchema {
-            global: None,
-            predicate: None,
-            readable_from_scn: 0,
-            index_id: 0,
-            name: "v_idx".into(),
-            columns: vec!["v".into()],
-            column_prefix_lengths: Vec::new(),
-            column_directions: Vec::new(),
-            key_expressions: Vec::new(),
-            unique: false,
-            primary: false,
-            included_columns: Vec::new(),
-            state: crate::storage::IndexState::Public,
-            index_type: "BTREE".to_string(),
-            visible: true,
-            comment: String::new(),
-            vector: None,
-            fulltext: None,
-        },
-    )
-    .unwrap();
+    db.add_index("test.t", test_index("v_idx", &["v"], "BTREE"))
+        .unwrap();
     let after = db.storage_status();
 
     let table = db.table("test.t").unwrap();
@@ -4286,42 +3992,8 @@ fn fulltext_backfill_builds_inverted_index() {
     db.create_table(
         "docs",
         vec![
-            ColumnDef {
-                name: "id".into(),
-                data_type: DataType::Int,
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: false,
-                primary_key: true,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            },
-            ColumnDef {
-                name: "body".into(),
-                data_type: DataType::VarChar(Some(255)),
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: true,
-                primary_key: false,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            },
+            primary_column("id", DataType::Int),
+            nullable_column("body", DataType::VarChar(Some(255))),
         ],
         vec!["id".into()],
         vec![],
@@ -4341,30 +4013,8 @@ fn fulltext_backfill_builds_inverted_index() {
     db.flush_dirty_data().unwrap();
 
     // FULLTEXT backfill tokenizes each row and inserts multiple (token,row_id) postings.
-    db.add_index(
-        "test.docs",
-        IndexSchema {
-            global: None,
-            predicate: None,
-            readable_from_scn: 0,
-            index_id: 0,
-            name: "ft".into(),
-            columns: vec!["body".into()],
-            column_prefix_lengths: Vec::new(),
-            column_directions: Vec::new(),
-            key_expressions: Vec::new(),
-            unique: false,
-            primary: false,
-            included_columns: Vec::new(),
-            state: crate::storage::IndexState::Public,
-            index_type: "FULLTEXT".to_string(),
-            visible: true,
-            comment: String::new(),
-            vector: None,
-            fulltext: None,
-        },
-    )
-    .unwrap();
+    db.add_index("test.docs", test_index("ft", &["body"], "FULLTEXT"))
+        .unwrap();
 
     let table = db.table("test.docs").unwrap();
     let index = table.indexes.iter().find(|i| i.name == "ft").unwrap();
@@ -4399,72 +4049,16 @@ fn fulltext_insert_delete_maintains_inverted_index() {
     db.create_table(
         "docs",
         vec![
-            ColumnDef {
-                name: "id".into(),
-                data_type: DataType::Int,
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: false,
-                primary_key: true,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            },
-            ColumnDef {
-                name: "body".into(),
-                data_type: DataType::VarChar(Some(255)),
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: true,
-                primary_key: false,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            },
+            primary_column("id", DataType::Int),
+            nullable_column("body", DataType::VarChar(Some(255))),
         ],
         vec!["id".into()],
         vec![],
     )
     .unwrap();
     // Create an empty FULLTEXT index, then INSERT to test incremental DML maintenance rather than backfill.
-    db.add_index(
-        "test.docs",
-        IndexSchema {
-            global: None,
-            predicate: None,
-            readable_from_scn: 0,
-            index_id: 0,
-            name: "ft".into(),
-            columns: vec!["body".into()],
-            column_prefix_lengths: Vec::new(),
-            column_directions: Vec::new(),
-            key_expressions: Vec::new(),
-            unique: false,
-            primary: false,
-            included_columns: Vec::new(),
-            state: crate::storage::IndexState::Public,
-            index_type: "FULLTEXT".to_string(),
-            visible: true,
-            comment: String::new(),
-            vector: None,
-            fulltext: None,
-        },
-    )
-    .unwrap();
+    db.add_index("test.docs", test_index("ft", &["body"], "FULLTEXT"))
+        .unwrap();
 
     let txn = db.begin_txn().unwrap();
     db.insert_rows(
@@ -4526,71 +4120,15 @@ fn fulltext_postings_carry_payload_stats() {
     db.create_table(
         "docs",
         vec![
-            ColumnDef {
-                name: "id".into(),
-                data_type: DataType::Int,
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: false,
-                primary_key: true,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            },
-            ColumnDef {
-                name: "body".into(),
-                data_type: DataType::VarChar(Some(255)),
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: true,
-                primary_key: false,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            },
+            primary_column("id", DataType::Int),
+            nullable_column("body", DataType::VarChar(Some(255))),
         ],
         vec!["id".into()],
         vec![],
     )
     .unwrap();
-    db.add_index(
-        "test.docs",
-        IndexSchema {
-            global: None,
-            predicate: None,
-            readable_from_scn: 0,
-            index_id: 0,
-            name: "ft".into(),
-            columns: vec!["body".into()],
-            column_prefix_lengths: Vec::new(),
-            column_directions: Vec::new(),
-            key_expressions: Vec::new(),
-            unique: false,
-            primary: false,
-            included_columns: Vec::new(),
-            state: crate::storage::IndexState::Public,
-            index_type: "FULLTEXT".to_string(),
-            visible: true,
-            comment: String::new(),
-            vector: None,
-            fulltext: None,
-        },
-    )
-    .unwrap();
+    db.add_index("test.docs", test_index("ft", &["body"], "FULLTEXT"))
+        .unwrap();
 
     let txn = db.begin_txn().unwrap();
     db.insert_rows(
@@ -4686,32 +4224,14 @@ fn index_entry_external_sort_spills_and_merges_unique_entries() {
 fn batched_add_index_encoded_keys_keep_lookup_semantics() {
     let dir = tempfile::tempdir().unwrap();
     let db = Arc::new(open_relaxed_test_db(dir.path()));
-    let column = |name: &str, data_type: DataType, primary_key: bool| ColumnDef {
-        name: name.into(),
-        data_type,
-        unsigned: false,
-        zerofill: false,
-        display_width: None,
-        invisible: false,
-        nullable: false,
-        primary_key,
-        unique: false,
-        auto_increment: false,
-        default: None,
-        on_update: None,
-        checks: Vec::new(),
-        generated: None,
-        charset: None,
-        collation: None,
-    };
     db.create_table(
         "t",
         vec![
-            column("id", DataType::Int, true),
-            column("a", DataType::Int, false),
-            column("b", DataType::Int, false),
-            column("d", DataType::Date, false),
-            column("payload", DataType::VarChar(Some(255)), false),
+            primary_column("id", DataType::Int),
+            required_column("a", DataType::Int),
+            required_column("b", DataType::Int),
+            required_column("d", DataType::Date),
+            required_column("payload", DataType::VarChar(Some(255))),
         ],
         vec!["id".into()],
         vec![],
@@ -4753,32 +4273,12 @@ fn batched_add_index_encoded_keys_keep_lookup_semantics() {
         row_count as usize
     );
 
-    let index = |name: &str, columns: &[&str]| IndexSchema {
-        global: None,
-        predicate: None,
-        readable_from_scn: 0,
-        index_id: 0,
-        name: name.into(),
-        columns: columns.iter().map(|column| (*column).into()).collect(),
-        column_prefix_lengths: Vec::new(),
-        column_directions: Vec::new(),
-        key_expressions: Vec::new(),
-        unique: false,
-        primary: false,
-        included_columns: Vec::new(),
-        state: crate::storage::IndexState::Public,
-        index_type: "BTREE".into(),
-        visible: true,
-        comment: String::new(),
-        vector: None,
-        fulltext: None,
-    };
     db.add_indexes(
         "test.t",
         vec![
-            index("a_idx", &["a"]),
-            index("ab_idx", &["a", "b"]),
-            index("d_idx", &["d"]),
+            test_index("a_idx", &["a"], "BTREE"),
+            test_index("ab_idx", &["a", "b"], "BTREE"),
+            test_index("d_idx", &["d"], "BTREE"),
         ],
     )
     .unwrap();
@@ -4819,42 +4319,8 @@ fn offline_add_index_respects_existing_table_ix_lock() {
     db.create_table(
         "t",
         vec![
-            ColumnDef {
-                name: "id".into(),
-                data_type: DataType::Int,
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: false,
-                primary_key: true,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            },
-            ColumnDef {
-                name: "v".into(),
-                data_type: DataType::Int,
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: false,
-                primary_key: false,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            },
+            primary_column("id", DataType::Int),
+            required_column("v", DataType::Int),
         ],
         vec!["id".into()],
         vec![],
@@ -4866,29 +4332,7 @@ fn offline_add_index_respects_existing_table_ix_lock() {
         .unwrap();
 
     let err = db
-        .add_index(
-            "test.t",
-            IndexSchema {
-                global: None,
-                predicate: None,
-                readable_from_scn: 0,
-                index_id: 0,
-                name: "v_idx".into(),
-                columns: vec!["v".into()],
-                column_prefix_lengths: Vec::new(),
-                column_directions: Vec::new(),
-                key_expressions: Vec::new(),
-                unique: false,
-                primary: false,
-                included_columns: Vec::new(),
-                state: crate::storage::IndexState::Public,
-                index_type: "BTREE".to_string(),
-                visible: true,
-                comment: String::new(),
-                vector: None,
-                fulltext: None,
-            },
-        )
+        .add_index("test.t", test_index("v_idx", &["v"], "BTREE"))
         .unwrap_err();
     assert_eq!(err.code(), 1205);
 
@@ -4906,42 +4350,8 @@ fn add_primary_key_on_empty_table_persists_rebuilt_index_meta() {
         db.create_table(
             "t",
             vec![
-                ColumnDef {
-                    name: "id".into(),
-                    data_type: DataType::Int,
-                    unsigned: false,
-                    zerofill: false,
-                    display_width: None,
-                    invisible: false,
-                    nullable: false,
-                    primary_key: false,
-                    unique: false,
-                    auto_increment: false,
-                    default: None,
-                    on_update: None,
-                    checks: Vec::new(),
-                    generated: None,
-                    charset: None,
-                    collation: None,
-                },
-                ColumnDef {
-                    name: "v".into(),
-                    data_type: DataType::Int,
-                    unsigned: false,
-                    zerofill: false,
-                    display_width: None,
-                    invisible: false,
-                    nullable: false,
-                    primary_key: false,
-                    unique: false,
-                    auto_increment: false,
-                    default: None,
-                    on_update: None,
-                    checks: Vec::new(),
-                    generated: None,
-                    charset: None,
-                    collation: None,
-                },
+                required_column("id", DataType::Int),
+                required_column("v", DataType::Int),
             ],
             vec![],
             vec![],
@@ -4951,24 +4361,9 @@ fn add_primary_key_on_empty_table_persists_rebuilt_index_meta() {
         db.add_index(
             "test.t",
             IndexSchema {
-                global: None,
-                predicate: None,
-                readable_from_scn: 0,
-                index_id: 0,
-                name: "PRIMARY".into(),
-                columns: vec!["id".into()],
-                column_prefix_lengths: Vec::new(),
-                column_directions: Vec::new(),
-                key_expressions: Vec::new(),
                 unique: true,
                 primary: true,
-                included_columns: Vec::new(),
-                state: crate::storage::IndexState::Public,
-                index_type: "BTREE".to_string(),
-                visible: true,
-                comment: String::new(),
-                vector: None,
-                fulltext: None,
+                ..test_index("PRIMARY", &["id"], "BTREE")
             },
         )
         .unwrap();
@@ -5011,42 +4406,8 @@ fn analyze_table_stats_survive_reopen() {
         db.create_table(
             "t",
             vec![
-                ColumnDef {
-                    name: "id".into(),
-                    data_type: DataType::Int,
-                    unsigned: false,
-                    zerofill: false,
-                    display_width: None,
-                    invisible: false,
-                    nullable: false,
-                    primary_key: true,
-                    unique: false,
-                    auto_increment: false,
-                    default: None,
-                    on_update: None,
-                    checks: Vec::new(),
-                    generated: None,
-                    charset: None,
-                    collation: None,
-                },
-                ColumnDef {
-                    name: "v".into(),
-                    data_type: DataType::Int,
-                    unsigned: false,
-                    zerofill: false,
-                    display_width: None,
-                    invisible: false,
-                    nullable: true,
-                    primary_key: false,
-                    unique: false,
-                    auto_increment: false,
-                    default: None,
-                    on_update: None,
-                    checks: Vec::new(),
-                    generated: None,
-                    charset: None,
-                    collation: None,
-                },
+                primary_column("id", DataType::Int),
+                nullable_column("v", DataType::Int),
             ],
             vec!["id".into()],
             vec![],
@@ -5087,22 +4448,8 @@ fn wide_table_stats_survive_reopen_as_independent_objects() {
         let db = open_relaxed_test_db(dir.path());
         let columns = (0..COLUMN_COUNT)
             .map(|index| ColumnDef {
-                name: format!("c{index}"),
-                data_type: DataType::Int,
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: false,
                 primary_key: index == 0,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
+                ..required_column(&format!("c{index}"), DataType::Int)
             })
             .collect();
         db.create_table("wide_stats", columns, vec!["c0".into()], vec![])
@@ -5151,60 +4498,9 @@ fn analyze_table_keeps_small_table_stats_exact() {
     db.create_table(
         "t",
         vec![
-            ColumnDef {
-                name: "id".into(),
-                data_type: DataType::Int,
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: false,
-                primary_key: true,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            },
-            ColumnDef {
-                name: "v".into(),
-                data_type: DataType::Int,
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: true,
-                primary_key: false,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            },
-            ColumnDef {
-                name: "w".into(),
-                data_type: DataType::Int,
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: true,
-                primary_key: false,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            },
+            primary_column("id", DataType::Int),
+            nullable_column("v", DataType::Int),
+            nullable_column("w", DataType::Int),
         ],
         vec!["id".into()],
         vec![crate::parser::IndexDef {
@@ -5268,42 +4564,8 @@ fn drop_index_removes_index_stats_without_refreshing_table_stats() {
     db.create_table(
         "t",
         vec![
-            ColumnDef {
-                name: "id".into(),
-                data_type: DataType::Int,
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: false,
-                primary_key: true,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            },
-            ColumnDef {
-                name: "v".into(),
-                data_type: DataType::Int,
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: true,
-                primary_key: false,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            },
+            primary_column("id", DataType::Int),
+            nullable_column("v", DataType::Int),
         ],
         vec!["id".into()],
         vec![crate::parser::IndexDef {
@@ -5368,42 +4630,8 @@ fn analyze_table_large_high_cardinality_stats_are_bounded_and_stable() {
     db.create_table(
         "t",
         vec![
-            ColumnDef {
-                name: "id".into(),
-                data_type: DataType::Int,
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: false,
-                primary_key: true,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            },
-            ColumnDef {
-                name: "v".into(),
-                data_type: DataType::Int,
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: false,
-                primary_key: false,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            },
+            primary_column("id", DataType::Int),
+            required_column("v", DataType::Int),
         ],
         vec!["id".into()],
         vec![crate::parser::IndexDef {
@@ -5459,42 +4687,8 @@ fn analyze_table_large_skew_keeps_heavy_value_in_top_values() {
     db.create_table(
         "t",
         vec![
-            ColumnDef {
-                name: "id".into(),
-                data_type: DataType::Int,
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: false,
-                primary_key: true,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            },
-            ColumnDef {
-                name: "v".into(),
-                data_type: DataType::Int,
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: false,
-                primary_key: false,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            },
+            primary_column("id", DataType::Int),
+            required_column("v", DataType::Int),
         ],
         vec!["id".into()],
         vec![],
@@ -5528,60 +4722,9 @@ fn analyze_table_sampled_pages_estimate_stats_for_large_tables() {
     db.create_table(
         "t",
         vec![
-            ColumnDef {
-                name: "id".into(),
-                data_type: DataType::Int,
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: false,
-                primary_key: true,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            },
-            ColumnDef {
-                name: "v".into(),
-                data_type: DataType::Int,
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: true,
-                primary_key: false,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            },
-            ColumnDef {
-                name: "pad".into(),
-                data_type: DataType::VarChar(Some(1024)),
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: false,
-                primary_key: false,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            },
+            primary_column("id", DataType::Int),
+            nullable_column("v", DataType::Int),
+            required_column("pad", DataType::VarChar(Some(1024))),
         ],
         vec!["id".into()],
         vec![crate::parser::IndexDef {
@@ -5677,30 +4820,7 @@ fn analyze_table_sampled_pages_estimate_stats_for_large_tables() {
 fn table_row_count_stale_fallback_counts_without_analyze() {
     let dir = tempfile::tempdir().unwrap();
     let db = open_memory_test_db(dir.path());
-    db.create_table(
-        "t",
-        vec![ColumnDef {
-            name: "id".into(),
-            data_type: DataType::Int,
-            unsigned: false,
-            zerofill: false,
-            display_width: None,
-            invisible: false,
-            nullable: false,
-            primary_key: true,
-            unique: false,
-            auto_increment: false,
-            default: None,
-            on_update: None,
-            checks: Vec::new(),
-            generated: None,
-            charset: None,
-            collation: None,
-        }],
-        vec!["id".into()],
-        vec![],
-    )
-    .unwrap();
+    simple_pk_table(&db, "t");
     let txn = db.begin_txn().unwrap();
     db.insert_rows(
         txn,
@@ -5722,30 +4842,7 @@ fn wal_redo_recovers_committed_heap_and_catalog_files() {
     let dir = tempfile::tempdir().unwrap();
     let table_id = {
         let db = open_relaxed_test_db(dir.path());
-        db.create_table(
-            "t",
-            vec![ColumnDef {
-                name: "id".into(),
-                data_type: DataType::Int,
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: false,
-                primary_key: true,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            }],
-            vec!["id".into()],
-            vec![],
-        )
-        .unwrap();
+        simple_pk_table(&db, "t");
         let txn = db.begin_txn().unwrap();
         db.insert_rows(txn, "test.t", vec![vec![Value::Int(1)]])
             .unwrap();
@@ -5775,42 +4872,8 @@ fn drop_table_file_delete_wal_does_not_copy_table_bytes() {
     db.create_table(
         "t",
         vec![
-            ColumnDef {
-                name: "id".into(),
-                data_type: DataType::Int,
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: false,
-                primary_key: true,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            },
-            ColumnDef {
-                name: "payload".into(),
-                data_type: DataType::VarChar(Some(1024)),
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: false,
-                primary_key: false,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            },
+            primary_column("id", DataType::Int),
+            required_column("payload", DataType::VarChar(Some(1024))),
         ],
         vec!["id".into()],
         vec![],
@@ -5856,30 +4919,7 @@ fn dropped_table_stays_dropped_after_recovery() {
     {
         let db = Database::open_with_durability(dir.path(), DurabilityMode::Strict).unwrap();
         db.set_recyclebin_variable("wb_recyclebin", 0).unwrap();
-        db.create_table(
-            "t",
-            vec![ColumnDef {
-                name: "id".into(),
-                data_type: DataType::Int,
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: false,
-                primary_key: true,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            }],
-            vec!["id".into()],
-            vec![],
-        )
-        .unwrap();
+        simple_pk_table(&db, "t");
         let txn = db.begin_txn().unwrap();
         db.insert_rows(txn, "test.t", vec![vec![Value::Int(1)]])
             .unwrap();
@@ -5895,34 +4935,6 @@ fn dropped_table_stays_dropped_after_recovery() {
     // flushes; the DROP's FileDelete must evict that handle so the file stays
     // gone (else an orphan `.idx` leaks after every crash-after-drop).
     assert!(!t_index_path(dir.path(), "t", 1, "PRIMARY", "idx").exists());
-}
-
-/// Minimal `id INT PRIMARY KEY` table for the DROP recovery tests.
-fn simple_pk_table(db: &Database, name: &str) {
-    db.create_table(
-        name,
-        vec![ColumnDef {
-            name: "id".into(),
-            data_type: DataType::Int,
-            unsigned: false,
-            zerofill: false,
-            display_width: None,
-            invisible: false,
-            nullable: false,
-            primary_key: true,
-            unique: false,
-            auto_increment: false,
-            default: None,
-            on_update: None,
-            checks: Vec::new(),
-            generated: None,
-            charset: None,
-            collation: None,
-        }],
-        vec!["id".into()],
-        vec![],
-    )
-    .unwrap();
 }
 
 /// B1 forward-recovery: a DROP that committed the catalog change but crashed
@@ -6213,30 +5225,7 @@ fn alter_copy_generation_intent_rolls_forward_committed_swap_on_restart() {
 fn committed_rows_recover_from_wal_without_heap_flush() {
     let dir = tempfile::tempdir().unwrap();
     let db = open_relaxed_test_db(dir.path());
-    db.create_table(
-        "t",
-        vec![ColumnDef {
-            name: "id".into(),
-            data_type: DataType::Int,
-            unsigned: false,
-            zerofill: false,
-            display_width: None,
-            invisible: false,
-            nullable: false,
-            primary_key: true,
-            unique: false,
-            auto_increment: false,
-            default: None,
-            on_update: None,
-            checks: Vec::new(),
-            generated: None,
-            charset: None,
-            collation: None,
-        }],
-        vec!["id".into()],
-        vec![],
-    )
-    .unwrap();
+    simple_pk_table(&db, "t");
     let txn = db.begin_txn().unwrap();
     db.insert_rows(txn, "test.t", vec![vec![Value::Int(1)]])
         .unwrap();
@@ -6302,30 +5291,7 @@ fn empty_index_root_recovers_from_wal_without_any_page_flush() {
 fn checkpoint_end_explicit_redo_lsn_recovers_pre_begin_commit() {
     let dir = tempfile::tempdir().unwrap();
     let db = open_relaxed_test_db(dir.path());
-    db.create_table(
-        "t",
-        vec![ColumnDef {
-            name: "id".into(),
-            data_type: DataType::Int,
-            unsigned: false,
-            zerofill: false,
-            display_width: None,
-            invisible: false,
-            nullable: false,
-            primary_key: true,
-            unique: false,
-            auto_increment: false,
-            default: None,
-            on_update: None,
-            checks: Vec::new(),
-            generated: None,
-            charset: None,
-            collation: None,
-        }],
-        vec!["id".into()],
-        vec![],
-    )
-    .unwrap();
+    simple_pk_table(&db, "t");
 
     // Establish the durable catalog/empty-heap baseline before the
     // transaction under test. Without this, `mem::forget` below races the
@@ -6384,32 +5350,13 @@ fn checkpoint_end_explicit_redo_lsn_recovers_pre_begin_commit() {
 /// non-racy invariant: the collapsed state itself is recoverable.)
 #[test]
 fn clean_checkpoint_wal_collapse_recovers_on_reopen() {
-    let id_col = || ColumnDef {
-        name: "id".into(),
-        data_type: DataType::Int,
-        unsigned: false,
-        zerofill: false,
-        display_width: None,
-        invisible: false,
-        nullable: false,
-        primary_key: true,
-        unique: false,
-        auto_increment: false,
-        default: None,
-        on_update: None,
-        checks: Vec::new(),
-        generated: None,
-        charset: None,
-        collation: None,
-    };
     let dir = tempfile::tempdir().unwrap();
     let mut config = test_storage_config(DurabilityMode::Strict, true);
     // Tiny segments make a small deterministic fixture rotate real sealed WAL
     // segments; the collapse semantics do not depend on thousands of commits.
     config.wal_segment_bytes = 4 * 1024;
     let db = Database::open_with_config(dir.path(), config.clone()).unwrap();
-    db.create_table("t", vec![id_col()], vec!["id".into()], vec![])
-        .unwrap();
+    simple_pk_table(&db, "t");
     const ROWS: i64 = 256;
     for i in 0..ROWS {
         let txn = db.begin_txn().unwrap();
@@ -6476,42 +5423,8 @@ fn buffer_pool_capacity_evicts_heap_pages_and_reports_stats() {
     db.create_table(
         "t",
         vec![
-            ColumnDef {
-                name: "id".into(),
-                data_type: DataType::Int,
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: false,
-                primary_key: true,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            },
-            ColumnDef {
-                name: "pad".into(),
-                data_type: DataType::VarChar(Some(8000)),
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: false,
-                primary_key: false,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            },
+            primary_column("id", DataType::Int),
+            required_column("pad", DataType::VarChar(Some(8000))),
         ],
         vec!["id".into()],
         vec![],
@@ -8286,24 +7199,7 @@ fn buffer_pool_reports_heap_cache_hits_and_misses() {
         let db = Database::open_with_durability(dir.path(), DurabilityMode::Strict).unwrap();
         db.create_table(
             "t",
-            vec![ColumnDef {
-                name: "id".into(),
-                data_type: DataType::Int,
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: false,
-                primary_key: false,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            }],
+            vec![required_column("id", DataType::Int)],
             vec![],
             vec![],
         )
@@ -8364,24 +7260,7 @@ fn repeated_small_sql_scan_promotes_pages_and_reports_status() {
         let db = Database::open_with_durability(dir.path(), DurabilityMode::Strict).unwrap();
         db.create_table(
             "small_scan_t",
-            vec![ColumnDef {
-                name: "id".into(),
-                data_type: DataType::Int,
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: false,
-                primary_key: false,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            }],
+            vec![required_column("id", DataType::Int)],
             vec![],
             vec![],
         )
@@ -8439,24 +7318,7 @@ fn buffer_pool_concurrent_cold_miss_reads_page_once() {
         let db = Database::open_with_durability(dir.path(), DurabilityMode::Strict).unwrap();
         db.create_table(
             "t",
-            vec![ColumnDef {
-                name: "id".into(),
-                data_type: DataType::Int,
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: false,
-                primary_key: false,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            }],
+            vec![required_column("id", DataType::Int)],
             vec![],
             vec![],
         )
@@ -8601,42 +7463,8 @@ fn buffer_pool_scan_prefetches_without_point_lookup_prefetch() {
         db.create_table(
             "t",
             vec![
-                ColumnDef {
-                    name: "id".into(),
-                    data_type: DataType::Int,
-                    unsigned: false,
-                    zerofill: false,
-                    display_width: None,
-                    invisible: false,
-                    nullable: false,
-                    primary_key: true,
-                    unique: false,
-                    auto_increment: false,
-                    default: None,
-                    on_update: None,
-                    checks: Vec::new(),
-                    generated: None,
-                    charset: None,
-                    collation: None,
-                },
-                ColumnDef {
-                    name: "pad".into(),
-                    data_type: DataType::VarChar(Some(8000)),
-                    unsigned: false,
-                    zerofill: false,
-                    display_width: None,
-                    invisible: false,
-                    nullable: false,
-                    primary_key: false,
-                    unique: false,
-                    auto_increment: false,
-                    default: None,
-                    on_update: None,
-                    checks: Vec::new(),
-                    generated: None,
-                    charset: None,
-                    collation: None,
-                },
+                primary_column("id", DataType::Int),
+                required_column("pad", DataType::VarChar(Some(8000))),
             ],
             vec!["id".into()],
             vec![],
@@ -8684,22 +7512,8 @@ fn buffer_pool_scan_prefetches_without_point_lookup_prefetch() {
 
 fn lob_col(name: &str, data_type: DataType, primary_key: bool) -> ColumnDef {
     ColumnDef {
-        name: name.into(),
-        data_type,
-        unsigned: false,
-        zerofill: false,
-        display_width: None,
-        invisible: false,
-        nullable: true,
         primary_key,
-        unique: false,
-        auto_increment: false,
-        default: None,
-        on_update: None,
-        checks: Vec::new(),
-        generated: None,
-        charset: None,
-        collation: None,
+        ..nullable_column(name, data_type)
     }
 }
 
@@ -9207,13 +8021,7 @@ fn post_durable_temporal_failure_finishes_commit_then_fail_stops() {
     let mut config = test_storage_config(DurabilityMode::Strict, true);
     config.undo_retention = Duration::from_secs(60);
     let db = Database::open_with_config(dir.path(), config.clone()).unwrap();
-    db.create_table(
-        "t",
-        vec![checkpoint_test_pk_column()],
-        vec!["id".into()],
-        vec![],
-    )
-    .unwrap();
+    simple_pk_table(&db, "t");
 
     let writer = db.begin_txn().unwrap();
     db.insert_rows(writer, "test.t", vec![vec![Value::Int(7)]])
@@ -9491,24 +8299,7 @@ fn buffer_pool_resize_fails_when_all_cached_pages_remain_pinned() {
     for table in ["t1", "t2"] {
         db.create_table(
             table,
-            vec![ColumnDef {
-                name: "id".into(),
-                data_type: DataType::Int,
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: false,
-                primary_key: false,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            }],
+            vec![required_column("id", DataType::Int)],
             vec![],
             vec![],
         )
@@ -9629,24 +8420,7 @@ fn buffer_pool_eviction_skips_temporarily_pinned_lru_page() {
     for table in ["t1", "t2"] {
         db.create_table(
             table,
-            vec![ColumnDef {
-                name: "id".into(),
-                data_type: DataType::Int,
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: false,
-                primary_key: false,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            }],
+            vec![required_column("id", DataType::Int)],
             vec![],
             vec![],
         )
@@ -9688,24 +8462,7 @@ fn buffer_pool_eviction_waits_for_temporarily_pinned_pages() {
     for table in ["t1", "t2"] {
         db.create_table(
             table,
-            vec![ColumnDef {
-                name: "id".into(),
-                data_type: DataType::Int,
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: false,
-                primary_key: false,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            }],
+            vec![required_column("id", DataType::Int)],
             vec![],
             vec![],
         )
@@ -9765,30 +8522,7 @@ fn wal_undo_rolls_back_uncommitted_flushed_heap_page() {
     let dir = tempfile::tempdir().unwrap();
     {
         let db = open_relaxed_test_db(dir.path());
-        db.create_table(
-            "t",
-            vec![ColumnDef {
-                name: "id".into(),
-                data_type: DataType::Int,
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: false,
-                primary_key: true,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            }],
-            vec!["id".into()],
-            vec![],
-        )
-        .unwrap();
+        simple_pk_table(&db, "t");
         let txn = db.begin_txn().unwrap();
         db.insert_rows(txn, "test.t", vec![vec![Value::Int(1)]])
             .unwrap();
@@ -9822,30 +8556,7 @@ fn run_interleaved_loser_insert_recovery(plan: &[(i64, bool)], expected_survivin
     let dir = tempfile::tempdir().unwrap();
     {
         let db = Database::open_with_durability(dir.path(), DurabilityMode::Strict).unwrap();
-        db.create_table(
-            "t",
-            vec![ColumnDef {
-                name: "id".into(),
-                data_type: DataType::Int,
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: false,
-                primary_key: true,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            }],
-            vec!["id".into()],
-            vec![],
-        )
-        .unwrap();
+        simple_pk_table(&db, "t");
         for &(id, commit) in plan {
             let t = db.begin_txn().unwrap();
             db.insert_rows(t, "test.t", vec![vec![Value::Int(id)]])
@@ -9936,27 +8647,12 @@ fn txn_wal_buffer_follows_transaction_across_worker_threads() {
     std::env::set_var("WB_WAL_TXN_BUFFER", "1");
     let dir = tempfile::tempdir().unwrap();
     let db = Arc::new(open_relaxed_test_db(dir.path()));
-    let int_col = |name: &str, pk: bool| ColumnDef {
-        name: name.into(),
-        data_type: DataType::Int,
-        unsigned: false,
-        zerofill: false,
-        display_width: None,
-        invisible: false,
-        nullable: false,
-        primary_key: pk,
-        unique: false,
-        auto_increment: false,
-        default: None,
-        on_update: None,
-        checks: Vec::new(),
-        generated: None,
-        charset: None,
-        collation: None,
-    };
     db.create_table(
         "t",
-        vec![int_col("id", true), int_col("v", false)],
+        vec![
+            primary_column("id", DataType::Int),
+            required_column("v", DataType::Int),
+        ],
         vec!["id".into()],
         vec![],
     )
@@ -10027,27 +8723,12 @@ fn btree_release_failed_txn_wal_flush_logs_diagnostic_and_requires_recovery() {
     std::env::set_var("WB_WAL_TXN_BUFFER", "1");
     let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
     let db = open_relaxed_test_db(dir.path());
-    let column = |name: &str, primary_key: bool| ColumnDef {
-        name: name.into(),
-        data_type: DataType::Int,
-        unsigned: false,
-        zerofill: false,
-        display_width: None,
-        invisible: false,
-        nullable: false,
-        primary_key,
-        unique: false,
-        auto_increment: false,
-        default: None,
-        on_update: None,
-        checks: Vec::new(),
-        generated: None,
-        charset: None,
-        collation: None,
-    };
     db.create_table(
         "wal_failure",
-        vec![column("id", true), column("v", false)],
+        vec![
+            primary_column("id", DataType::Int),
+            required_column("v", DataType::Int),
+        ],
         vec!["id".into()],
         vec![],
     )
@@ -10877,29 +9558,14 @@ fn txn_buffering_loser_update_rolled_back_on_crash() {
     // feature's OnceLock before the first Database call below.
     std::env::set_var("WB_WAL_TXN_BUFFER", "1");
     let dir = tempfile::tempdir().unwrap();
-    let int_col = |name: &str, pk: bool| ColumnDef {
-        name: name.into(),
-        data_type: DataType::Int,
-        unsigned: false,
-        zerofill: false,
-        display_width: None,
-        invisible: false,
-        nullable: false,
-        primary_key: pk,
-        unique: false,
-        auto_increment: false,
-        default: None,
-        on_update: None,
-        checks: Vec::new(),
-        generated: None,
-        charset: None,
-        collation: None,
-    };
     {
         let db = Database::open_with_durability(dir.path(), DurabilityMode::Strict).unwrap();
         db.create_table(
             "t",
-            vec![int_col("id", true), int_col("v", false)],
+            vec![
+                primary_column("id", DataType::Int),
+                required_column("v", DataType::Int),
+            ],
             vec!["id".into()],
             vec![],
         )
@@ -10995,24 +9661,6 @@ fn txn_buffering_loser_update_rolled_back_on_crash() {
 fn fuzzy_checkpoint_redo_floor_advances_past_hot_txn_buffered_page() {
     std::env::set_var("WB_WAL_TXN_BUFFER", "1");
     let dir = tempfile::tempdir().unwrap();
-    let int_col = |name: &str, pk: bool| ColumnDef {
-        name: name.into(),
-        data_type: DataType::Int,
-        unsigned: false,
-        zerofill: false,
-        display_width: None,
-        invisible: false,
-        nullable: false,
-        primary_key: pk,
-        unique: false,
-        auto_increment: false,
-        default: None,
-        on_update: None,
-        checks: Vec::new(),
-        generated: None,
-        charset: None,
-        collation: None,
-    };
     const ROWS: i64 = 8;
     const ROUNDS: i64 = 40;
     let mut expected: Vec<i64> = (0..ROWS).map(|id| id * 1000).collect();
@@ -11023,7 +9671,10 @@ fn fuzzy_checkpoint_redo_floor_advances_past_hot_txn_buffered_page() {
         db.buffer_pool.shutdown_flusher();
         db.create_table(
             "t",
-            vec![int_col("id", true), int_col("v", false)],
+            vec![
+                primary_column("id", DataType::Int),
+                required_column("v", DataType::Int),
+            ],
             vec!["id".into()],
             vec![],
         )
@@ -11161,30 +9812,7 @@ fn index_rebuild_marker_distinguishes_planned_rebuild_from_failure() {
 fn relaxed_wal_redoes_committed_heap_without_heap_flush() {
     let dir = tempfile::tempdir().unwrap();
     let db = Database::open_with_durability(dir.path(), DurabilityMode::Relaxed).unwrap();
-    db.create_table(
-        "t",
-        vec![ColumnDef {
-            name: "id".into(),
-            data_type: DataType::Int,
-            unsigned: false,
-            zerofill: false,
-            display_width: None,
-            invisible: false,
-            nullable: false,
-            primary_key: true,
-            unique: false,
-            auto_increment: false,
-            default: None,
-            on_update: None,
-            checks: Vec::new(),
-            generated: None,
-            charset: None,
-            collation: None,
-        }],
-        vec!["id".into()],
-        vec![],
-    )
-    .unwrap();
+    simple_pk_table(&db, "t");
     let txn = db.begin_txn().unwrap();
     db.insert_rows(txn, "test.t", vec![vec![Value::Int(1)]])
         .unwrap();
@@ -11212,42 +9840,8 @@ fn relaxed_undo_restores_committed_version_after_uncommitted_update_flush() {
     db.create_table(
         "t",
         vec![
-            ColumnDef {
-                name: "id".into(),
-                data_type: DataType::Int,
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: false,
-                primary_key: true,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            },
-            ColumnDef {
-                name: "v".into(),
-                data_type: DataType::Int,
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: false,
-                primary_key: false,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            },
+            primary_column("id", DataType::Int),
+            required_column("v", DataType::Int),
         ],
         vec!["id".into()],
         vec![],
@@ -11290,42 +9884,8 @@ fn rollback_persists_restored_heap_and_indexes_before_end_txn() {
         db.create_table(
             "t",
             vec![
-                ColumnDef {
-                    name: "id".into(),
-                    data_type: DataType::Int,
-                    unsigned: false,
-                    zerofill: false,
-                    display_width: None,
-                    invisible: false,
-                    nullable: false,
-                    primary_key: true,
-                    unique: false,
-                    auto_increment: false,
-                    default: None,
-                    on_update: None,
-                    checks: Vec::new(),
-                    generated: None,
-                    charset: None,
-                    collation: None,
-                },
-                ColumnDef {
-                    name: "k".into(),
-                    data_type: DataType::Int,
-                    unsigned: false,
-                    zerofill: false,
-                    display_width: None,
-                    invisible: false,
-                    nullable: false,
-                    primary_key: false,
-                    unique: false,
-                    auto_increment: false,
-                    default: None,
-                    on_update: None,
-                    checks: Vec::new(),
-                    generated: None,
-                    charset: None,
-                    collation: None,
-                },
+                primary_column("id", DataType::Int),
+                required_column("k", DataType::Int),
             ],
             vec!["id".into()],
             vec![crate::parser::IndexDef {
@@ -11399,22 +9959,8 @@ fn rollback_persists_restored_heap_and_indexes_before_end_txn() {
 
 fn concurrent_index_test_column(name: &str, primary_key: bool) -> ColumnDef {
     ColumnDef {
-        name: name.into(),
-        data_type: DataType::Int,
-        unsigned: false,
-        zerofill: false,
-        display_width: None,
-        invisible: false,
-        nullable: false,
         primary_key,
-        unique: false,
-        auto_increment: false,
-        default: None,
-        on_update: None,
-        checks: Vec::new(),
-        generated: None,
-        charset: None,
-        collation: None,
+        ..required_column(name, DataType::Int)
     }
 }
 
@@ -11422,8 +9968,8 @@ fn create_concurrent_index_update_table(db: &Database, rows: i64) {
     db.create_table(
         "idx_concurrent",
         vec![
-            concurrent_index_test_column("id", true),
-            concurrent_index_test_column("k", false),
+            primary_column("id", DataType::Int),
+            required_column("k", DataType::Int),
         ],
         vec!["id".into()],
         vec![crate::parser::IndexDef {
@@ -11473,8 +10019,8 @@ fn combined_undo_publication_preserves_commits_and_rollbacks() {
     db.create_table(
         "undo_combine",
         vec![
-            concurrent_index_test_column("id", true),
-            concurrent_index_test_column("v", false),
+            primary_column("id", DataType::Int),
+            required_column("v", DataType::Int),
         ],
         vec!["id".into()],
         vec![],
@@ -11713,30 +10259,7 @@ fn startup_validation_rebuilds_missing_index_files() {
     let dir = tempfile::tempdir().unwrap();
     {
         let db = open_relaxed_test_db(dir.path());
-        db.create_table(
-            "t",
-            vec![ColumnDef {
-                name: "id".into(),
-                data_type: DataType::Int,
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: false,
-                primary_key: true,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            }],
-            vec!["id".into()],
-            vec![],
-        )
-        .unwrap();
+        simple_pk_table(&db, "t");
         let txn = db.begin_txn().unwrap();
         db.insert_rows(txn, "test.t", vec![vec![Value::Int(1)]])
             .unwrap();
@@ -11772,30 +10295,7 @@ fn startup_validation_rebuilds_empty_index_files() {
     let dir = tempfile::tempdir().unwrap();
     {
         let db = open_relaxed_test_db(dir.path());
-        db.create_table(
-            "t",
-            vec![ColumnDef {
-                name: "id".into(),
-                data_type: DataType::Int,
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: false,
-                primary_key: true,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            }],
-            vec!["id".into()],
-            vec![],
-        )
-        .unwrap();
+        simple_pk_table(&db, "t");
         let txn = db.begin_txn().unwrap();
         db.insert_rows(txn, "test.t", vec![vec![Value::Int(1)]])
             .unwrap();
@@ -11829,30 +10329,7 @@ fn clean_checkpoint_startup_uses_fast_validation_by_default() {
     let dir = tempfile::tempdir().unwrap();
     {
         let db = open_relaxed_test_db(dir.path());
-        db.create_table(
-            "t",
-            vec![ColumnDef {
-                name: "id".into(),
-                data_type: DataType::Int,
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: false,
-                primary_key: true,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            }],
-            vec!["id".into()],
-            vec![],
-        )
-        .unwrap();
+        simple_pk_table(&db, "t");
         let txn = db.begin_txn().unwrap();
         db.insert_rows(
             txn,
@@ -11887,30 +10364,7 @@ fn dirty_recovery_uses_full_validation_in_auto_mode() {
     let dir = tempfile::tempdir().unwrap();
     {
         let db = open_relaxed_test_db(dir.path());
-        db.create_table(
-            "t",
-            vec![ColumnDef {
-                name: "id".into(),
-                data_type: DataType::Int,
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: false,
-                primary_key: true,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            }],
-            vec!["id".into()],
-            vec![],
-        )
-        .unwrap();
+        simple_pk_table(&db, "t");
         db.flush_dirty_data().unwrap();
         let txn = db.begin_txn().unwrap();
         db.insert_rows(txn, "test.t", vec![vec![Value::Int(1)]])
@@ -11931,30 +10385,7 @@ fn dirty_recovery_uses_full_validation_in_auto_mode() {
 fn batch_insert_uses_index_batch_wal_and_compact_heap_wal() {
     let dir = tempfile::tempdir().unwrap();
     let db = Database::open(dir.path()).unwrap();
-    db.create_table(
-        "t",
-        vec![ColumnDef {
-            name: "id".into(),
-            data_type: DataType::Int,
-            unsigned: false,
-            zerofill: false,
-            display_width: None,
-            invisible: false,
-            nullable: false,
-            primary_key: true,
-            unique: false,
-            auto_increment: false,
-            default: None,
-            on_update: None,
-            checks: Vec::new(),
-            generated: None,
-            charset: None,
-            collation: None,
-        }],
-        vec!["id".into()],
-        vec![],
-    )
-    .unwrap();
+    simple_pk_table(&db, "t");
 
     let before = db.storage_status();
     let txn = db.begin_txn().unwrap();
@@ -12336,42 +10767,8 @@ fn update_unchanged_index_key_does_not_write_index_pages() {
     db.create_table(
         "t",
         vec![
-            ColumnDef {
-                name: "id".into(),
-                data_type: DataType::Int,
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: false,
-                primary_key: true,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            },
-            ColumnDef {
-                name: "v".into(),
-                data_type: DataType::Int,
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: false,
-                primary_key: false,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            },
+            primary_column("id", DataType::Int),
+            required_column("v", DataType::Int),
         ],
         vec!["id".into()],
         vec![],
@@ -12407,42 +10804,8 @@ fn update_unchanged_unique_key_does_not_take_unique_key_lock() {
     db.create_table(
         "t",
         vec![
-            ColumnDef {
-                name: "id".into(),
-                data_type: DataType::Int,
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: false,
-                primary_key: true,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            },
-            ColumnDef {
-                name: "v".into(),
-                data_type: DataType::Int,
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: false,
-                primary_key: false,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            },
+            primary_column("id", DataType::Int),
+            required_column("v", DataType::Int),
         ],
         vec!["id".into()],
         vec![],
@@ -12476,42 +10839,8 @@ fn rollback_to_savepoint_rebuilds_indexes_after_secondary_update() {
     db.create_table(
         "sbtest1",
         vec![
-            ColumnDef {
-                name: "id".into(),
-                data_type: DataType::Int,
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: false,
-                primary_key: true,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            },
-            ColumnDef {
-                name: "k".into(),
-                data_type: DataType::Int,
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: false,
-                primary_key: false,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            },
+            primary_column("id", DataType::Int),
+            required_column("k", DataType::Int),
         ],
         vec!["id".into()],
         vec![crate::parser::IndexDef {
@@ -12588,42 +10917,8 @@ fn rollback_to_savepoint_removes_batch_inserted_rows_and_indexes() {
     db.create_table(
         "t",
         vec![
-            ColumnDef {
-                name: "id".into(),
-                data_type: DataType::Int,
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: false,
-                primary_key: true,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            },
-            ColumnDef {
-                name: "k".into(),
-                data_type: DataType::Int,
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: false,
-                primary_key: false,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            },
+            primary_column("id", DataType::Int),
+            required_column("k", DataType::Int),
         ],
         vec!["id".into()],
         vec![crate::parser::IndexDef {
@@ -12699,78 +10994,10 @@ fn rollback_removes_batch_inserted_rows_and_reusable_unique_keys() {
     db.create_table(
         "order_line",
         vec![
-            ColumnDef {
-                name: "ol_w_id".into(),
-                data_type: DataType::Int,
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: false,
-                primary_key: false,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            },
-            ColumnDef {
-                name: "ol_d_id".into(),
-                data_type: DataType::Int,
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: false,
-                primary_key: false,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            },
-            ColumnDef {
-                name: "ol_o_id".into(),
-                data_type: DataType::Int,
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: false,
-                primary_key: false,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            },
-            ColumnDef {
-                name: "ol_number".into(),
-                data_type: DataType::Int,
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: false,
-                primary_key: false,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            },
+            required_column("ol_w_id", DataType::Int),
+            required_column("ol_d_id", DataType::Int),
+            required_column("ol_o_id", DataType::Int),
+            required_column("ol_number", DataType::Int),
         ],
         vec![
             "ol_w_id".into(),
@@ -12848,30 +11075,7 @@ fn relaxed_insert_undo_ids_are_unique_across_concurrent_transactions() {
         )
         .unwrap(),
     );
-    db.create_table(
-        "t",
-        vec![ColumnDef {
-            name: "id".into(),
-            data_type: DataType::Int,
-            unsigned: false,
-            zerofill: false,
-            display_width: None,
-            invisible: false,
-            nullable: false,
-            primary_key: true,
-            unique: false,
-            auto_increment: false,
-            default: None,
-            on_update: None,
-            checks: Vec::new(),
-            generated: None,
-            charset: None,
-            collation: None,
-        }],
-        vec!["id".into()],
-        vec![],
-    )
-    .unwrap();
+    simple_pk_table(&db, "t");
 
     let mut workers = Vec::new();
     for worker in 0..8 {
@@ -12927,78 +11131,10 @@ fn concurrent_composite_pk_insert_batches_commit_and_recover_consistently() {
         db.create_table(
             "lineitem_shape",
             vec![
-                ColumnDef {
-                    name: "orderkey".into(),
-                    data_type: DataType::Int,
-                    unsigned: false,
-                    zerofill: false,
-                    display_width: None,
-                    invisible: false,
-                    nullable: false,
-                    primary_key: false,
-                    unique: false,
-                    auto_increment: false,
-                    default: None,
-                    on_update: None,
-                    checks: Vec::new(),
-                    generated: None,
-                    charset: None,
-                    collation: None,
-                },
-                ColumnDef {
-                    name: "linenumber".into(),
-                    data_type: DataType::Int,
-                    unsigned: false,
-                    zerofill: false,
-                    display_width: None,
-                    invisible: false,
-                    nullable: false,
-                    primary_key: false,
-                    unique: false,
-                    auto_increment: false,
-                    default: None,
-                    on_update: None,
-                    checks: Vec::new(),
-                    generated: None,
-                    charset: None,
-                    collation: None,
-                },
-                ColumnDef {
-                    name: "partkey".into(),
-                    data_type: DataType::Int,
-                    unsigned: false,
-                    zerofill: false,
-                    display_width: None,
-                    invisible: false,
-                    nullable: false,
-                    primary_key: false,
-                    unique: false,
-                    auto_increment: false,
-                    default: None,
-                    on_update: None,
-                    checks: Vec::new(),
-                    generated: None,
-                    charset: None,
-                    collation: None,
-                },
-                ColumnDef {
-                    name: "shipdate".into(),
-                    data_type: DataType::Int,
-                    unsigned: false,
-                    zerofill: false,
-                    display_width: None,
-                    invisible: false,
-                    nullable: false,
-                    primary_key: false,
-                    unique: false,
-                    auto_increment: false,
-                    default: None,
-                    on_update: None,
-                    checks: Vec::new(),
-                    generated: None,
-                    charset: None,
-                    collation: None,
-                },
+                required_column("orderkey", DataType::Int),
+                required_column("linenumber", DataType::Int),
+                required_column("partkey", DataType::Int),
+                required_column("shipdate", DataType::Int),
             ],
             vec!["orderkey".into(), "linenumber".into()],
             vec![
@@ -13062,30 +11198,7 @@ fn concurrent_composite_pk_insert_batches_commit_and_recover_consistently() {
 fn batch_insert_uses_one_insert_undo_record() {
     let dir = tempfile::tempdir().unwrap();
     let db = open_memory_test_db(dir.path());
-    db.create_table(
-        "t",
-        vec![ColumnDef {
-            name: "id".into(),
-            data_type: DataType::Int,
-            unsigned: false,
-            zerofill: false,
-            display_width: None,
-            invisible: false,
-            nullable: false,
-            primary_key: true,
-            unique: false,
-            auto_increment: false,
-            default: None,
-            on_update: None,
-            checks: Vec::new(),
-            generated: None,
-            charset: None,
-            collation: None,
-        }],
-        vec!["id".into()],
-        vec![],
-    )
-    .unwrap();
+    simple_pk_table(&db, "t");
 
     let txn = db.begin_txn().unwrap();
     let rows = (1..=128).map(|id| vec![Value::Int(id)]).collect::<Vec<_>>();
@@ -13114,60 +11227,9 @@ fn batch_index_entry_lookup_matches_scalar_prefix_and_exact_paths() {
     db.create_table(
         "batch_idx",
         vec![
-            ColumnDef {
-                name: "id".into(),
-                data_type: DataType::Int,
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: false,
-                primary_key: true,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            },
-            ColumnDef {
-                name: "k".into(),
-                data_type: DataType::Int,
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: false,
-                primary_key: false,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            },
-            ColumnDef {
-                name: "seq".into(),
-                data_type: DataType::Int,
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: false,
-                primary_key: false,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            },
+            primary_column("id", DataType::Int),
+            required_column("k", DataType::Int),
+            required_column("seq", DataType::Int),
         ],
         vec!["id".into()],
         vec![],
@@ -13185,26 +11247,7 @@ fn batch_index_entry_lookup_matches_scalar_prefix_and_exact_paths() {
     db.commit_txn(txn.txn_id).unwrap();
     db.add_index(
         "test.batch_idx",
-        IndexSchema {
-            global: None,
-            predicate: None,
-            readable_from_scn: 0,
-            index_id: 0,
-            name: "idx_k_seq".into(),
-            columns: vec!["k".into(), "seq".into()],
-            column_prefix_lengths: Vec::new(),
-            column_directions: Vec::new(),
-            key_expressions: Vec::new(),
-            unique: false,
-            primary: false,
-            included_columns: Vec::new(),
-            state: crate::storage::IndexState::Public,
-            index_type: "BTREE".to_string(),
-            visible: true,
-            comment: String::new(),
-            vector: None,
-            fulltext: None,
-        },
+        test_index("idx_k_seq", &["k", "seq"], "BTREE"),
     )
     .unwrap();
 
@@ -13291,60 +11334,9 @@ fn routed_batch_lookup_matches_scalar_for_leaf_spanning_prefixes() {
     db.create_table(
         "routed_idx",
         vec![
-            ColumnDef {
-                name: "id".into(),
-                data_type: DataType::Int,
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: false,
-                primary_key: true,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            },
-            ColumnDef {
-                name: "k".into(),
-                data_type: DataType::Int,
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: false,
-                primary_key: false,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            },
-            ColumnDef {
-                name: "seq".into(),
-                data_type: DataType::Int,
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: false,
-                primary_key: false,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            },
+            primary_column("id", DataType::Int),
+            required_column("k", DataType::Int),
+            required_column("seq", DataType::Int),
         ],
         vec!["id".into()],
         vec![],
@@ -13366,26 +11358,7 @@ fn routed_batch_lookup_matches_scalar_for_leaf_spanning_prefixes() {
     db.commit_txn(txn.txn_id).unwrap();
     db.add_index(
         "test.routed_idx",
-        IndexSchema {
-            global: None,
-            predicate: None,
-            readable_from_scn: 0,
-            index_id: 0,
-            name: "idx_k_seq".into(),
-            columns: vec!["k".into(), "seq".into()],
-            column_prefix_lengths: Vec::new(),
-            column_directions: Vec::new(),
-            key_expressions: Vec::new(),
-            unique: false,
-            primary: false,
-            included_columns: Vec::new(),
-            state: crate::storage::IndexState::Public,
-            index_type: "BTREE".to_string(),
-            visible: true,
-            comment: String::new(),
-            vector: None,
-            fulltext: None,
-        },
+        test_index("idx_k_seq", &["k", "seq"], "BTREE"),
     )
     .unwrap();
 
@@ -13488,30 +11461,7 @@ fn routed_batch_lookup_matches_scalar_for_leaf_spanning_prefixes() {
 fn batch_insert_rejects_duplicate_unique_keys_within_statement() {
     let dir = tempfile::tempdir().unwrap();
     let db = open_memory_test_db(dir.path());
-    db.create_table(
-        "t",
-        vec![ColumnDef {
-            name: "id".into(),
-            data_type: DataType::Int,
-            unsigned: false,
-            zerofill: false,
-            display_width: None,
-            invisible: false,
-            nullable: false,
-            primary_key: true,
-            unique: false,
-            auto_increment: false,
-            default: None,
-            on_update: None,
-            checks: Vec::new(),
-            generated: None,
-            charset: None,
-            collation: None,
-        }],
-        vec!["id".into()],
-        vec![],
-    )
-    .unwrap();
+    simple_pk_table(&db, "t");
     let txn = db.begin_txn().unwrap();
     let err = db
         .insert_rows(
@@ -13528,30 +11478,7 @@ fn batch_insert_rejects_duplicate_unique_keys_within_statement() {
 fn batch_insert_append_fast_path_still_rejects_existing_unique_key() {
     let dir = tempfile::tempdir().unwrap();
     let db = open_memory_test_db(dir.path());
-    db.create_table(
-        "t",
-        vec![ColumnDef {
-            name: "id".into(),
-            data_type: DataType::Int,
-            unsigned: false,
-            zerofill: false,
-            display_width: None,
-            invisible: false,
-            nullable: false,
-            primary_key: true,
-            unique: false,
-            auto_increment: false,
-            default: None,
-            on_update: None,
-            checks: Vec::new(),
-            generated: None,
-            charset: None,
-            collation: None,
-        }],
-        vec!["id".into()],
-        vec![],
-    )
-    .unwrap();
+    simple_pk_table(&db, "t");
 
     let txn = db.begin_txn().unwrap();
     db.insert_rows(
@@ -13600,30 +11527,7 @@ fn checkpoint_compacts_wal_and_preserves_transaction_watermarks() {
     let wal_dir_bytes = |db: &Database| -> u64 { db.log_state_atomics().wal_bytes() };
     {
         let db = Database::open(dir.path()).unwrap();
-        db.create_table(
-            "t",
-            vec![ColumnDef {
-                name: "id".into(),
-                data_type: DataType::Int,
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: false,
-                primary_key: true,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            }],
-            vec!["id".into()],
-            vec![],
-        )
-        .unwrap();
+        simple_pk_table(&db, "t");
         for value in 1..=12 {
             let txn = db.begin_txn().unwrap();
             db.insert_rows(txn, "test.t", vec![vec![Value::Int(value)]])
@@ -13660,30 +11564,7 @@ fn checkpoint_purges_obsolete_undo_records() {
     let mut config = test_storage_config(DurabilityMode::Strict, true);
     config.undo_retention = Duration::from_millis(0);
     let db = Database::open_with_config(dir.path(), config).unwrap();
-    db.create_table(
-        "t",
-        vec![ColumnDef {
-            name: "id".into(),
-            data_type: DataType::Int,
-            unsigned: false,
-            zerofill: false,
-            display_width: None,
-            invisible: false,
-            nullable: false,
-            primary_key: true,
-            unique: false,
-            auto_increment: false,
-            default: None,
-            on_update: None,
-            checks: Vec::new(),
-            generated: None,
-            charset: None,
-            collation: None,
-        }],
-        vec!["id".into()],
-        vec![],
-    )
-    .unwrap();
+    simple_pk_table(&db, "t");
     let txn = db.begin_txn().unwrap();
     db.insert_rows(txn, "test.t", vec![vec![Value::Int(1)]])
         .unwrap();
@@ -13701,30 +11582,7 @@ fn checkpoint_purges_tombstones_before_wal_collapse() {
     let mut config = test_storage_config(DurabilityMode::Strict, true);
     config.undo_retention = Duration::from_millis(0);
     let db = Database::open_with_config(dir.path(), config).unwrap();
-    db.create_table(
-        "t",
-        vec![ColumnDef {
-            name: "id".into(),
-            data_type: DataType::Int,
-            unsigned: false,
-            zerofill: false,
-            display_width: None,
-            invisible: false,
-            nullable: false,
-            primary_key: true,
-            unique: false,
-            auto_increment: false,
-            default: None,
-            on_update: None,
-            checks: Vec::new(),
-            generated: None,
-            charset: None,
-            collation: None,
-        }],
-        vec!["id".into()],
-        vec![],
-    )
-    .unwrap();
+    simple_pk_table(&db, "t");
     let insert = db.begin_txn().unwrap();
     db.insert_rows(insert, "test.t", vec![vec![Value::Int(1)]])
         .unwrap();
@@ -13771,30 +11629,7 @@ fn checkpoint_purges_tombstones_before_wal_collapse() {
 fn checkpoint_keeps_active_transaction_undo_chain() {
     let dir = tempfile::tempdir().unwrap();
     let db = Database::open(dir.path()).unwrap();
-    db.create_table(
-        "t",
-        vec![ColumnDef {
-            name: "id".into(),
-            data_type: DataType::Int,
-            unsigned: false,
-            zerofill: false,
-            display_width: None,
-            invisible: false,
-            nullable: false,
-            primary_key: true,
-            unique: false,
-            auto_increment: false,
-            default: None,
-            on_update: None,
-            checks: Vec::new(),
-            generated: None,
-            charset: None,
-            collation: None,
-        }],
-        vec!["id".into()],
-        vec![],
-    )
-    .unwrap();
+    simple_pk_table(&db, "t");
     let txn = db.begin_txn().unwrap();
     db.insert_rows(txn, "test.t", vec![vec![Value::Int(1)]])
         .unwrap();
@@ -13819,30 +11654,7 @@ fn checkpoint_respects_undo_retention_before_purge() {
     let mut config = test_storage_config(DurabilityMode::Strict, true);
     config.undo_retention = Duration::from_secs(60);
     let db = Database::open_with_config(dir.path(), config).unwrap();
-    db.create_table(
-        "t",
-        vec![ColumnDef {
-            name: "id".into(),
-            data_type: DataType::Int,
-            unsigned: false,
-            zerofill: false,
-            display_width: None,
-            invisible: false,
-            nullable: false,
-            primary_key: true,
-            unique: false,
-            auto_increment: false,
-            default: None,
-            on_update: None,
-            checks: Vec::new(),
-            generated: None,
-            charset: None,
-            collation: None,
-        }],
-        vec!["id".into()],
-        vec![],
-    )
-    .unwrap();
+    simple_pk_table(&db, "t");
     let txn = db.begin_txn().unwrap();
     db.insert_rows(txn, "test.t", vec![vec![Value::Int(1)]])
         .unwrap();
@@ -13863,42 +11675,8 @@ fn stale_undo_needed_for_consistent_read_returns_error() {
     db.create_table(
         "t",
         vec![
-            ColumnDef {
-                name: "id".into(),
-                data_type: DataType::Int,
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: false,
-                primary_key: true,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            },
-            ColumnDef {
-                name: "v".into(),
-                data_type: DataType::Int,
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: false,
-                primary_key: false,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            },
+            primary_column("id", DataType::Int),
+            required_column("v", DataType::Int),
         ],
         vec!["id".into()],
         vec![],
@@ -13939,42 +11717,8 @@ fn active_snapshot_pins_stale_update_undo_until_guard_drops() {
     db.create_table(
         "t",
         vec![
-            ColumnDef {
-                name: "id".into(),
-                data_type: DataType::Int,
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: false,
-                primary_key: true,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            },
-            ColumnDef {
-                name: "v".into(),
-                data_type: DataType::Int,
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: false,
-                primary_key: false,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            },
+            primary_column("id", DataType::Int),
+            required_column("v", DataType::Int),
         ],
         vec!["id".into()],
         vec![],
@@ -14040,27 +11784,12 @@ fn undo_compaction_preserves_snapshot_pinned_row_version() {
     let db = Arc::new(Database::open_with_config(dir.path(), config).unwrap());
     // Small undo segments so a handful of records rotate the tablespace.
     db.set_undo_segment_bytes(512).unwrap();
-    let int_col = |name: &str, pk: bool| ColumnDef {
-        name: name.into(),
-        data_type: DataType::Int,
-        unsigned: false,
-        zerofill: false,
-        display_width: None,
-        invisible: false,
-        nullable: false,
-        primary_key: pk,
-        unique: false,
-        auto_increment: false,
-        default: None,
-        on_update: None,
-        checks: Vec::new(),
-        generated: None,
-        charset: None,
-        collation: None,
-    };
     db.create_table(
         "t",
-        vec![int_col("id", true), int_col("v", false)],
+        vec![
+            primary_column("id", DataType::Int),
+            required_column("v", DataType::Int),
+        ],
         vec!["id".into()],
         vec![],
     )
@@ -14158,27 +11887,12 @@ fn undo_compaction_fences_append_until_active_head_is_remapped() {
         .unwrap(),
     );
     db.set_undo_segment_bytes(512).unwrap();
-    let int_col = |name: &str, pk: bool| ColumnDef {
-        name: name.into(),
-        data_type: DataType::Int,
-        unsigned: false,
-        zerofill: false,
-        display_width: None,
-        invisible: false,
-        nullable: false,
-        primary_key: pk,
-        unique: false,
-        auto_increment: false,
-        default: None,
-        on_update: None,
-        checks: Vec::new(),
-        generated: None,
-        charset: None,
-        collation: None,
-    };
     db.create_table(
         "t",
-        vec![int_col("id", true), int_col("v", false)],
+        vec![
+            primary_column("id", DataType::Int),
+            required_column("v", DataType::Int),
+        ],
         vec!["id".into()],
         vec![],
     )
@@ -14319,42 +12033,8 @@ fn undo_retention_guarantee_rejects_insert_before_heap_mutation() {
     db.create_table(
         "t",
         vec![
-            ColumnDef {
-                name: "id".into(),
-                data_type: DataType::Int,
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: false,
-                primary_key: true,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            },
-            ColumnDef {
-                name: "v".into(),
-                data_type: DataType::Int,
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: false,
-                primary_key: false,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            },
+            primary_column("id", DataType::Int),
+            required_column("v", DataType::Int),
         ],
         vec!["id".into()],
         vec![],
@@ -14386,42 +12066,8 @@ fn undo_non_guarantee_pressure_allows_insert_and_runs_purge() {
     db.create_table(
         "t",
         vec![
-            ColumnDef {
-                name: "id".into(),
-                data_type: DataType::Int,
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: false,
-                primary_key: true,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            },
-            ColumnDef {
-                name: "v".into(),
-                data_type: DataType::Int,
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: false,
-                primary_key: false,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            },
+            primary_column("id", DataType::Int),
+            required_column("v", DataType::Int),
         ],
         vec!["id".into()],
         vec![],
@@ -14453,42 +12099,8 @@ fn deterministic_dml_model_matches_btreemap_and_index_lookup() {
     db.create_table(
         "t",
         vec![
-            ColumnDef {
-                name: "id".into(),
-                data_type: DataType::Int,
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: false,
-                primary_key: true,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            },
-            ColumnDef {
-                name: "v".into(),
-                data_type: DataType::Int,
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: false,
-                primary_key: false,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            },
+            primary_column("id", DataType::Int),
+            required_column("v", DataType::Int),
         ],
         vec!["id".into()],
         vec![],
@@ -14621,30 +12233,7 @@ fn startup_validation_rejects_heap_page_lsn_ahead_of_wal() {
             ),
         )
         .unwrap();
-        db.create_table(
-            "t",
-            vec![ColumnDef {
-                name: "id".into(),
-                data_type: DataType::Int,
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: false,
-                primary_key: true,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            }],
-            vec!["id".into()],
-            vec![],
-        )
-        .unwrap();
+        simple_pk_table(&db, "t");
         let txn = db.begin_txn().unwrap();
         db.insert_rows(txn, "test.t", vec![vec![Value::Int(1)]])
             .unwrap();
@@ -14683,30 +12272,7 @@ fn off_startup_validation_skips_heap_page_lsn_check_until_read() {
     let dir = tempfile::tempdir().unwrap();
     {
         let db = Database::open(dir.path()).unwrap();
-        db.create_table(
-            "t",
-            vec![ColumnDef {
-                name: "id".into(),
-                data_type: DataType::Int,
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: false,
-                primary_key: true,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            }],
-            vec!["id".into()],
-            vec![],
-        )
-        .unwrap();
+        simple_pk_table(&db, "t");
         let txn = db.begin_txn().unwrap();
         db.insert_rows(txn, "test.t", vec![vec![Value::Int(1)]])
             .unwrap();
@@ -14752,30 +12318,7 @@ fn off_startup_validation_skips_heap_page_lsn_check_until_read() {
 fn consistency_check_detects_dangling_index_entry() {
     let dir = tempfile::tempdir().unwrap();
     let db = open_memory_test_db(dir.path());
-    db.create_table(
-        "t",
-        vec![ColumnDef {
-            name: "id".into(),
-            data_type: DataType::Int,
-            unsigned: false,
-            zerofill: false,
-            display_width: None,
-            invisible: false,
-            nullable: false,
-            primary_key: true,
-            unique: false,
-            auto_increment: false,
-            default: None,
-            on_update: None,
-            checks: Vec::new(),
-            generated: None,
-            charset: None,
-            collation: None,
-        }],
-        vec!["id".into()],
-        vec![],
-    )
-    .unwrap();
+    simple_pk_table(&db, "t");
     let txn = db.begin_txn().unwrap();
     db.insert_rows(txn, "test.t", vec![vec![Value::Int(1)]])
         .unwrap();
@@ -14806,24 +12349,7 @@ fn ctas_intent_recovery_publishes_committed_load() {
         let defer = CatalogTxnBatchGuard::new();
         db.create_table(
             "test.ctas_committed",
-            vec![ColumnDef {
-                name: "id".into(),
-                data_type: DataType::Int,
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: false,
-                primary_key: false,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            }],
+            vec![required_column("id", DataType::Int)],
             Vec::new(),
             Vec::new(),
         )
@@ -14998,24 +12524,7 @@ fn ctas_intent_recovery_removes_uncommitted_load() {
         let defer = CatalogTxnBatchGuard::new();
         db.create_table(
             "test.ctas_aborted",
-            vec![ColumnDef {
-                name: "id".into(),
-                data_type: DataType::Int,
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: true,
-                primary_key: false,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            }],
+            vec![nullable_column("id", DataType::Int)],
             Vec::new(),
             Vec::new(),
         )
@@ -15040,34 +12549,17 @@ fn dd_mirror_roundtrips_catalog_through_heap_tables() {
     let dir = tempfile::tempdir().unwrap();
     let db = open_memory_test_db(dir.path());
 
-    let int_col = |name: &str, pk: bool| ColumnDef {
-        name: name.into(),
-        data_type: DataType::Int,
-        unsigned: false,
-        zerofill: false,
-        display_width: None,
-        invisible: false,
-        nullable: !pk,
-        primary_key: pk,
-        unique: false,
-        auto_increment: false,
-        default: None,
-        on_update: None,
-        checks: Vec::new(),
-        generated: None,
-        charset: None,
-        collation: None,
-    };
-
     db.create_table(
         "t",
-        vec![int_col("id", true), int_col("val", false)],
+        vec![
+            primary_column("id", DataType::Int),
+            nullable_column("val", DataType::Int),
+        ],
         vec!["id".into()],
         vec![],
     )
     .unwrap();
-    db.create_table("t2", vec![int_col("id", true)], vec!["id".into()], vec![])
-        .unwrap();
+    simple_pk_table(&db, "t2");
 
     // Rebuild the catalog purely from the data-dictionary heap tables and
     // compare it against the live in-memory catalog.
@@ -15122,30 +12614,7 @@ fn dd_tables_authoritative_after_reopen() {
     let dir = tempfile::tempdir().unwrap();
     {
         let db = Database::open_with_durability(dir.path(), DurabilityMode::Strict).unwrap();
-        db.create_table(
-            "t",
-            vec![ColumnDef {
-                name: "id".into(),
-                data_type: DataType::Int,
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: false,
-                primary_key: true,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            }],
-            vec!["id".into()],
-            vec![],
-        )
-        .unwrap();
+        simple_pk_table(&db, "t");
         db.create_database("shop", false).unwrap();
         db.checkpoint().unwrap();
         db.flush_dirty_data().unwrap();
@@ -15259,30 +12728,7 @@ fn dd_incremental_transaction_rolls_back_atomically() {
     let dir = tempfile::tempdir().unwrap();
     let db = open_memory_test_db(dir.path());
     // Commit a real object before injecting an aborted DD transaction.
-    db.create_table(
-        "t1",
-        vec![ColumnDef {
-            name: "id".into(),
-            data_type: DataType::Int,
-            unsigned: false,
-            zerofill: false,
-            display_width: None,
-            invisible: false,
-            nullable: false,
-            primary_key: true,
-            unique: false,
-            auto_increment: false,
-            default: None,
-            on_update: None,
-            checks: Vec::new(),
-            generated: None,
-            charset: None,
-            collation: None,
-        }],
-        vec!["id".into()],
-        vec![],
-    )
-    .unwrap();
+    simple_pk_table(&db, "t1");
 
     // Apply one incremental schema-row replacement under a real transaction,
     // then abort it before commit.
@@ -15331,24 +12777,7 @@ fn dd_incremental_create_cost_does_not_grow_with_catalog_size() {
         let before = db.catalog_store_stats().2;
         db.create_table(
             &format!("t{id}"),
-            vec![ColumnDef {
-                name: "id".into(),
-                data_type: DataType::Int,
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: false,
-                primary_key: true,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            }],
+            vec![primary_column("id", DataType::Int)],
             vec!["id".into()],
             vec![],
         )
@@ -15409,30 +12838,7 @@ fn analyze_updates_only_its_table_revision_and_changed_statistics_objects() {
 
     let dir = tempfile::tempdir().unwrap();
     let db = open_memory_test_db(dir.path());
-    db.create_table(
-        "t",
-        vec![ColumnDef {
-            name: "id".into(),
-            data_type: DataType::Int,
-            unsigned: false,
-            zerofill: false,
-            display_width: None,
-            invisible: false,
-            nullable: false,
-            primary_key: true,
-            unique: false,
-            auto_increment: false,
-            default: None,
-            on_update: None,
-            checks: Vec::new(),
-            generated: None,
-            charset: None,
-            collation: None,
-        }],
-        vec!["id".into()],
-        vec![],
-    )
-    .unwrap();
+    simple_pk_table(&db, "t");
     let mut table_rows = db.scan_dd_table(DD_TABLES).unwrap();
     let structural_before =
         [DD_COLUMNS, DD_INDEXES, DD_INDEX_COLUMN_USAGE].map(|id| db.scan_dd_table(id).unwrap());
@@ -15467,30 +12873,7 @@ fn startup_validation_rebuilds_corrupt_index_pages() {
     let dir = tempfile::tempdir().unwrap();
     {
         let db = open_relaxed_test_db(dir.path());
-        db.create_table(
-            "t",
-            vec![ColumnDef {
-                name: "id".into(),
-                data_type: DataType::Int,
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: false,
-                primary_key: true,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            }],
-            vec!["id".into()],
-            vec![],
-        )
-        .unwrap();
+        simple_pk_table(&db, "t");
         let txn = db.begin_txn().unwrap();
         db.insert_rows(txn, "test.t", vec![vec![Value::Int(1)]])
             .unwrap();
@@ -15535,30 +12918,7 @@ fn wal_redo_recovers_committed_index_page_without_index_flush() {
     let dir = tempfile::tempdir().unwrap();
     let index_path = t_index_path(dir.path(), "t", 1, "PRIMARY", "idx");
     let db = open_relaxed_test_db(dir.path());
-    db.create_table(
-        "t",
-        vec![ColumnDef {
-            name: "id".into(),
-            data_type: DataType::Int,
-            unsigned: false,
-            zerofill: false,
-            display_width: None,
-            invisible: false,
-            nullable: false,
-            primary_key: true,
-            unique: false,
-            auto_increment: false,
-            default: None,
-            on_update: None,
-            checks: Vec::new(),
-            generated: None,
-            charset: None,
-            collation: None,
-        }],
-        vec!["id".into()],
-        vec![],
-    )
-    .unwrap();
+    simple_pk_table(&db, "t");
     db.with_index_exclusive(1, "PRIMARY", |index| index.flush())
         .unwrap();
     // Retire the initial root image from the redo floor so the corruption
@@ -15610,26 +12970,6 @@ fn wal_redo_recovers_committed_index_page_without_index_flush() {
 /// assert every table's rows match.
 #[test]
 fn parallel_redo_matches_serial_redo() {
-    fn int_pk_col(name: &str) -> ColumnDef {
-        ColumnDef {
-            name: name.into(),
-            data_type: DataType::Int,
-            unsigned: false,
-            zerofill: false,
-            display_width: None,
-            invisible: false,
-            nullable: false,
-            primary_key: true,
-            unique: false,
-            auto_increment: false,
-            default: None,
-            on_update: None,
-            checks: Vec::new(),
-            generated: None,
-            charset: None,
-            collation: None,
-        }
-    }
     fn copy_dir_all(src: &Path, dst: &Path) {
         fs::create_dir_all(dst).unwrap();
         for entry in fs::read_dir(src).unwrap() {
@@ -15666,8 +13006,13 @@ fn parallel_redo_matches_serial_redo() {
         let db = Database::open_with_durability(crashed.path(), DurabilityMode::Strict).unwrap();
         let mut ids = Vec::new();
         for t in tables {
-            db.create_table(t, vec![int_pk_col("id")], vec!["id".into()], vec![])
-                .unwrap();
+            db.create_table(
+                t,
+                vec![primary_column("id", DataType::Int)],
+                vec!["id".into()],
+                vec![],
+            )
+            .unwrap();
             // Multiple committed records per file are enough to partition
             // redo across tables and compare the serial/parallel paths.
             let txn = db.begin_txn().unwrap();
@@ -15828,30 +13173,7 @@ fn wal_redo_recovers_index_meta_page_without_index_flush_release_audit_20261203(
     config.buffer_pool_pages = 4096;
     config.checkpoint_wal_bytes = u64::MAX;
     let db = Database::open_with_config(dir.path(), config).unwrap();
-    db.create_table(
-        "t",
-        vec![ColumnDef {
-            name: "id".into(),
-            data_type: DataType::Int,
-            unsigned: false,
-            zerofill: false,
-            display_width: None,
-            invisible: false,
-            nullable: false,
-            primary_key: true,
-            unique: false,
-            auto_increment: false,
-            default: None,
-            on_update: None,
-            checks: Vec::new(),
-            generated: None,
-            charset: None,
-            collation: None,
-        }],
-        vec!["id".into()],
-        vec![],
-    )
-    .unwrap();
+    simple_pk_table(&db, "t");
     db.with_index_exclusive(1, "PRIMARY", |index| index.flush())
         .unwrap();
     // Stop writeback before the mutation, not after commit. Otherwise a
@@ -15914,30 +13236,7 @@ fn wal_redo_recovers_committed_index_batch_without_page_fallback() {
     let dir = tempfile::tempdir().unwrap();
     let index_path = t_index_path(dir.path(), "t", 1, "PRIMARY", "idx");
     let db = Database::open(dir.path()).unwrap();
-    db.create_table(
-        "t",
-        vec![ColumnDef {
-            name: "id".into(),
-            data_type: DataType::Int,
-            unsigned: false,
-            zerofill: false,
-            display_width: None,
-            invisible: false,
-            nullable: false,
-            primary_key: true,
-            unique: false,
-            auto_increment: false,
-            default: None,
-            on_update: None,
-            checks: Vec::new(),
-            generated: None,
-            charset: None,
-            collation: None,
-        }],
-        vec!["id".into()],
-        vec![],
-    )
-    .unwrap();
+    simple_pk_table(&db, "t");
     // Restore a valid older index image, not a flushed new root whose
     // children were arbitrarily truncated. The latter is corruption and
     // correctly requires the startup rebuild path instead of logical redo.
@@ -16009,30 +13308,7 @@ fn strict_single_index_change_uses_logical_wal_without_page_fallback() {
 }
 
 fn assert_single_index_change_uses_logical_wal_without_page_fallback(db: &Database) {
-    db.create_table(
-        "t",
-        vec![ColumnDef {
-            name: "id".into(),
-            data_type: DataType::Int,
-            unsigned: false,
-            zerofill: false,
-            display_width: None,
-            invisible: false,
-            nullable: false,
-            primary_key: true,
-            unique: false,
-            auto_increment: false,
-            default: None,
-            on_update: None,
-            checks: Vec::new(),
-            generated: None,
-            charset: None,
-            collation: None,
-        }],
-        vec!["id".into()],
-        vec![],
-    )
-    .unwrap();
+    simple_pk_table(db, "t");
     db.with_index_exclusive(1, "PRIMARY", |index| index.flush())
         .unwrap();
     let before = db.log.lock().stats();
@@ -16060,30 +13336,7 @@ fn assert_single_index_change_uses_logical_wal_without_page_fallback(db: &Databa
 fn row_lock_manager_detects_simple_deadlock() {
     let dir = tempfile::tempdir().unwrap();
     let db = open_memory_test_db(dir.path());
-    db.create_table(
-        "t",
-        vec![ColumnDef {
-            name: "id".into(),
-            data_type: DataType::Int,
-            unsigned: false,
-            zerofill: false,
-            display_width: None,
-            invisible: false,
-            nullable: false,
-            primary_key: true,
-            unique: false,
-            auto_increment: false,
-            default: None,
-            on_update: None,
-            checks: Vec::new(),
-            generated: None,
-            charset: None,
-            collation: None,
-        }],
-        vec!["id".into()],
-        vec![],
-    )
-    .unwrap();
+    simple_pk_table(&db, "t");
     let seed = db.begin_txn().unwrap();
     let rows = db
         .insert_rows(
@@ -16112,30 +13365,7 @@ fn row_lock_manager_detects_simple_deadlock() {
 fn row_locks_release_after_rollback() {
     let dir = tempfile::tempdir().unwrap();
     let db = open_memory_test_db(dir.path());
-    db.create_table(
-        "t",
-        vec![ColumnDef {
-            name: "id".into(),
-            data_type: DataType::Int,
-            unsigned: false,
-            zerofill: false,
-            display_width: None,
-            invisible: false,
-            nullable: false,
-            primary_key: true,
-            unique: false,
-            auto_increment: false,
-            default: None,
-            on_update: None,
-            checks: Vec::new(),
-            generated: None,
-            charset: None,
-            collation: None,
-        }],
-        vec!["id".into()],
-        vec![],
-    )
-    .unwrap();
+    simple_pk_table(&db, "t");
     let seed = db.begin_txn().unwrap();
     let rows = db
         .insert_rows(seed, "test.t", vec![vec![Value::Int(1)]])
@@ -16160,30 +13390,7 @@ fn row_locks_release_after_rollback() {
 fn row_lock_waiters_are_served_before_newcomers() {
     let dir = tempfile::tempdir().unwrap();
     let db = open_memory_test_db(dir.path());
-    db.create_table(
-        "t",
-        vec![ColumnDef {
-            name: "id".into(),
-            data_type: DataType::Int,
-            unsigned: false,
-            zerofill: false,
-            display_width: None,
-            invisible: false,
-            nullable: false,
-            primary_key: true,
-            unique: false,
-            auto_increment: false,
-            default: None,
-            on_update: None,
-            checks: Vec::new(),
-            generated: None,
-            charset: None,
-            collation: None,
-        }],
-        vec!["id".into()],
-        vec![],
-    )
-    .unwrap();
+    simple_pk_table(&db, "t");
     let seed = db.begin_txn().unwrap();
     let rows = db
         .insert_rows(seed, "test.t", vec![vec![Value::Int(1)]])
@@ -16446,30 +13653,7 @@ fn wait_cleanup_reports_fifo_entries_after_wait_graph_edge_is_removed() {
 fn data_lock_snapshots_expose_granted_and_waiting_locks() {
     let dir = tempfile::tempdir().unwrap();
     let db = open_memory_test_db(dir.path());
-    db.create_table(
-        "t",
-        vec![ColumnDef {
-            name: "id".into(),
-            data_type: DataType::Int,
-            unsigned: false,
-            zerofill: false,
-            display_width: None,
-            invisible: false,
-            nullable: false,
-            primary_key: true,
-            unique: false,
-            auto_increment: false,
-            default: None,
-            on_update: None,
-            checks: Vec::new(),
-            generated: None,
-            charset: None,
-            collation: None,
-        }],
-        vec!["id".into()],
-        vec![],
-    )
-    .unwrap();
+    simple_pk_table(&db, "t");
     let seed = db.begin_txn().unwrap();
     let rows = db
         .insert_rows(seed, "test.t", vec![vec![Value::Int(1)]])
@@ -16537,30 +13721,7 @@ fn data_lock_snapshots_expose_granted_and_waiting_locks() {
 fn statement_savepoint_rollback_can_preserve_current_lock_wait() {
     let dir = tempfile::tempdir().unwrap();
     let db = open_memory_test_db(dir.path());
-    db.create_table(
-        "t",
-        vec![ColumnDef {
-            name: "id".into(),
-            data_type: DataType::Int,
-            unsigned: false,
-            zerofill: false,
-            display_width: None,
-            invisible: false,
-            nullable: false,
-            primary_key: true,
-            unique: false,
-            auto_increment: false,
-            default: None,
-            on_update: None,
-            checks: Vec::new(),
-            generated: None,
-            charset: None,
-            collation: None,
-        }],
-        vec!["id".into()],
-        vec![],
-    )
-    .unwrap();
+    simple_pk_table(&db, "t");
     let seed = db.begin_txn().unwrap();
     let rows = db
         .insert_rows(
@@ -16605,30 +13766,7 @@ fn statement_savepoint_rollback_can_preserve_current_lock_wait() {
 fn read_only_rollback_releases_locks_without_wal() {
     let dir = tempfile::tempdir().unwrap();
     let db = open_memory_test_db(dir.path());
-    db.create_table(
-        "t",
-        vec![ColumnDef {
-            name: "id".into(),
-            data_type: DataType::Int,
-            unsigned: false,
-            zerofill: false,
-            display_width: None,
-            invisible: false,
-            nullable: false,
-            primary_key: true,
-            unique: false,
-            auto_increment: false,
-            default: None,
-            on_update: None,
-            checks: Vec::new(),
-            generated: None,
-            charset: None,
-            collation: None,
-        }],
-        vec!["id".into()],
-        vec![],
-    )
-    .unwrap();
+    simple_pk_table(&db, "t");
     let seed = db.begin_txn().unwrap();
     let rows = db
         .insert_rows(seed, "test.t", vec![vec![Value::Int(1)]])
@@ -16658,42 +13796,8 @@ fn read_committed_dml_serializes_delete_insert_pairs() {
     db.create_table(
         "sbtest1",
         vec![
-            ColumnDef {
-                name: "id".into(),
-                data_type: DataType::Int,
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: false,
-                primary_key: true,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            },
-            ColumnDef {
-                name: "k".into(),
-                data_type: DataType::Int,
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: false,
-                primary_key: false,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            },
+            primary_column("id", DataType::Int),
+            required_column("k", DataType::Int),
         ],
         vec!["id".into()],
         vec![crate::parser::IndexDef {
@@ -16791,42 +13895,8 @@ fn assert_strict_group_commit_and_recovery(preflushed: bool) {
     db.create_table(
         "test.t",
         vec![
-            ColumnDef {
-                name: "id".into(),
-                data_type: DataType::Int,
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: false,
-                primary_key: true,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            },
-            ColumnDef {
-                name: "v".into(),
-                data_type: DataType::Int,
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: true,
-                primary_key: false,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            },
+            primary_column("id", DataType::Int),
+            nullable_column("v", DataType::Int),
         ],
         vec!["id".into()],
         Vec::new(),
@@ -16943,42 +14013,8 @@ fn indexed_delete_waits_on_uncommitted_replacement_insert() {
     db.create_table(
         "sbtest1",
         vec![
-            ColumnDef {
-                name: "id".into(),
-                data_type: DataType::Int,
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: false,
-                primary_key: true,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            },
-            ColumnDef {
-                name: "k".into(),
-                data_type: DataType::Int,
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: false,
-                primary_key: false,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            },
+            primary_column("id", DataType::Int),
+            required_column("k", DataType::Int),
         ],
         vec!["id".into()],
         vec![],
@@ -17054,42 +14090,8 @@ fn indexed_delete_waits_on_deleted_unique_key_gap() {
     db.create_table(
         "sbtest1",
         vec![
-            ColumnDef {
-                name: "id".into(),
-                data_type: DataType::Int,
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: false,
-                primary_key: true,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            },
-            ColumnDef {
-                name: "k".into(),
-                data_type: DataType::Int,
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: false,
-                primary_key: false,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            },
+            primary_column("id", DataType::Int),
+            required_column("k", DataType::Int),
         ],
         vec!["id".into()],
         vec![],
@@ -17161,30 +14163,7 @@ fn indexed_delete_waits_on_deleted_unique_key_gap() {
 fn claim_delete_returns_empty_after_concurrent_unique_delete_commits() {
     let dir = tempfile::tempdir().unwrap();
     let db = open_memory_test_db(dir.path());
-    db.create_table(
-        "t",
-        vec![ColumnDef {
-            name: "id".into(),
-            data_type: DataType::Int,
-            unsigned: false,
-            zerofill: false,
-            display_width: None,
-            invisible: false,
-            nullable: false,
-            primary_key: true,
-            unique: false,
-            auto_increment: false,
-            default: None,
-            on_update: None,
-            checks: Vec::new(),
-            generated: None,
-            charset: None,
-            collation: None,
-        }],
-        vec!["id".into()],
-        vec![],
-    )
-    .unwrap();
+    simple_pk_table(&db, "t");
     let seed = db.begin_txn().unwrap();
     db.insert_rows(seed, "test.t", vec![vec![Value::Int(1)]])
         .unwrap();
@@ -17240,30 +14219,7 @@ fn claim_delete_returns_empty_after_concurrent_unique_delete_commits() {
 fn claim_delete_can_delete_after_concurrent_unique_delete_rolls_back() {
     let dir = tempfile::tempdir().unwrap();
     let db = open_memory_test_db(dir.path());
-    db.create_table(
-        "t",
-        vec![ColumnDef {
-            name: "id".into(),
-            data_type: DataType::Int,
-            unsigned: false,
-            zerofill: false,
-            display_width: None,
-            invisible: false,
-            nullable: false,
-            primary_key: true,
-            unique: false,
-            auto_increment: false,
-            default: None,
-            on_update: None,
-            checks: Vec::new(),
-            generated: None,
-            charset: None,
-            collation: None,
-        }],
-        vec!["id".into()],
-        vec![],
-    )
-    .unwrap();
+    simple_pk_table(&db, "t");
     let seed = db.begin_txn().unwrap();
     db.insert_rows(seed, "test.t", vec![vec![Value::Int(1)]])
         .unwrap();
@@ -17316,30 +14272,7 @@ fn claim_delete_can_delete_after_concurrent_unique_delete_rolls_back() {
 fn insert_waits_on_deleted_unique_key_gap() {
     let dir = tempfile::tempdir().unwrap();
     let db = open_memory_test_db(dir.path());
-    db.create_table(
-        "t",
-        vec![ColumnDef {
-            name: "id".into(),
-            data_type: DataType::Int,
-            unsigned: false,
-            zerofill: false,
-            display_width: None,
-            invisible: false,
-            nullable: false,
-            primary_key: true,
-            unique: false,
-            auto_increment: false,
-            default: None,
-            on_update: None,
-            checks: Vec::new(),
-            generated: None,
-            charset: None,
-            collation: None,
-        }],
-        vec!["id".into()],
-        vec![],
-    )
-    .unwrap();
+    simple_pk_table(&db, "t");
     let seed = db.begin_txn().unwrap();
     db.insert_rows(seed, "test.t", vec![vec![Value::Int(1)]])
         .unwrap();
@@ -17376,41 +14309,10 @@ fn unique_key_wait_participates_in_deadlock_detection() {
     db.create_table(
         "t",
         vec![
+            primary_column("id", DataType::Int),
             ColumnDef {
-                name: "id".into(),
-                data_type: DataType::Int,
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: false,
-                primary_key: true,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            },
-            ColumnDef {
-                name: "u".into(),
-                data_type: DataType::Int,
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: false,
-                primary_key: false,
                 unique: true,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
+                ..required_column("u", DataType::Int)
             },
         ],
         vec!["id".into()],
@@ -17478,42 +14380,8 @@ fn rollback_releases_row_locks_before_slow_flush_finishes() {
     db.create_table(
         "t",
         vec![
-            ColumnDef {
-                name: "id".into(),
-                data_type: DataType::Int,
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: false,
-                primary_key: true,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            },
-            ColumnDef {
-                name: "v".into(),
-                data_type: DataType::Int,
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: false,
-                primary_key: false,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            },
+            primary_column("id", DataType::Int),
+            required_column("v", DataType::Int),
         ],
         vec!["id".into()],
         vec![],
@@ -17703,42 +14571,8 @@ fn startup_validation_rebuilds_index_with_broken_leaf_chain() {
     db.create_table(
         "t",
         vec![
-            ColumnDef {
-                name: "id".into(),
-                data_type: DataType::Int,
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: false,
-                primary_key: true,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            },
-            ColumnDef {
-                name: "v".into(),
-                data_type: DataType::Int,
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: true,
-                primary_key: false,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            },
+            primary_column("id", DataType::Int),
+            nullable_column("v", DataType::Int),
         ],
         vec!["id".into()],
         vec![],
@@ -17884,42 +14718,8 @@ fn btree_forward_range_cursor_matches_full_range_across_chunks() {
     db.create_table(
         "t",
         vec![
-            ColumnDef {
-                name: "id".into(),
-                data_type: DataType::Int,
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: false,
-                primary_key: true,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            },
-            ColumnDef {
-                name: "grp".into(),
-                data_type: DataType::Int,
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: false,
-                primary_key: false,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            },
+            primary_column("id", DataType::Int),
+            required_column("grp", DataType::Int),
         ],
         vec!["id".into()],
         vec![],
@@ -17935,30 +14735,8 @@ fn btree_forward_range_cursor_matches_full_range_across_chunks() {
     )
     .unwrap();
     db.commit_txn(txn.txn_id).unwrap();
-    db.add_index(
-        "test.t",
-        IndexSchema {
-            global: None,
-            predicate: None,
-            readable_from_scn: 0,
-            index_id: 0,
-            name: "grp_idx".into(),
-            columns: vec!["grp".into()],
-            column_prefix_lengths: Vec::new(),
-            column_directions: Vec::new(),
-            key_expressions: Vec::new(),
-            unique: false,
-            primary: false,
-            included_columns: Vec::new(),
-            state: crate::storage::IndexState::Public,
-            index_type: "BTREE".to_string(),
-            visible: true,
-            comment: String::new(),
-            vector: None,
-            fulltext: None,
-        },
-    )
-    .unwrap();
+    db.add_index("test.t", test_index("grp_idx", &["grp"], "BTREE"))
+        .unwrap();
 
     let table = db.table("test.t").unwrap();
     let index = table
@@ -18035,30 +14813,8 @@ fn range_cursor_row_id_and_leaf_walkers_match_entries_oracle() {
     .unwrap();
     db.commit_txn(txn.txn_id).unwrap();
     for (name, column) in [("grp_idx", "grp"), ("name_idx", "name")] {
-        db.add_index(
-            "test.t",
-            IndexSchema {
-                global: None,
-                predicate: None,
-                readable_from_scn: 0,
-                index_id: 0,
-                name: name.into(),
-                columns: vec![column.into()],
-                column_prefix_lengths: Vec::new(),
-                column_directions: Vec::new(),
-                key_expressions: Vec::new(),
-                unique: false,
-                primary: false,
-                included_columns: Vec::new(),
-                state: crate::storage::IndexState::Public,
-                index_type: "BTREE".to_string(),
-                visible: true,
-                comment: String::new(),
-                vector: None,
-                fulltext: None,
-            },
-        )
-        .unwrap();
+        db.add_index("test.t", test_index(name, &[column], "BTREE"))
+            .unwrap();
     }
 
     let table = db.table("test.t").unwrap();
@@ -18278,30 +15034,8 @@ fn analyze_computes_index_heap_order_correlation() {
     .unwrap();
     db.commit_txn(txn.txn_id).unwrap();
     for (name, column) in [("seq_idx", "seq"), ("rnd_idx", "rnd")] {
-        db.add_index(
-            "test.t",
-            IndexSchema {
-                global: None,
-                predicate: None,
-                readable_from_scn: 0,
-                index_id: 0,
-                name: name.into(),
-                columns: vec![column.into()],
-                column_prefix_lengths: Vec::new(),
-                column_directions: Vec::new(),
-                key_expressions: Vec::new(),
-                unique: false,
-                primary: false,
-                included_columns: Vec::new(),
-                state: crate::storage::IndexState::Public,
-                index_type: "BTREE".to_string(),
-                visible: true,
-                comment: String::new(),
-                vector: None,
-                fulltext: None,
-            },
-        )
-        .unwrap();
+        db.add_index("test.t", test_index(name, &[column], "BTREE"))
+            .unwrap();
     }
     db.analyze_table("test.t").unwrap();
     let table = db.table("test.t").unwrap();
@@ -18911,42 +15645,8 @@ fn open_db_with_n_rows(dir: &Path, n: u64) -> Database {
     db.create_table(
         "t",
         vec![
-            ColumnDef {
-                name: "id".into(),
-                data_type: DataType::Int,
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: false,
-                primary_key: true,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            },
-            ColumnDef {
-                name: "v".into(),
-                data_type: DataType::VarChar(Some(8000)),
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: true,
-                primary_key: false,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            },
+            primary_column("id", DataType::Int),
+            nullable_column("v", DataType::VarChar(Some(8000))),
         ],
         vec!["id".into()],
         vec![],
@@ -19079,60 +15779,9 @@ fn predicate_first_projected_scan_handles_overlap_and_forwarded_rows() {
     db.create_table(
         "t",
         vec![
-            ColumnDef {
-                name: "id".into(),
-                data_type: DataType::Int,
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: false,
-                primary_key: true,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            },
-            ColumnDef {
-                name: "flag".into(),
-                data_type: DataType::Int,
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: true,
-                primary_key: false,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            },
-            ColumnDef {
-                name: "payload".into(),
-                data_type: DataType::VarChar(Some(8000)),
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: true,
-                primary_key: false,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            },
+            primary_column("id", DataType::Int),
+            nullable_column("flag", DataType::Int),
+            nullable_column("payload", DataType::VarChar(Some(8000))),
         ],
         vec!["id".into()],
         vec![],
@@ -21433,42 +18082,8 @@ fn assert_offline_bulk_dense_integer_index(db: &Database, total: i64) {
     db.create_table(
         "t",
         vec![
-            ColumnDef {
-                name: "id".into(),
-                data_type: DataType::Int,
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: false,
-                primary_key: true,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            },
-            ColumnDef {
-                name: "n".into(),
-                data_type: DataType::Int,
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: false,
-                primary_key: false,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            },
+            primary_column("id", DataType::Int),
+            required_column("n", DataType::Int),
         ],
         vec!["id".into()],
         vec![],
@@ -21486,30 +18101,8 @@ fn assert_offline_bulk_dense_integer_index(db: &Database, total: i64) {
     db.commit_txn(txn.txn_id).unwrap();
     db.flush_dirty_data().unwrap();
 
-    db.add_index(
-        "test.t",
-        IndexSchema {
-            global: None,
-            predicate: None,
-            readable_from_scn: 0,
-            index_id: 0,
-            name: "n_idx".into(),
-            columns: vec!["n".into()],
-            column_prefix_lengths: Vec::new(),
-            column_directions: Vec::new(),
-            key_expressions: Vec::new(),
-            unique: false,
-            primary: false,
-            included_columns: Vec::new(),
-            state: crate::storage::IndexState::Public,
-            index_type: "BTREE".to_string(),
-            visible: true,
-            comment: String::new(),
-            vector: None,
-            fulltext: None,
-        },
-    )
-    .unwrap();
+    db.add_index("test.t", test_index("n_idx", &["n"], "BTREE"))
+        .unwrap();
 
     let table = db.table("test.t").unwrap();
     let index = table.indexes.iter().find(|i| i.name == "n_idx").unwrap();
@@ -21547,30 +18140,7 @@ fn v10_startup_validation_rebuilds_v9_index_file() {
     // to compare against after the forced rebuild.
     {
         let db = Database::open(dir.path()).unwrap();
-        db.create_table(
-            "t",
-            vec![ColumnDef {
-                name: "id".into(),
-                data_type: DataType::Int,
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: false,
-                primary_key: true,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            }],
-            vec!["id".into()],
-            vec![],
-        )
-        .unwrap();
+        simple_pk_table(&db, "t");
         let txn = db.begin_txn().unwrap();
         db.insert_rows(txn, "test.t", (0..8).map(|v| vec![Value::Int(v)]).collect())
             .unwrap();
@@ -21652,42 +18222,8 @@ fn create_reclaim_test_table(db: &Database) {
     db.create_table(
         "t",
         vec![
-            ColumnDef {
-                name: "id".into(),
-                data_type: DataType::Int,
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: false,
-                primary_key: true,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            },
-            ColumnDef {
-                name: "v".into(),
-                data_type: DataType::VarChar(Some(64)),
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: true,
-                primary_key: false,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            },
+            primary_column("id", DataType::Int),
+            nullable_column("v", DataType::VarChar(Some(64))),
         ],
         vec!["id".into()],
         vec![],
@@ -22019,42 +18555,8 @@ fn undo_buffer_crash_repairs_segment_and_rolls_back_loser() {
         db.create_table(
             "t",
             vec![
-                ColumnDef {
-                    name: "id".into(),
-                    data_type: DataType::Int,
-                    unsigned: false,
-                    zerofill: false,
-                    display_width: None,
-                    invisible: false,
-                    nullable: false,
-                    primary_key: true,
-                    unique: false,
-                    auto_increment: false,
-                    default: None,
-                    on_update: None,
-                    checks: Vec::new(),
-                    generated: None,
-                    charset: None,
-                    collation: None,
-                },
-                ColumnDef {
-                    name: "v".into(),
-                    data_type: DataType::Int,
-                    unsigned: false,
-                    zerofill: false,
-                    display_width: None,
-                    invisible: false,
-                    nullable: false,
-                    primary_key: false,
-                    unique: false,
-                    auto_increment: false,
-                    default: None,
-                    on_update: None,
-                    checks: Vec::new(),
-                    generated: None,
-                    charset: None,
-                    collation: None,
-                },
+                primary_column("id", DataType::Int),
+                required_column("v", DataType::Int),
             ],
             vec!["id".into()],
             vec![],
@@ -22143,42 +18645,8 @@ fn undo_delta_rewrite_reconstructs_old_versions_and_rolls_back() {
     db.create_table(
         "t",
         vec![
-            ColumnDef {
-                name: "id".into(),
-                data_type: DataType::Int,
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: false,
-                primary_key: true,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            },
-            ColumnDef {
-                name: "s".into(),
-                data_type: DataType::VarChar(Some(255)),
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: true,
-                primary_key: false,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            },
+            primary_column("id", DataType::Int),
+            nullable_column("s", DataType::VarChar(Some(255))),
         ],
         vec!["id".into()],
         vec![],
@@ -22262,60 +18730,9 @@ fn undo_delta_rewrite_covers_shrinking_decimal_and_mixed_null_changes() {
     db.create_table(
         "t",
         vec![
-            ColumnDef {
-                name: "id".into(),
-                data_type: DataType::Int,
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: false,
-                primary_key: true,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            },
-            ColumnDef {
-                name: "s".into(),
-                data_type: DataType::VarChar(Some(255)),
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: true,
-                primary_key: false,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            },
-            ColumnDef {
-                name: "d".into(),
-                data_type: DataType::Decimal(Some((20, 4))),
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: true,
-                primary_key: false,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            },
+            primary_column("id", DataType::Int),
+            nullable_column("s", DataType::VarChar(Some(255))),
+            nullable_column("d", DataType::Decimal(Some((20, 4)))),
         ],
         vec!["id".into()],
         vec![],
@@ -22506,42 +18923,8 @@ fn undo_disk_cap_softfail_warn_records_emissions() {
     db.create_table(
         "t",
         vec![
-            ColumnDef {
-                name: "id".into(),
-                data_type: DataType::Int,
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: false,
-                primary_key: true,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            },
-            ColumnDef {
-                name: "v".into(),
-                data_type: DataType::Int,
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: false,
-                primary_key: false,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            },
+            primary_column("id", DataType::Int),
+            required_column("v", DataType::Int),
         ],
         vec!["id".into()],
         vec![],
@@ -25799,27 +22182,6 @@ fn m7_normal_vector_dim_still_works() {
     std::mem::forget(db);
 }
 
-fn undo_pagein_int_col(name: &str, pk: bool) -> ColumnDef {
-    ColumnDef {
-        name: name.into(),
-        data_type: DataType::Int,
-        unsigned: false,
-        zerofill: false,
-        display_width: None,
-        invisible: false,
-        nullable: false,
-        primary_key: pk,
-        unique: false,
-        auto_increment: false,
-        default: None,
-        on_update: None,
-        checks: Vec::new(),
-        generated: None,
-        charset: None,
-        collation: None,
-    }
-}
-
 // Phase 1 (undo two-level mirror) — a consistent read whose required
 // undo record was *evicted from the in-memory mirror but still lives on
 // the segment file* must page it back in via `load_owned` rather than
@@ -25835,8 +22197,8 @@ fn mvcc_read_pages_in_evicted_undo_from_segment() {
     db.create_table(
         "t",
         vec![
-            undo_pagein_int_col("id", true),
-            undo_pagein_int_col("v", false),
+            primary_column("id", DataType::Int),
+            required_column("v", DataType::Int),
         ],
         vec!["id".into()],
         vec![],
@@ -25914,8 +22276,8 @@ fn undo_eviction_bounds_memory_yet_reads_and_rollback_stay_correct() {
     db.create_table(
         "t",
         vec![
-            undo_pagein_int_col("id", true),
-            undo_pagein_int_col("v", false),
+            primary_column("id", DataType::Int),
+            required_column("v", DataType::Int),
         ],
         vec!["id".into()],
         vec![],
@@ -26027,8 +22389,8 @@ fn undo_per_txn_cap_rejects_runaway_without_harming_others() {
     db.create_table(
         "t",
         vec![
-            undo_pagein_int_col("id", true),
-            undo_pagein_int_col("v", false),
+            primary_column("id", DataType::Int),
+            required_column("v", DataType::Int),
         ],
         vec!["id".into()],
         vec![],
@@ -26131,68 +22493,25 @@ fn undo_compaction_mode_parses_env() {
 /// scalar, compound, and string keys.
 #[test]
 fn rebuild_indexes_encoded_path_is_stable() {
-    fn col(name: &str, data_type: DataType, pk: bool) -> ColumnDef {
-        ColumnDef {
-            name: name.into(),
-            data_type,
-            unsigned: false,
-            zerofill: false,
-            display_width: None,
-            invisible: false,
-            nullable: false,
-            primary_key: pk,
-            unique: false,
-            auto_increment: false,
-            default: None,
-            on_update: None,
-            checks: Vec::new(),
-            generated: None,
-            charset: None,
-            collation: None,
-        }
-    }
-    fn idx(name: &str, columns: Vec<String>) -> IndexSchema {
-        IndexSchema {
-            global: None,
-            predicate: None,
-            readable_from_scn: 0,
-            index_id: 0,
-            name: name.into(),
-            columns,
-            column_prefix_lengths: Vec::new(),
-            column_directions: Vec::new(),
-            key_expressions: Vec::new(),
-            unique: false,
-            primary: false,
-            included_columns: Vec::new(),
-            state: crate::storage::IndexState::Public,
-            index_type: "BTREE".to_string(),
-            visible: true,
-            comment: String::new(),
-            vector: None,
-            fulltext: None,
-        }
-    }
-
     let dir = tempfile::tempdir().unwrap();
     let db = open_relaxed_test_db(dir.path());
     db.create_table(
         "t",
         vec![
-            col("id", DataType::Int, true),
-            col("a", DataType::Int, false),
-            col("b", DataType::Int, false),
-            col("s", DataType::VarChar(Some(64)), false),
+            primary_column("id", DataType::Int),
+            required_column("a", DataType::Int),
+            required_column("b", DataType::Int),
+            required_column("s", DataType::VarChar(Some(64))),
         ],
         vec!["id".into()],
         vec![],
     )
     .unwrap();
-    db.add_index("test.t", idx("a_idx", vec!["a".into()]))
+    db.add_index("test.t", test_index("a_idx", &["a"], "BTREE"))
         .unwrap();
-    db.add_index("test.t", idx("ab_idx", vec!["a".into(), "b".into()]))
+    db.add_index("test.t", test_index("ab_idx", &["a", "b"], "BTREE"))
         .unwrap();
-    db.add_index("test.t", idx("s_idx", vec!["s".into()]))
+    db.add_index("test.t", test_index("s_idx", &["s"], "BTREE"))
         .unwrap();
 
     let total: i64 = 500;
@@ -26479,42 +22798,8 @@ fn pmtx_test_table(db: &Database) {
     db.create_table(
         "pmtx",
         vec![
-            ColumnDef {
-                name: "id".into(),
-                data_type: DataType::Int,
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: false,
-                primary_key: true,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            },
-            ColumnDef {
-                name: "payload".into(),
-                data_type: DataType::VarChar(Some(64)),
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: true,
-                primary_key: false,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            },
+            primary_column("id", DataType::Int),
+            nullable_column("payload", DataType::VarChar(Some(64))),
         ],
         vec!["id".into()],
         vec![],
@@ -27271,11 +23556,11 @@ fn shared_operator_buffer_stats_can_follow_a_worker_context() {
 fn unpatchable_update_generates_one_sparse_undo_and_restores_snapshot() {
     let dir = tempfile::tempdir().unwrap();
     let db = open_memory_test_db(dir.path());
-    let mut value_column = undo_pagein_int_col("v", false);
+    let mut value_column = required_column("v", DataType::Int);
     value_column.nullable = true;
     db.create_table(
         "patch_preflight",
-        vec![undo_pagein_int_col("id", true), value_column],
+        vec![primary_column("id", DataType::Int), value_column],
         vec!["id".into()],
         vec![],
     )
@@ -27339,9 +23624,9 @@ fn unpatchable_update_generates_one_sparse_undo_and_restores_snapshot() {
 fn fixed_null_transitions_patch_shared_bitmap_bytes_and_preserve_old_versions() {
     let dir = tempfile::tempdir().unwrap();
     let db = open_memory_test_db(dir.path());
-    let mut columns = vec![undo_pagein_int_col("id", true)];
+    let mut columns = vec![primary_column("id", DataType::Int)];
     for i in 1..10 {
-        let mut column = undo_pagein_int_col(&format!("v{i}"), false);
+        let mut column = required_column(&format!("v{i}"), DataType::Int);
         column.nullable = true;
         columns.push(column);
     }
@@ -27418,11 +23703,11 @@ fn fixed_null_transitions_patch_shared_bitmap_bytes_and_preserve_old_versions() 
 fn fixed_null_bitmap_patch_replays_after_restart() {
     let dir = tempfile::tempdir().unwrap();
     let db = open_relaxed_test_db(dir.path());
-    let mut v = undo_pagein_int_col("v", false);
+    let mut v = required_column("v", DataType::Int);
     v.nullable = true;
     db.create_table(
         "null_redo",
-        vec![undo_pagein_int_col("id", true), v],
+        vec![primary_column("id", DataType::Int), v],
         vec!["id".into()],
         vec![],
     )
@@ -27906,71 +24191,15 @@ fn fulltext_unicode_prefix_generic_matches_fast_path() {
     db.create_table(
         "docs",
         vec![
-            ColumnDef {
-                name: "id".into(),
-                data_type: DataType::Int,
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: false,
-                primary_key: true,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            },
-            ColumnDef {
-                name: "body".into(),
-                data_type: DataType::VarChar(Some(255)),
-                unsigned: false,
-                zerofill: false,
-                display_width: None,
-                invisible: false,
-                nullable: true,
-                primary_key: false,
-                unique: false,
-                auto_increment: false,
-                default: None,
-                on_update: None,
-                checks: Vec::new(),
-                generated: None,
-                charset: None,
-                collation: None,
-            },
+            primary_column("id", DataType::Int),
+            nullable_column("body", DataType::VarChar(Some(255))),
         ],
         vec!["id".into()],
         vec![],
     )
     .unwrap();
-    db.add_index(
-        "test.docs",
-        IndexSchema {
-            global: None,
-            predicate: None,
-            readable_from_scn: 0,
-            index_id: 0,
-            name: "ft".into(),
-            columns: vec!["body".into()],
-            column_prefix_lengths: Vec::new(),
-            column_directions: Vec::new(),
-            key_expressions: Vec::new(),
-            unique: false,
-            primary: false,
-            included_columns: Vec::new(),
-            state: crate::storage::IndexState::Public,
-            index_type: "FULLTEXT".to_string(),
-            visible: true,
-            comment: String::new(),
-            vector: None,
-            fulltext: None,
-        },
-    )
-    .unwrap();
+    db.add_index("test.docs", test_index("ft", &["body"], "FULLTEXT"))
+        .unwrap();
 
     let txn = db.begin_txn().unwrap();
     db.insert_rows(
@@ -28362,13 +24591,7 @@ fn hunt1209_replicated_recovered_xa_decisions_release_reservations_and_locks() {
 fn unique_probe_releases_transaction_directory_with_live_repairs() {
     let dir = tempfile::tempdir().unwrap();
     let db = open_memory_test_db(dir.path());
-    db.create_table(
-        "probe",
-        vec![checkpoint_test_pk_column()],
-        vec!["id".into()],
-        vec![],
-    )
-    .unwrap();
+    simple_pk_table(&db, "probe");
     let table = db.table("probe").unwrap();
     let index = table.indexes.iter().find(|index| index.primary).unwrap();
     let key = IndexKey::from(vec![KeyPart::Int(1)]);
@@ -28407,13 +24630,7 @@ fn unique_probe_releases_transaction_directory_with_live_repairs() {
 fn unique_probe_retries_delete_rollback_aba() {
     let dir = tempfile::tempdir().unwrap();
     let db = open_memory_test_db(dir.path());
-    db.create_table(
-        "probe",
-        vec![checkpoint_test_pk_column()],
-        vec!["id".into()],
-        vec![],
-    )
-    .unwrap();
+    simple_pk_table(&db, "probe");
     let seed = db.begin_txn().unwrap();
     db.insert_rows(seed, "test.probe", vec![vec![Value::Int(1)]])
         .unwrap();
@@ -28454,13 +24671,7 @@ fn unique_probe_retries_key_change_and_preserves_old_snapshot() {
     ] {
         let dir = tempfile::tempdir().unwrap();
         let db = open_memory_test_db(dir.path());
-        db.create_table(
-            "probe",
-            vec![checkpoint_test_pk_column()],
-            vec!["id".into()],
-            vec![],
-        )
-        .unwrap();
+        simple_pk_table(&db, "probe");
         let seed = db.begin_txn().unwrap();
         db.insert_rows(seed, "test.probe", vec![vec![Value::Int(1)]])
             .unwrap();
@@ -28515,13 +24726,7 @@ fn unique_probe_retries_key_change_and_preserves_old_snapshot() {
 fn undo_append_cache_rearms_writer_after_empty_savepoint_rollback() {
     let dir = tempfile::tempdir().unwrap();
     let db = open_relaxed_test_db(dir.path());
-    db.create_table(
-        "undo_cache",
-        vec![checkpoint_test_pk_column()],
-        vec!["id".into()],
-        vec![],
-    )
-    .unwrap();
+    simple_pk_table(&db, "undo_cache");
     let seed = db.begin_txn().unwrap();
     db.insert_rows(seed, "test.undo_cache", vec![vec![Value::Int(1)]])
         .unwrap();
@@ -28568,13 +24773,7 @@ fn undo_append_cache_is_scoped_to_database_identity() {
     for value in [1, 10] {
         let dir = tempfile::tempdir().unwrap();
         let db = open_memory_test_db(dir.path());
-        db.create_table(
-            "undo_cache",
-            vec![checkpoint_test_pk_column()],
-            vec!["id".into()],
-            vec![],
-        )
-        .unwrap();
+        simple_pk_table(&db, "undo_cache");
         let seed = db.begin_txn().unwrap();
         db.insert_rows(seed, "test.undo_cache", vec![vec![Value::Int(value)]])
             .unwrap();
@@ -28655,13 +24854,7 @@ fn buffer_pool_sharded_hits_count_concurrent_resident_reads_exactly() {
 fn transaction_local_savepoint_tracks_index_repair_rollback_boundaries() {
     let dir = tempfile::tempdir().unwrap();
     let db = open_relaxed_test_db(dir.path());
-    db.create_table(
-        "repair_watermark",
-        vec![checkpoint_test_pk_column()],
-        vec!["id".into()],
-        vec![],
-    )
-    .unwrap();
+    simple_pk_table(&db, "repair_watermark");
     let seed = db.begin_txn().unwrap();
     db.insert_rows(seed, "test.repair_watermark", vec![vec![Value::Int(1)]])
         .unwrap();
@@ -28844,13 +25037,7 @@ fn bulk_load_candidate_does_not_read_a_retiring_index_generation() {
 fn bulk_index_planning_acquires_write_intent_before_opening_indexes() {
     let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
     let db = open_relaxed_test_db(dir.path());
-    db.create_table(
-        "test.ingest",
-        vec![checkpoint_test_pk_column()],
-        vec!["id".into()],
-        vec![],
-    )
-    .unwrap();
+    simple_pk_table(&db, "test.ingest");
     let table = db.table("test.ingest").unwrap();
     let publisher = db.begin_txn().unwrap();
     let loader = db.begin_txn().unwrap();
@@ -28869,13 +25056,7 @@ fn bulk_index_planning_acquires_write_intent_before_opening_indexes() {
 fn round2_load_index_builder_reserves_unique_keys_before_publication() {
     let dir = tempfile::tempdir().unwrap();
     let db = open_memory_test_db(dir.path());
-    db.create_table(
-        "test.round2_bulk",
-        vec![checkpoint_test_pk_column()],
-        vec!["id".into()],
-        vec![],
-    )
-    .unwrap();
+    simple_pk_table(&db, "test.round2_bulk");
     let table = db.table("test.round2_bulk").unwrap();
     let first = db.begin_txn().unwrap();
     let second = db.begin_txn().unwrap();
@@ -29338,13 +25519,7 @@ fn replica_restart_preserves_active_source_rows_until_source_commit() {
     let next_lsn;
     {
         let db = open_relaxed_test_db(dir.path());
-        db.create_table(
-            "replica_active",
-            vec![checkpoint_test_pk_column()],
-            vec!["id".into()],
-            vec![],
-        )
-        .unwrap();
+        simple_pk_table(&db, "replica_active");
         let seed = db.begin_txn().unwrap();
         db.insert_rows(seed, "test.replica_active", vec![vec![Value::Int(1)]])
             .unwrap();
@@ -30189,13 +26364,7 @@ fn compact_memory_seed_preserves_dictionary_rows_roots_and_private_mutations() {
                         .scan_dd_table(crate::storage::data_dictionary::DD_TABLES)
                         .unwrap()
                         .len();
-                    db.create_table(
-                        "private_only",
-                        vec![checkpoint_test_pk_column()],
-                        vec!["id".into()],
-                        vec![],
-                    )
-                    .unwrap();
+                    simple_pk_table(&db, "private_only");
                     assert_eq!(
                         db.scan_dd_table(crate::storage::data_dictionary::DD_TABLES)
                             .unwrap()
@@ -31367,8 +27536,8 @@ fn buffered_partial_index_insert_recovers_and_rolls_back_across_leaf_boundaries(
         db.create_table(
             "partial_insert",
             vec![
-                concurrent_index_test_column("id", true),
-                concurrent_index_test_column("v", false),
+                primary_column("id", DataType::Int),
+                required_column("v", DataType::Int),
             ],
             vec!["id".into()],
             vec![crate::parser::IndexDef {
@@ -31440,8 +27609,8 @@ fn buffered_resident_heap_and_index_inserts_recover_and_rollback_together() {
         db.create_table(
             "buffered_insert",
             vec![
-                concurrent_index_test_column("id", true),
-                concurrent_index_test_column("v", false),
+                primary_column("id", DataType::Int),
+                required_column("v", DataType::Int),
             ],
             vec!["id".into()],
             vec![],
@@ -31525,13 +27694,7 @@ fn buffered_resident_heap_and_index_inserts_recover_and_rollback_together() {
 fn buffered_page_publication_fences_a_concurrent_wal_drain() {
     let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
     let db = Arc::new(open_relaxed_test_db(dir.path()));
-    db.create_table(
-        "publish_fence",
-        vec![concurrent_index_test_column("id", true)],
-        vec!["id".into()],
-        vec![],
-    )
-    .unwrap();
+    simple_pk_table(&db, "publish_fence");
     let seed = db.begin_dml_txn().unwrap();
     let ids = db
         .insert_rows(seed, "test.publish_fence", vec![vec![Value::Int(1)]])
@@ -31621,11 +27784,11 @@ fn deferred_wal_page_budget_releases_headroom_for_eager_progress() {
 fn buffered_heap_update_recovery_preserves_whole_row_fences_under_pin_pressure() {
     let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
     let db = Database::open_with_durability(dir.path(), DurabilityMode::Strict).unwrap();
-    let mut value = concurrent_index_test_column("v", false);
+    let mut value = required_column("v", DataType::Int);
     value.data_type = DataType::VarChar(Some(1000));
     db.create_table(
         "redo_order",
-        vec![concurrent_index_test_column("id", true), value],
+        vec![primary_column("id", DataType::Int), value],
         vec!["id".into()],
         vec![],
     )
@@ -32494,13 +28657,7 @@ fn private_heap_page_builder_matches_canonical_page_images_and_row_ids() {
 fn release1106_heap_meta_redo_allocates_extent_before_online_open() {
     let dir = tempfile::tempdir().unwrap();
     let db = open_relaxed_test_db(dir.path());
-    db.create_table(
-        "test.extent",
-        vec![checkpoint_test_pk_column()],
-        vec!["id".into()],
-        vec![],
-    )
-    .unwrap();
+    simple_pk_table(&db, "test.extent");
     let table = db.table("test.extent").unwrap();
     db.flush_dirty_data().unwrap();
     let path = db.table_path(table.id);
@@ -32812,13 +28969,7 @@ fn replication_visibility_proof_uses_wal_pressure_emergency_path() {
 fn storage_release1121_buffered_insert_delete_preserves_wal_order() {
     let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
     let db = open_relaxed_test_db(dir.path());
-    db.create_table(
-        "wal_order",
-        vec![concurrent_index_test_column("id", true)],
-        vec!["id".into()],
-        vec![],
-    )
-    .unwrap();
+    simple_pk_table(&db, "wal_order");
     let seed = db.begin_dml_txn().unwrap();
     db.insert_rows(
         seed,
@@ -32873,13 +29024,7 @@ fn storage_release1121_eager_index_fallbacks_publish_the_parked_prefix() {
     ] {
         let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
         let db = open_relaxed_test_db(dir.path());
-        db.create_table(
-            "fallbacks",
-            vec![concurrent_index_test_column("id", true)],
-            vec!["id".into()],
-            vec![],
-        )
-        .unwrap();
+        simple_pk_table(&db, "fallbacks");
         let table = db.table("test.fallbacks").unwrap();
         let seed: Vec<_> = (1..=50)
             .map(|id| IndexEntry {

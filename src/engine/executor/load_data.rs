@@ -4984,7 +4984,7 @@ impl CompiledLoadRowProgram {
                     }
                 }
                 CoercionOp::Date => {
-                    let days = crate::storage::parse_date_to_days_bytes(field)?;
+                    let days = parse_load_date_field(field)?;
                     if self.indexed_columns[field_idx] {
                         index_value_scratch[field_idx] = Value::Date(days);
                     }
@@ -5455,6 +5455,38 @@ fn unescape_field(field: &[u8]) -> Vec<u8> {
     out
 }
 
+// LOAD fields are character inputs, even in the direct binary-payload path.
+// Keep the canonical ASCII fast path; compact text must use character field
+// widths rather than the numeric parser's implicit leading zero padding.
+#[inline]
+fn parse_load_date_field(field: &[u8]) -> Result<i32, QueryError> {
+    if field.get(4) == Some(&b'-') && field.get(7) == Some(&b'-') {
+        return crate::storage::parse_date_to_days_bytes(field);
+    }
+    let text = load_utf8(field)?;
+    let trimmed = text.trim();
+    let unsigned = trimmed.strip_prefix('+').unwrap_or(trimmed);
+    let integer = unsigned
+        .split_once('.')
+        .map_or(unsigned, |(digits, _)| digits);
+    if !integer.is_empty()
+        && integer.bytes().all(|b| b.is_ascii_digit())
+        && unsigned.bytes().any(|b| matches!(b, b'1'..=b'9'))
+    {
+        let parts =
+            crate::util::temporal::parse_compact_datetime_string(trimmed).ok_or_else(|| {
+                error(
+                    crate::error::catalog::ER_TRUNCATED_WRONG_VALUE,
+                    format!("incorrect date value: '{text}'"),
+                )
+            })?;
+        return crate::storage::parse_date_to_days_bytes(
+            format!("{:04}-{:02}-{:02}", parts.year, parts.month, parts.day).as_bytes(),
+        );
+    }
+    crate::storage::parse_date_to_days_bytes(field)
+}
+
 /// Coerce a field from a borrowed byte slice, avoiding allocation for int fast paths.
 #[inline]
 fn coerce_field_borrowed(field_bytes: &[u8], op: &CoercionOp) -> Result<Value, QueryError> {
@@ -5550,7 +5582,7 @@ fn coerce_field_borrowed_strict(field_bytes: &[u8], op: &CoercionOp) -> Result<V
             // run on each cell. profile-p2-fix3 attributed ~7% of
             // worker CPU to that trim alone on sf=1 lineitem (three
             // DATE columns × 6M rows).
-            crate::storage::parse_date_to_days_bytes(field_bytes).map(Value::Date)
+            parse_load_date_field(field_bytes).map(Value::Date)
         }
         CoercionOp::Time => match std::str::from_utf8(field_bytes) {
             Ok(s) => crate::storage::parse_time_to_micros(s).map(Value::Time),
@@ -8869,7 +8901,8 @@ mod tests {
             input.push_str(tail);
             let mut outputs = Vec::new();
             for degree in [1, 4] {
-                let table = format!("warn_{case}_{degree}");
+                // Compare full diagnostics, including the target table identity.
+                let table = format!("warn_{case}");
                 engine.execute(&format!("CREATE TABLE {table} (id INT PRIMARY KEY, n TINYINT NOT NULL, amount DECIMAL(8,2), note VARCHAR(8))")).unwrap();
                 let before = engine.db.load_shadow_perf_snapshot()[0];
                 let diagnostics = import_local_for_test(&engine, &table, degree, &input);
@@ -8885,7 +8918,13 @@ mod tests {
                 else {
                     panic!("expected rows")
                 };
+                if case == "range" {
+                    let details = diagnostics.1.iter().next().unwrap().details().unwrap();
+                    assert_eq!(details.table.as_deref(), Some(table.as_str()));
+                    assert_eq!(details.row_number, Some(5001));
+                }
                 outputs.push((rows.rows, diagnostics));
+                engine.execute(&format!("DROP TABLE {table}")).unwrap();
             }
             assert_eq!(outputs[0], outputs[1], "case={case}");
         }

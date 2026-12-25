@@ -10,6 +10,7 @@ pub(super) use operators::{
     SOUNDS_LIKE_OP,
 };
 
+pub(in crate::parser) mod json_table;
 mod json_value;
 pub(super) use json_value::parse_prefix as parse_json_value_prefix;
 

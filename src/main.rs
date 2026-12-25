@@ -37,6 +37,12 @@ const WB_BANNER: &str = r#"
 "#;
 
 fn main() -> std::io::Result<()> {
+    // Set once before any workers start; new data and WAL files are private.
+    #[cfg(unix)]
+    unsafe {
+        let previous = libc::umask(0o077);
+        libc::umask(previous | 0o077);
+    }
     let startup_started = Instant::now();
     let mut args = std::env::args_os().skip(1);
     let first_arg = args.next();
@@ -161,8 +167,10 @@ fn run_server(startup: StartupConfig, startup_started: Instant) -> std::io::Resu
             let n = std::thread::available_parallelism()
                 .map(|n| n.get())
                 .unwrap_or(4);
-            n.saturating_mul(4).max(16)
+            wodenbase::util::connection_dispatch::default_worker_count(n)
         });
+    #[cfg(target_os = "linux")]
+    wodenbase::util::system_memory::log_allocator_policy(worker_threads);
     #[cfg(unix)]
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -290,6 +298,14 @@ async fn async_main(startup: StartupConfig, startup_started: Instant) -> std::io
         None
     };
 
+    // Use the runtime's blocking executor so provider initialization can
+    // overlap storage recovery without occupying a reactor or initializing
+    // the SQL pool before its memory budget is established.
+    #[cfg(windows)]
+    let tls_acceptor = config.mysql_tls_acceptor()?;
+    #[cfg(windows)]
+    let tls_random = start_tls_random(tls_acceptor.as_ref().or(rest_tls.as_ref()));
+
     let log_config = QueryLogConfig::with_slow_sql_threshold_ms(config.slow_sql_ms);
     let registry = Arc::new(SessionRegistry::new());
     let repository = startup_config::var_os("WB_BACKUP_REPOSITORY").map(PathBuf::from);
@@ -391,29 +407,12 @@ async fn async_main(startup: StartupConfig, startup_started: Instant) -> std::io
         wodenbase::admin::context::finish_startup(engine.db_handle(), remote)
             .map_err(startup_error)?;
     }
-    let tls_acceptor = match (config.ssl_mode, &config.ssl_cert, &config.ssl_key) {
-        (SslMode::Disabled, Some(_), _) | (SslMode::Disabled, _, Some(_)) => {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "--ssl-mode disabled cannot be combined with --ssl-cert/--ssl-key",
-            ))
-        }
-        (SslMode::Disabled, None, None) => None,
-        (SslMode::Auto, Some(cert), Some(key)) => load_or_generate_tls_acceptor(Some((cert, key)))?,
-        (SslMode::Auto, Some(_), None) => {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "--ssl-cert requires --ssl-key or WB_SSL_KEY",
-            ))
-        }
-        (SslMode::Auto, None, Some(_)) => {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "--ssl-key requires --ssl-cert or WB_SSL_CERT",
-            ))
-        }
-        (SslMode::Auto, None, None) => load_or_generate_tls_acceptor(None)?,
-    };
+    #[cfg(not(windows))]
+    let tls_acceptor = config.mysql_tls_acceptor()?;
+    #[cfg(windows)]
+    if let Some(task) = tls_random {
+        task.await.map_err(std::io::Error::other)??;
+    }
     let ssl_status = match (config.ssl_mode, config.ssl_cert.is_some()) {
         (SslMode::Disabled, _) => "disabled",
         (SslMode::Auto, true) => "enabled (configured certificate)",
@@ -497,7 +496,56 @@ impl SslMode {
     }
 }
 
+// Both listeners use the same AWS-LC provider. Its first random request
+// can perform expensive process-wide initialization on Windows. Exercise
+// the actual configured provider once, without retaining or reusing bytes.
+#[cfg(any(windows, test))]
+fn start_tls_random(
+    acceptor: Option<&tokio_rustls::TlsAcceptor>,
+) -> Option<tokio::task::JoinHandle<std::io::Result<()>>> {
+    let random = acceptor?.config().crypto_provider().secure_random;
+    Some(tokio::task::spawn_blocking(move || {
+        let started = Instant::now();
+        random
+            .fill(&mut [0; 32])
+            .map_err(|_| std::io::Error::other("TLS secure random initialization failed"))?;
+        log_startup_debug(format_args!(
+            "wodenbase startup: tls_random_init={}ms",
+            started.elapsed().as_millis()
+        ));
+        Ok(())
+    }))
+}
+
 impl Config {
+    fn mysql_tls_acceptor(&self) -> std::io::Result<Option<tokio_rustls::TlsAcceptor>> {
+        Ok(match (self.ssl_mode, &self.ssl_cert, &self.ssl_key) {
+            (SslMode::Disabled, Some(_), _) | (SslMode::Disabled, _, Some(_)) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "--ssl-mode disabled cannot be combined with --ssl-cert/--ssl-key",
+                ))
+            }
+            (SslMode::Disabled, None, None) => None,
+            (SslMode::Auto, Some(cert), Some(key)) => {
+                load_or_generate_tls_acceptor(Some((cert, key)))?
+            }
+            (SslMode::Auto, Some(_), None) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "--ssl-cert requires --ssl-key or WB_SSL_KEY",
+                ))
+            }
+            (SslMode::Auto, None, Some(_)) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "--ssl-key requires --ssl-cert or WB_SSL_CERT",
+                ))
+            }
+            (SslMode::Auto, None, None) => load_or_generate_tls_acceptor(None)?,
+        })
+    }
+
     fn from_startup() -> Self {
         let host = startup_config::var("WB_HOST")
             .ok()
@@ -586,4 +634,57 @@ fn print_help() {
          \x20 -h, --help                      Print this help",
         default_port = startup_config::DEFAULT_PORT,
     );
+}
+
+#[cfg(test)]
+mod tls_startup_tests {
+    use super::*;
+    use tokio_rustls::rustls::crypto::{aws_lc_rs, GetRandomFailed, SecureRandom};
+    use tokio_rustls::rustls::{server::ResolvesServerCertUsingSni, ServerConfig};
+
+    #[test]
+    fn disabled_tls_needs_no_random_worker() {
+        assert!(start_tls_random(None).is_none());
+    }
+
+    #[tokio::test]
+    async fn checks_the_listener_provider_and_propagates_failure() {
+        #[derive(Debug)]
+        struct Unavailable;
+        impl SecureRandom for Unavailable {
+            fn fill(&self, _: &mut [u8]) -> Result<(), GetRandomFailed> {
+                Err(GetRandomFailed)
+            }
+        }
+        let mut provider = aws_lc_rs::default_provider();
+        provider.secure_random = &Unavailable;
+        let config = ServerConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_cert_resolver(Arc::new(ResolvesServerCertUsingSni::new()));
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let error = start_tls_random(Some(&acceptor))
+            .unwrap()
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(error.to_string().contains("TLS secure random"));
+    }
+
+    #[tokio::test]
+    async fn startup_keeps_the_configured_listener_and_groups() {
+        let listener = load_or_generate_tls_acceptor(None).unwrap().unwrap();
+        let original = listener.config().clone();
+        start_tls_random(Some(&listener))
+            .unwrap()
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(Arc::ptr_eq(listener.config(), &original));
+        assert_eq!(
+            original.crypto_provider().kx_groups[0].name(),
+            tokio_rustls::rustls::NamedGroup::X25519MLKEM768
+        );
+    }
 }

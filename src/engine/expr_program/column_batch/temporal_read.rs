@@ -208,7 +208,7 @@ impl TemporalRead {
             Kind::Week => i64::from(crate::engine::expr::mysql_calc_week(date, self.mode).1),
             Kind::YearWeek => {
                 let (y, w) = crate::engine::expr::mysql_calc_week(date, self.mode);
-                i64::from(y) * 100 + i64::from(w)
+                i64::from((i64::from(y) * 100 + i64::from(w)) as u32)
             }
             Kind::LastDay => {
                 let last = match date.month() {

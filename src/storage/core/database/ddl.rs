@@ -1067,6 +1067,13 @@ fn validate_mysql_identifier(name: &str) -> Result<(), QueryError> {
     }
 }
 
+fn validate_mysql_column_identifier(name: &str) -> Result<(), QueryError> {
+    if name.is_empty() {
+        return Err(error(crate::error::catalog::ER_WRONG_COLUMN_NAME, "Incorrect column name ''"));
+    }
+    validate_mysql_identifier(name)
+}
+
 fn validate_vector_declaration(
     dim: Option<u32>,
     datatype: crate::vector::VectorDataType,
@@ -1097,7 +1104,7 @@ fn validate_create_table_identifiers(
         ));
     }
     for column in columns {
-        validate_mysql_identifier(&column.name)?;
+        validate_mysql_column_identifier(&column.name)?;
         if let crate::parser::DataType::Vector(dim, datatype) = column.data_type {
             validate_vector_declaration(dim, datatype)?;
         }
@@ -1113,7 +1120,7 @@ fn validate_table_column_identifiers(table: &TableSchema) -> Result<(), QueryErr
         ));
     }
     for (_, column) in table.iter_visible_columns() {
-        validate_mysql_identifier(&column.name)?;
+        validate_mysql_column_identifier(&column.name)?;
         if let DataTypeKind::Vector { dim, datatype } = column.data_type {
             validate_vector_declaration(dim, datatype)?;
         }
@@ -4949,10 +4956,11 @@ impl Database {
         for action in actions {
             match action {
                 A::AddColumn(column) | A::ModifyColumn(column) => {
-                    validate_mysql_identifier(&column.name)?
+                    validate_mysql_column_identifier(&column.name)?
                 }
-                A::ChangeColumn { new_def, .. } => validate_mysql_identifier(&new_def.name)?,
-                A::RenameColumn { new_name, .. } | A::RenameIndex { new_name, .. } => {
+                A::ChangeColumn { new_def, .. } => validate_mysql_column_identifier(&new_def.name)?,
+                A::RenameColumn { new_name, .. } => validate_mysql_column_identifier(new_name)?,
+                A::RenameIndex { new_name, .. } => {
                     validate_mysql_identifier(new_name)?
                 }
                 A::RenameTable { new_name } => {

@@ -11,7 +11,7 @@ can remain on a Windows drive:
 
 ```bash
 install -d -m 700 "$HOME/wodenbase-data"
-/mnt/c/d/wodenbase/wodenbase --data-dir "$HOME/wodenbase-data" --host 127.0.0.1 --port 8738
+/mnt/c/d/wodenbase/wodenbase --data-dir "$HOME/wodenbase-data" --port 8738
 ```
 
 Use the same Linux account for each start. The default `--data-dir ./data` is

@@ -212,6 +212,125 @@ fn rls_plan_identity_validation_preserves_alternating_parameter_signatures() {
     }
 }
 
+fn has_policy_barrier(plan: &PhysicalPlan) -> bool {
+    plan.any(|node| match node {
+        PhysicalPlan::SeqScan { filter, .. }
+        | PhysicalPlan::ZoneMapScan { filter, .. }
+        | PhysicalPlan::IndexLookup { filter, .. } => matches!(filter, Some(Expr::Case { .. })),
+        _ => false,
+    })
+}
+
+/// Admission must recognize numeric placeholders before execution installs
+/// the bindings. Otherwise the cached policy barrier prevents a point lookup.
+#[test]
+fn rls_admission_keeps_index_access_for_numeric_literals() {
+    let (_dir, engine, mut root) = fixture();
+    for sql in [
+        "CREATE POLICY tenant ON secured USING (tenant_id=CAST(RLS_CONTEXT('tenant_id') AS UNSIGNED))",
+        "GRANT RLS_CONTEXT_ADMIN ON *.* TO alice",
+    ] {
+        engine.execute_with_session(&mut root, sql).unwrap();
+    }
+    let mut alice = user("alice", 2);
+    engine
+        .execute_with_session(&mut alice, "SET RLS CONTEXT 'tenant_id'='1'")
+        .unwrap();
+    let mut plan = |sql: &str| {
+        let admitted = engine
+            .prepare_execution(&mut alice, sql, None, &[])
+            .unwrap()
+            .unwrap();
+        let memo = admitted.select.as_ref().expect("admission compiles a plan");
+        let plan = Arc::clone(&memo.compiled.physical);
+        drop(admitted);
+        (plan, rows(&engine, &mut alice, sql))
+    };
+
+    let (numeric, visible) = plan("SELECT payload FROM secured WHERE id=1");
+    assert!(
+        numeric
+            .any(|node| matches!(node, PhysicalPlan::IndexLookup { index, .. } if index.primary)),
+        "{numeric:?}"
+    );
+    assert!(!has_policy_barrier(&numeric));
+    assert_eq!(visible, vec![vec![Value::String("one".into())]]);
+    // The same shape reuses the plan and still applies the policy.
+    let (reused, hidden) = plan("SELECT payload FROM secured WHERE id=2");
+    assert!(Arc::ptr_eq(&numeric, &reused));
+    assert!(hidden.is_empty());
+
+    // Comparing a number with text can raise a diagnostic for a hidden row,
+    // so that shape must keep the policy in front of the user predicate.
+    let (text, visible) = plan("SELECT payload FROM secured WHERE id='1'");
+    assert!(has_policy_barrier(&text), "{text:?}");
+    assert_eq!(visible, vec![vec![Value::String("one".into())]]);
+}
+
+#[test]
+fn rls_prepared_plan_preserves_barriers_across_decimal_and_year_bindings() {
+    use crate::engine::api::PreparedSelectMemoState;
+
+    let (_dir, engine, mut root) = fixture();
+    engine
+        .execute_with_session(
+            &mut root,
+            "CREATE POLICY tenant ON secured USING (tenant_id=1)",
+        )
+        .unwrap();
+    let mut alice = user("alice", 2);
+    let sql = "SELECT payload FROM secured WHERE id=?";
+    let parsed = engine.prepare_cached(&mut alice, sql, 1).unwrap();
+    let mut state = PreparedSelectMemoState::default();
+
+    // A decimal followed by YEAR must restore the barrier. Switching back
+    // to a wide decimal must not inherit the YEAR plan either.
+    let wide = Value::DecimalWide(Box::new(crate::types::DecimalWide {
+        magnitude: num_bigint::BigInt::from(10).pow(40),
+        scale: 30,
+    }));
+    for (value, barrier, visible) in [
+        (Value::Decimal128(10_i128.pow(20), 20), false, true),
+        (Value::Year(124), true, false),
+        (wide, false, false),
+        (Value::Year(124), true, false),
+        (Value::Int(1), false, true),
+        (Value::String("2".into()), true, false),
+        (Value::Int(2), false, false),
+        (Value::Null, false, false),
+    ] {
+        let response = engine
+            .execute_prepared_select(
+                &mut alice,
+                &mut state,
+                &parsed,
+                sql,
+                std::slice::from_ref(&value),
+            )
+            .expect("compiled SELECT")
+            .unwrap()
+            .materialize()
+            .unwrap();
+        let QueryResponse::ResultSet(result) = response else {
+            panic!("expected rows")
+        };
+        let expected = if visible {
+            vec![vec![Value::String("one".into())]]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(result.rows, expected, "{value:?}");
+        let PreparedSelectMemoState::Ready(memo) = &state else {
+            panic!("expected compiled plan")
+        };
+        assert_eq!(
+            has_policy_barrier(&memo.compiled.physical),
+            barrier,
+            "{value:?}"
+        );
+    }
+}
+
 #[test]
 fn rls_plan_identity_validation_matches_session_signature_invalidation() {
     let (_dir, engine, session) = fixture();

@@ -27,6 +27,7 @@ Modifies rows that match the condition. Supports single-table and joined/multi-t
 - The multi-table form can join to filter rows and update the declared targets; RETURNING is supported only for execution forms that actually modify a single target table.
 - Assignments honor column types, sql_mode, generated columns, CHECK, foreign keys, triggers, and unique key constraints.
 - `IGNORE` downgrades only row-level errors that are permitted to become warnings.
+- Column conversion errors and warnings report one-based input positions. An unordered single-table scan counts rows examined even when a residual `WHERE` condition rejects them. An ordered update counts rows in update order. A join uses the first matching joined row for each target. The access plan can change which rows are examined, so positions may differ between plans.
 - Returns affected rows; CLIENT_FOUND_ROWS affects whether matched rows or actually changed rows are reported.
 - UPDATE acquires row locks and the necessary metadata locks; on failure, statement-level changes are rolled back, while committing or rolling back an explicit transaction remains the user's decision.
 

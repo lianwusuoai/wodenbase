@@ -804,10 +804,7 @@ pub(crate) fn register(reg: &mut Registry) {
         |_ctx: &mut WriteCtx<'_>, v: SysVarValue| -> Result<(), QueryError> {
             let raw = v.as_str().unwrap_or("");
             match crate::wal::WalSyncMethod::parse(raw) {
-                Some(method) => {
-                    crate::wal::set_wal_sync_method(method);
-                    Ok(())
-                }
+                Some(method) => crate::wal::set_wal_sync_method(method),
                 None => Err(crate::storage::error(
                     crate::error::catalog::ER_WRONG_VALUE_FOR_VAR,
                     &format!("Variable 'wb_wal_sync_method' can't be set to the value of '{raw}'"),

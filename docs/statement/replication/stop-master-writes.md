@@ -15,11 +15,12 @@ Freezes new writes on the native master, waits for active writers to drain, and 
 
 - Allowed only on a master; WAIT defaults to 30 seconds with a range of 1..3600.
 - On success it checkpoints and returns Fence_LSN, Timeline_ID, and Fence_Token for use by a planned PROMOTE.
-- After a timeout the master stays frozen; resolve the writers before continuing the switch, or run RESUME MASTER WRITES.
+- The master persists a provisional fence before draining writers. Require a successful STOP result before promotion or demotion. Resolve the blockers and obtain a fresh fence.
+- If persisting the provisional fence fails, the running master clears its write freeze, even on a repeated STOP. Keep application writes blocked externally and check the master's state before proceeding.
 
 ## Privileges, Results, and Operational Details
 
-Requires SYSTEM_VARIABLES_ADMIN on the native master. The returned fence fields are Fence_LSN (BIGINT), Timeline_ID and Fence_Token (strings); record all of them for a planned switch. WAIT defaults to 30 seconds and accepts 1..3600. Active writers and conflicting snapshot/apply work can delay the fence. Timeout or KILL QUERY does not automatically unfreeze; inspect the persisted fence before retrying or RESUME MASTER WRITES.
+Requires `SYSTEM_VARIABLES_ADMIN` on the native master. Record `Fence_LSN` (BIGINT), `Timeline_ID` and `Fence_Token` (strings) together. A timeout or `KILL QUERY` during the wait leaves the provisional fence in place. To cancel a switch, use [RESUME MASTER WRITES](resume-master-writes.md) only while the old master remains the sole writer. See [planned switchover](../../native-replication.md#planned-switchover).
 
 ## Examples
 

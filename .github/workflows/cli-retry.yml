@@ -1,0 +1,54 @@
+name: Retry unassigned CLI macOS job
+
+on:
+  workflow_run:
+    workflows: [wodenbase CLI]
+    branches: [main]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  retry:
+    if: >-
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.path == '.github/workflows/cli.yml' &&
+      github.event.workflow_run.conclusion == 'failure' &&
+      github.event.workflow_run.run_attempt <= 3
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: write
+      checks: read
+    steps:
+      # A job that never gets a runner cannot retry from inside the matrix.
+      # Use only GitHub metadata here. Never check out or run the triggering code.
+      - name: Retry if GitHub could not allocate the Mac
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+        shell: bash
+        run: |
+          repo="repos/$GITHUB_REPOSITORY"
+          # Query the latest jobs so a manual rerun takes precedence.
+          candidate=$(gh api "$repo/actions/runs/$RUN_ID/jobs" | jq -r --argjson attempt "$ATTEMPT" '
+            [.jobs[] | select(.conclusion != "success")]
+            | select(length == 1) | .[0]
+            | select(.run_attempt == $attempt and .name == "Client (macos-15)"
+                     and .conclusion == "cancelled" and (.steps | length) == 0
+                     and (.runner_name // "") == "")
+            | [.id, (.check_run_url | split("/") | last)] | @tsv')
+          if [[ -z "$candidate" ]]; then
+            echo "No unassigned macOS job eligible for retry."
+            exit 0
+          fi
+          read -r job_id check_id <<< "$candidate"
+          unassigned=$(gh api "$repo/check-runs/$check_id/annotations" | jq '
+            any(.[]; .annotation_level == "failure" and
+                (.message | startswith("The job was not acquired by Runner of type hosted")))')
+          if [[ "$unassigned" == true ]]; then
+            echo "Retrying unassigned macOS job $job_id."
+            gh api --method POST "$repo/actions/jobs/$job_id/rerun"
+          else
+            echo "No hosted runner allocation error. Leaving the run unchanged."
+          fi

@@ -928,7 +928,7 @@ fn scan_replay_segment(
     let mut stats = WalStats::default();
     let mut txn_last_lsn = hashbrown::HashMap::<u64, u64, ahash::RandomState>::default();
     let mut max_source_time = 0;
-    let mut last_lsn = 0;
+    let mut last_lsn = 0u64;
     let (next_lsn, end) = visit_segment_records_located_with_mode(
         path,
         id,
@@ -1227,6 +1227,13 @@ impl LogManager {
         data_dir: &Path,
         mode: WalReadMode,
     ) -> Result<ReplayScan, QueryError> {
+        // Inspect the full retained sequence before opening a writer that
+        // may trim an incomplete active tail.
+        let mode = if mode == WalReadMode::Recovery {
+            WalReadMode::RecoveryPreview
+        } else {
+            mode
+        };
         let discovered = discover_segments(&crate::storage::naming::system_wal_dir(data_dir))?;
         if discovered.len() > 0x0100_0000 {
             return Err(corrupt_directory());
@@ -1280,7 +1287,7 @@ impl LogManager {
             budget_id: NEXT_REPLAY_BUDGET_ID.fetch_add(1, Ordering::Relaxed),
             budgets: parking_lot::Mutex::new(Vec::new()),
         };
-        let mut last_lsn = 0;
+        let mut last_lsn = 0u64;
         let mut next_lsn = FIRST_LSN;
         let mut end_offset = 0;
         for job in jobs {

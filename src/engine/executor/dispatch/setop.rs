@@ -159,6 +159,33 @@ pub(in crate::engine::executor) fn execute_set_operation_dispatch(
     execute_set_operation_unlimited(db, session, stmt, registry)
 }
 
+// A lateral input needs the row produced by its left sibling. Detect it
+// before opening *any* inline derived source, so falling back to branch
+// execution cannot evaluate earlier branches twice.
+fn requires_branch_execution<'q>(query: impl Into<crate::parser::QueryRef<'q>>) -> bool {
+    use crate::parser::QueryRef;
+    match query.into() {
+        QueryRef::Select(select) => select
+            .joins
+            .iter()
+            .any(|j| j.lateral && j.derived.is_some()),
+        QueryRef::SetOperation(set) => {
+            requires_branch_execution(&set.left) || requires_branch_execution(&set.right)
+        }
+        QueryRef::WithCte(with) => {
+            with.ctes
+                .iter()
+                .any(|cte| requires_branch_execution(&cte.query))
+                || requires_branch_execution(&with.body)
+        }
+        QueryRef::Rrf(rrf) => rrf
+            .branches
+            .iter()
+            .any(|b| requires_branch_execution(&b.query)),
+        QueryRef::Other(_) => false,
+    }
+}
+
 fn execute_set_operation_unlimited(
     db: &Arc<Database>,
     session: &mut SessionContext,
@@ -226,7 +253,7 @@ fn execute_set_operation_unlimited(
     } else {
         tx::current_transaction_read_select_view(db, session)?
     };
-    {
+    if !requires_branch_execution(&physical_statement) {
         let mut inline_ctes = std::collections::HashMap::new();
         materialize_setop_inline_derived(
             db,
@@ -282,7 +309,9 @@ fn execute_set_operation_unlimited(
         && offset.is_none()
     {
         let left = execute_qualified_statement(db, session, left.into_statement(), registry)?;
-        let right = execute_qualified_statement(db, session, right.into_statement(), registry)?;
+        let right = crate::engine::executor::select::stream::with_deferred_producer(|| {
+            execute_qualified_statement(db, session, right.into_statement(), registry)
+        })?;
         return chained_union_all(left, right);
     }
     // A branch may run on the streaming path (e.g. an aggregating SELECT that
@@ -403,6 +432,7 @@ fn unify_setop_approximate_column_metadata(left: &mut [Column], right: &mut [Col
             column.source.table.clear();
             column.source.org_table.clear();
             column.source.org_name.clear();
+            column.source.derived_origin = None;
             column.source.wire_type = None;
             column.source.length = None;
             column.source.numeric_precision = merged_spec.map(|spec| spec.0);
@@ -470,6 +500,7 @@ pub(crate) fn unify_setop_declared_column_metadata(
             column.source.table.clear();
             column.source.org_table.clear();
             column.source.org_name.clear();
+            column.source.derived_origin = None;
             descriptor.apply_to_source(&mut column.source);
         }
     }
@@ -724,6 +755,7 @@ fn unify_setop_numeric_columns(
                 column.source.table.clear();
                 column.source.org_table.clear();
                 column.source.org_name.clear();
+                column.source.derived_origin = None;
                 column.source.length = None;
                 column.source.numeric_precision = None;
                 column.source.decimals = None;
@@ -3270,25 +3302,33 @@ pub(in crate::engine::executor) fn execute_set_operation_rows(
     stmt: SetOperation,
     registry: &SessionRegistry,
 ) -> Result<QueryResponse, QueryError> {
-    let mut physical_statement = Statement::SetOperation(stmt.clone());
-    let mut inline_ctes = std::collections::HashMap::new();
-    materialize_setop_inline_derived(db, txn, &mut physical_statement, registry, &mut inline_ctes)?;
-    let native = crate::engine::executor::cte::with_cte_registry_extended(inline_ctes, || {
-        if let Some(plan) = crate::planner::plan_query_physical(db, &physical_statement)? {
-            if let Some((columns, rows)) =
-                crate::engine::executor::select::vec_bridge::execute_native_plan_values(
-                    db, txn, &plan,
-                )?
-            {
-                return Ok(Some(QueryResponse::ResultSet(ResultSet::new(
-                    columns, rows,
-                ))));
+    if !requires_branch_execution(&stmt) {
+        let mut physical_statement = Statement::SetOperation(stmt.clone());
+        let mut inline_ctes = std::collections::HashMap::new();
+        materialize_setop_inline_derived(
+            db,
+            txn,
+            &mut physical_statement,
+            registry,
+            &mut inline_ctes,
+        )?;
+        let native = crate::engine::executor::cte::with_cte_registry_extended(inline_ctes, || {
+            if let Some(plan) = crate::planner::plan_query_physical(db, &physical_statement)? {
+                if let Some((columns, rows)) =
+                    crate::engine::executor::select::vec_bridge::execute_native_plan_values(
+                        db, txn, &plan,
+                    )?
+                {
+                    return Ok(Some(QueryResponse::ResultSet(ResultSet::new(
+                        columns, rows,
+                    ))));
+                }
             }
+            Ok(None)
+        })?;
+        if let Some(response) = native {
+            return Ok(response);
         }
-        Ok(None)
-    })?;
-    if let Some(response) = native {
-        return Ok(response);
     }
     let SetOperation {
         op,
@@ -3311,7 +3351,9 @@ pub(in crate::engine::executor) fn execute_set_operation_rows(
         && offset.is_none()
     {
         let left = execute_set_operation_branch_response(db, txn, left, registry)?;
-        let right = execute_set_operation_branch_response(db, txn, right, registry)?;
+        let right = crate::engine::executor::select::stream::with_deferred_producer(|| {
+            execute_set_operation_branch_response(db, txn, right, registry)
+        })?;
         return chained_union_all(left, right);
     }
     let (left, right) = execute_set_op_branches_maybe_parallel(db, txn, left, right, registry)?;
@@ -3344,9 +3386,11 @@ fn materialize_setop_inline_derived<'q>(
             response,
             db.data_dir().to_path_buf(),
         )?;
-        crate::planner::apply_derived_column_aliases(
+        crate::engine::executor::select::publish_derived_columns(
             table,
-            result.columns.iter_mut().map(|column| &mut column.name),
+            derived,
+            &[],
+            &mut result.columns,
         )?;
         Ok(std::sync::Arc::new(result))
     }

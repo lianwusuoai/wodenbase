@@ -1,8 +1,14 @@
 # SQL Function Index
 
-This directory organizes the user-visible SQL functions currently provided by wodenbase by their purpose. The authoritative sources are the scalar evaluator and its shared math registry, aggregate and window executors, and GIS and vector registries. Synonymous functions are listed separately, while internal execution markers such as `__...` are not part of the user interface and are not included. Recognized names that always return an unsupported error are excluded; the [MySQL 8.0 compatibility reference](../mysql80-compatibility.md) records the supported SQL surface. MySQL-compatible functions, wodenbase extensions and partial compatibility helpers are distinguished in the category references; listing a name does not imply every MySQL overload is implemented.
+Choose a category to find signatures, return types, NULL handling and SQL
+examples. For reporting, start with [aggregate and window functions](aggregate-window/README.md).
+For search, explore [full-text scoring](fulltext/README.md), [vector distances](vector/README.md)
+and [model calls](ai/README.md).
 
-The `README.md` in each category directory lists one function per line and links to the detailed documentation for that function. Some functions can also be used as window functions; each is listed only once, in the category closest to its primary use.
+Each alias has its own entry. Functions that also work as window functions
+appear under their primary category. Check the individual page for accepted
+argument combinations and the [MySQL compatibility reference](../mysql80-compatibility.md)
+for differences from MySQL 8.0.
 
 | Category | Contents |
 | --- | --- |

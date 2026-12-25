@@ -1220,6 +1220,11 @@ impl Database {
         entries: &[(IndexKey, RowId)],
         txn: TxnView,
     ) -> Result<Vec<bool>, QueryError> {
+        // Local index probes have partition-relative row IDs. The logical
+        // table has no heap, and a retired key can belong to another leaf.
+        if table.is_partitioned() && !index.is_global() {
+            return self.filter_visible_index_entries_mask_exact(table, index, entries, txn);
+        }
         self.check_primary_read_view(table, txn)?;
         let _io = crate::engine::perf_io::Observation::new(crate::engine::perf_io::table(table, None, false), 0, 1, 0);
         let heap = self.heap_handle(table.id)?;
@@ -1364,7 +1369,18 @@ impl Database {
         row_id: RowId,
         txn: TxnView,
     ) -> Result<bool, QueryError> {
-        let Some(row) = self.read_row(table, row_id, txn)? else {
+        let row = if table.is_partitioned() && !index.is_global() {
+            // Partition fan-out binds one physical heap. Never fall back to
+            // the logical table when that heap lacks the retired row.
+            match crate::engine::executor::partition_router::in_scope_storage_ids(table).as_slice() {
+                [] => return Ok(false),
+                [id] => self.read_row_at(table, *id, row_id, txn)?,
+                _ => self.read_row(table, row_id, txn)?,
+            }
+        } else {
+            self.read_row(table, row_id, txn)?
+        };
+        let Some(row) = row else {
             return Ok(false);
         };
         if index.predicate.is_some() || index.is_fulltext() || index.has_multi_valued_parts() {

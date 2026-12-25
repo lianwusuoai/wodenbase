@@ -72,3 +72,5 @@ before retrying external side effects. SQL rollback does not undo those effects.
 ## ShangMi SQL functions
 
 [SM2/SM3/SM4 functions](shangmi-functions.md) operate on application values. Use TLS and bound parameters for messages and keys. Prefer SM4-GCM, persist the nonce with its ciphertext, and never reuse a nonce under the same key. Applications own key generation, access control, retention, and rotation. These functions do not change TLS, authentication, database storage, backups, or credential encryption, and do not establish commercial-cryptography certification.
+
+On Unix, server startup restricts the data root to `0700`, including existing roots. New server-created directories and files use a process umask of at least `0077`. Legacy child-file modes are protected by the private root; copies and exports need equivalent protection. Embedded storage opens also restrict their data root. Windows deployments must restrict directory access with filesystem ACLs.

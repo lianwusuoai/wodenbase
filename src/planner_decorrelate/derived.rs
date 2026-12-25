@@ -40,6 +40,11 @@ use crate::parser::{BinaryOp, Expr, JoinType, Select, SelectItem, SetOp, SubQuer
 use crate::storage::Database;
 
 mod inputs;
+pub(crate) use inputs::grouped::optimize as optimize_grouped_inputs;
+pub(crate) use inputs::merge::{
+    can_skip_producer, join_merge_candidate, merge_join_inputs, merged_base_join,
+};
+pub(crate) use inputs::page::bound_left_join_driver;
 
 /// Apply derived-table predicate pushdown to `select` in place. Returns
 /// the number of conjuncts that were successfully pushed.
@@ -48,7 +53,10 @@ pub fn pushdown_derived_predicates(select: &mut Select) -> usize {
     // Handle FROM derived. Only an ordinary SELECT derived table is eligible
     // for predicate pushdown; a set-operation derived table is left untouched.
     if let Some(inner) = select.derived.as_ref().and_then(SubQuery::as_select) {
-        if !derived_pushdown_safe(inner)
+        // A catalog pass may have expanded a joined wildcard while
+        // deliberately retaining a warning-producing outer comparison.
+        if inner.pruned_join_wildcard
+            || !derived_pushdown_safe(inner)
             || select
                 .from
                 .first()
@@ -1260,6 +1268,9 @@ mod tests {
             json_table: None,
             derived: None,
             no_merge: false,
+            pruned_join_wildcard: false,
+            inlined_cte: false,
+            merged_output: None,
             straight_join: false,
             for_update: false,
             lock_clause: None,

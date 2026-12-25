@@ -1,8 +1,14 @@
 # wodenbase Backup and Recovery Guide
 
-This guide covers creating, inspecting, querying, restoring, archiving, and retaining native physical backups in wodenbase. It is intended for database administrators and operations staff. Current repository, image, bundle, and catalog versions are listed in the generated [storage format registry](storage-format-versions.md).
+Create an [online full backup](#3-create-and-confirm-a-full-backup) on local
+storage, S3 or OSS. You can [query a sealed backup directly](#5-query-a-full-backup-directly-in-read-only-mode)
+to inspect earlier data without restoring the whole instance. For recovery
+beyond the full backup, configure [WAL archiving](#4-configure-wal-archiving-for-ongoing-recovery)
+and [restore to a time or LSN](#6-restore-to-an-independent-data-directory).
 
-Rehearse recovery in the target deployment environment before using these procedures. Check the [storage format versions](storage-format-versions.md) before restoring across releases.
+[Rehearse recovery](#8-backup-verification-and-recovery-rehearsals) in the
+target environment. Check the [storage format registry](storage-format-versions.md)
+before restoring across releases.
 
 Physical backups require a binary compatible with their recorded formats.
 For incompatible formats, export logical schema and data with the original
@@ -325,12 +331,15 @@ Whether cancellation is allowed depends on the job phase; publication may explic
 
 ## 5. Query a Full Backup Directly in Read-Only Mode
 
-Start an instance on a separate port using the actual ID of a completed base:
+Start an instance on a separate port using the ID of a completed base.
+The backup query and restore examples use the default listener on all IPv4
+interfaces. Restrict network access to authorized clients before starting
+these instances.
 
 ```bash
 wodenbase --backup-repository /tmp/mydb/repository \
   --base BASE_ID --runtime-dir /tmp/mydb/query-runtime \
-  --host 127.0.0.1 --port 4838
+  --port 4838
 ```
 
 For MinIO or Amazon S3, pass the `s3://bucket/prefix` URI. For Alibaba Cloud
@@ -342,7 +351,7 @@ process can use bucket credentials with list and read permissions only.
 WB_OBJECT_STORE_CONFIG=/etc/wodenbase/object-store.json \
   wodenbase --backup-repository oss://wodenbase-oss-backups/prod \
     --base BASE_ID --runtime-dir /tmp/mydb/query-runtime \
-    --host 127.0.0.1 --port 4838
+    --port 4838
 ```
 
 Connect from another terminal:
@@ -475,8 +484,7 @@ On successful recovery, the tool outputs a JSON report:
 The default result is a read-only image that can be started as an ordinary data directory:
 
 ```bash
-wodenbase --data-dir /tmp/mydb/restored \
-  --host 127.0.0.1 --port 4839
+wodenbase --data-dir /tmp/mydb/restored --port 4839
 ```
 
 If the tool reports that the complete recovery directory is visible but final publication durability is uncertain, retain that directory. Stop any instance using it, then run:
@@ -512,8 +520,7 @@ To validate the image read-only first, complete the Section 6 checks, stop the i
 
 ```bash
 wodenbase-backup promote --data-dir /tmp/mydb/restored
-wodenbase --data-dir /tmp/mydb/restored \
-  --host 127.0.0.1 --port 4839
+wodenbase --data-dir /tmp/mydb/restored --port 4839
 ```
 
 `promote` validates the image and rejects running instances, bases inside repositories, and images with data files shared through hard links. A backup original cannot be made writable directly.
@@ -578,7 +585,7 @@ Supply the key file path when starting the source server:
 
 ```bash
 WB_BACKUP_KEY_FILE=/tmp/mydb/secure/backup.keys \
-  wodenbase --data-dir /tmp/mydb/source --host 127.0.0.1 --port 4837
+  wodenbase --data-dir /tmp/mydb/source --port 4837
 ```
 
 Then configure archiving and create a full backup in the encrypted repository as described in Section 4. The server reads the key ID from the repository header; no `backup_key_id` or `WB_BACKUP_KEY_ID` setting is needed. Key contents are not written to SQL or repository metadata.
@@ -768,7 +775,7 @@ wodenbase-backup checkpoint --repository /tmp/mydb/repository --gc
 
 `inspect-operation` checks the ownership journal with its digest and the OS lock. `--apply` cleans only private workspaces with proven ownership and no active holder; it neither skips object validation nor deletes arbitrary unknown files. Other kinds include `repository-init`, `control-init`, `import-work`, `export-work`, `range-work`, `generation-pins`, `wal-pins`, and `catalog-checkpoint`. `confirm` fully verifies an installed image or repository and reconfirms synchronization; it does not advance archive ACKs for the source. `gc` cleans committed deletion intents and leftover artifacts with proven ownership, without implicitly setting a retention window. `checkpoint --gc` compacts the cold catalog chain into history packs backed by digest proofs and removes packed loose files under an exclusive GC lease. Old source receipts must still pass membership proofs for their original generation/digest. Automatic checkpoints run every 1024 generations.
 
-After repairing missing or corrupt objects, explicitly reapply the original MANUAL/CONTINUOUS policy on a BROKEN source. Before restarting protection, the system checks source/timeline, ancestry of old receipts, and all live dependencies; protection is not restored while objects remain corrupt. Increasing the WAL budget alone does not constitute a repair. Abandoning the tail first persists a source-side closure intent. An offline repository may show `CLOSED_PENDING_REPOSITORY`; repository closure is recorded only after reconciliation. The source must confirm the pending closure in the original repository before it can enable a new stream or switch repositories. An abandoned position is never reported as backed up.
+After repairing missing or corrupt objects, explicitly reapply the original MANUAL/CONTINUOUS policy on a BROKEN source. Before restarting protection, the system checks source/timeline, ancestry of old receipts, and all live dependencies; protection is not restored while objects remain corrupt. Increasing the WAL budget alone does not constitute a repair. Abandoning the tail first persists a source-side closure intent. An offline repository may show `CLOSED_PENDING_REPOSITORY`; repository closure is recorded only after reconciliation. Normal stream closure must be confirmed in the original repository. After an explicit `DISCARD_PENDING=TRUE`, enabling a new stream may retire an unpublishable local close intent even if the original repository is permanently unavailable. The replacement stream still requires a new full base; it does not restore coverage of the abandoned tail. An abandoned position is never reported as backed up.
 
 `gc` authenticates catalog reachability before deleting unreferenced objects. It does not require live payloads to pass data verification; damaged reachable objects remain protected and must still be diagnosed with `verify`. `prune` continues to verify retained recovery payloads before changing retention.
 
@@ -788,7 +795,7 @@ Server startup refuses a restore destination while its registered restore operat
 
 File generation leases and bounded reopening support more than 1024 files and 512 WAL segments. Reopening must validate the inode/file ID, minimum EOF, and non-link attributes. Archiving durably publishes bounded batches of segments and advances acknowledgments. See [configuration](configuration.md#backup-resource-budgets) for resource parameters and their exact scopes.
 
-`keys` lists key IDs, fingerprints, dependency counts/bytes, and key availability without exposing key material. The first version fixes one WAL key per repository. Rotation uses a new key, a new repository, and a new full backup. Retain the old repository and key until the old recovery window retires. In a handover window with business writes stopped, verify closure of the old stream, the new full backup, and continuation of the new stream. This procedure does not provide continuous PITR across repositories. For storage encryption key rotation without business downtime, use a verified filesystem encryption solution. Bases and bundles containing them may still be plaintext; WAL encryption does not encrypt full backups.
+`keys` lists key IDs, fingerprints, dependency counts/bytes, and key availability without exposing key material. Each encrypted WAL repository uses one WAL key. Rotation uses a new key, a new repository, and a new full backup. Retain the old repository and key until the old recovery window retires. In a handover window with business writes stopped, verify closure of the old stream, the new full backup, and continuation of the new stream. This procedure does not provide continuous PITR across repositories. For storage encryption key rotation without business downtime, use a verified filesystem encryption solution. Bases and bundles containing them may still be plaintext; WAL encryption does not encrypt full backups.
 
 The generated [storage format registry](storage-format-versions.md) lists repository, bundle, native image, image mode, catalog checkpoint, and lineage versions. For incompatible formats, restore with the matching source binary and use [logical migration](changing-versions.md) into the destination build.
 

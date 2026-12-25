@@ -32,14 +32,19 @@ optimizer uses the tree; spatial candidate and residual checks still apply.
 The optimizer recognizes supported MBR and exact spatial predicates over an indexed
 column and a constant or execution-time geometry. The R-tree returns candidates;
 MVCC heap reads and the complete WHERE predicate determine the result. Prepared probes
-are rebound on each execution. Geometry arguments and column assignments accept
+are rebound on each execution. For eligible AND predicates the optimizer
+compares constant windows using bounded page sampling. It keeps one window
+and rechecks the predicates because one geometry can span disjoint windows.
+Empty geometries use an origin key, so exact equality still requires a
+residual check. Invalid geometry bytes and unresolved SRIDs fail key creation. Geometry arguments and column assignments accept
 validated internal SRID+WKB bytes carried as a binary or character parameter;
 UTF-8 validity does not change geometry decoding. MBR overlaps also handles
 degenerate boxes (lines), while boundary-only touches remain distinct. Partition pruning selects the physical indexes to probe,
 and each candidate retains its partition identity during heap access. Spatial
 scans produce rows incrementally, allowing an eligible LIMIT to stop navigation
 early. A memory-governed row locator accelerates repeated-MBR maintenance; it is
-derived from persistent pages and is optional under memory pressure.
+derived from persistent pages and is optional under memory pressure. Only
+a complete locator is published. Physical replay invalidates cached locations.
 
 Inserts, updates, deletes, and rollback maintain the tree as part of ordinary row
 mutation. Old-key visibility repair and historical index entries preserve snapshot

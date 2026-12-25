@@ -274,6 +274,7 @@ pub(super) fn topn_key_preflight(
         let mut specs = Vec::with_capacity(order_by.len());
         let mut collations = Vec::with_capacity(order_by.len());
         let mut ordered_properties = Vec::with_capacity(order_by.len());
+        let mut compile = expr_batch::post_aggregate_compiler(&layout.output_schema);
         for (key_index, order) in order_by.iter().enumerate() {
             let column = if let Expr::GroupKeyRef { index, .. } = &order.expr {
                 (*index < layout.group_count).then_some(*index)
@@ -310,9 +311,7 @@ pub(super) fn topn_key_preflight(
                 ) else {
                     return Ok(None);
                 };
-                let Some(program) =
-                    expr_batch::compile_post_aggregate(&rewritten, &layout.output_schema)?
-                else {
+                let Some(program) = compile(&rewritten) else {
                     return Ok(None);
                 };
                 if let Some(column) = program.as_direct_column() {
@@ -5144,6 +5143,11 @@ pub(super) fn try_build_vec_topn_input<'a>(
     let Some(mut keys) = topn_key_preflight(input, order_by)? else {
         return Ok(None);
     };
+    if matches!(plan, PhysicalPlan::TopK { .. }) {
+        if let Some(late) = super::late_topk::build(db, txn, plan, input, &keys, k)? {
+            return Ok(Some(late));
+        }
+    }
     if let Some(fused) =
         try_build_hidden_first_value_topn_input(db, txn, input, &keys, k, output_offset)?
     {

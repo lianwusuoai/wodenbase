@@ -1,26 +1,63 @@
 # Why wodenbase
 
-**AI Agents. HTAP mixed workloads. MySQL compatibility.**
+**Keep your MySQL applications. Add live analytics and AI search.**
 
-wodenbase is a general-purpose database built in Rust around three directions:
-AI agents, hybrid transactional/analytical processing (HTAP), and MySQL
-compatibility. Transactional reads and writes share the same engine and
-business data with analytical queries, native retrieval, and SQL access to
-external models.
+wodenbase is a high-performance relational database built in Rust. It aims to
+be **the best replacement and upgrade for MySQL** by making it possible for
+most applications to migrate without code changes and giving teams new ways
+to use their business data.
 
-| Direction | What it gives you |
+| What your application needs | What wodenbase brings |
 | --- | --- |
-| [AI Agents](#ai-agents) | Native retrieval and model calls, REST/MCP access, adaptable schemas, and a recycle bin for eligible destructive DDL |
-| [HTAP mixed workloads](#htap-mixed-workloads) | Transactional storage, parallel and vectorized queries, automatic Zone Maps, unified memory management, backup, and native replication |
-| [MySQL compatibility](#mysql-compatibility) | Familiar clients, drivers, common SQL, and ROW/FULL binlog integration, with additional SQL capabilities |
+| [MySQL compatibility](#mysql-compatibility) | Keep familiar drivers, SQL and ROW/FULL binlog workflows. Adopt sequences, partial indexes and `RETURNING` query by query. |
+| [HTAP mixed workloads](#htap-mixed-workloads) | Combine transactional and analytical processing on the same tables. Parallel execution, vectorized operators and automatic Zone Maps accelerate eligible queries. |
+| [AI agents](#ai-agents) | Search text, vectors and property graphs, join matches to business data, and expose the results through SQL, REST or MCP. |
 
-For teams building business applications and AI agents, this means fewer data
-copies to synchronize, less application code to connect retrieval with business
-data, and more database work expressed through SQL.
+## Try a stock-aware recommendation
 
-The [Feature Overview](feature-overview.md) and
-[MySQL Compatibility](mysql80-compatibility.md) describe supported behavior and
-detailed boundaries.
+A shopping assistant should recommend products that are still in stock.
+Store inventory and embeddings in the same table so a search can see an
+inventory update in the same transaction. Try this in a fresh `test` database
+after the [quick start](../README.md#quick-start). The sample vectors require
+no model service.
+
+```sql
+CREATE TABLE products (
+    id INT PRIMARY KEY,
+    name VARCHAR(40) NOT NULL,
+    stock INT NOT NULL,
+    embedding VECTOR(3) NOT NULL
+);
+
+INSERT INTO products VALUES
+    (1, 'Trail shoe', 1, STRING_TO_VECTOR('[1,0,0]')),
+    (2, 'Hiking boot', 4, STRING_TO_VECTOR('[1,1,0]')),
+    (3, 'Day pack', 2, STRING_TO_VECTOR('[0,0,2]'));
+
+START TRANSACTION;
+UPDATE products SET stock = stock - 1
+WHERE id = 1 AND stock > 0
+RETURNING id, stock;
+
+SELECT name, stock,
+       L2_DISTANCE(embedding, STRING_TO_VECTOR('[1,0,0]')) AS distance
+FROM products
+WHERE stock > 0
+ORDER BY distance, id
+LIMIT 1;
+
+ROLLBACK;
+SELECT SUM(stock) AS units_available FROM products;
+```
+
+The update returns `id = 1` and `stock = 0`. The closest product has just
+sold out, so the search returns **Hiking boot** with four units in stock
+and distance 1. Rolling back restores the total to seven units.
+
+This query scores the available products exactly. For a larger catalog,
+[compare exact search with HNSW or IVF](vector-search.md) and measure recall
+with the same stock filter. For keyword and vector queries together, see
+[hybrid search](hybrid-search.md).
 
 ## AI Agents
 
@@ -120,7 +157,8 @@ PITR described under [HTAP mixed workloads](#htap-mixed-workloads).
 
 ### Published vector-search evidence
 
-The November 24, 2026 Cohere HNSW benchmark used one million
+The November 24, 2026 Cohere HNSW benchmark tested a wodenbase 1.0.3
+development build on one million
 768-dimensional FLOAT32 vectors with
 cosine Top-100 retrieval and query-candidate memoization disabled.
 At 16 clients, that build delivered
@@ -230,6 +268,8 @@ requires a separate mixed-workload evaluation.
 | --- | ---: | ---: | ---: |
 | Point queries, 100M rows, 20 clients | 407,052 queries/s | 209,711 queries/s | **1.94x throughput** |
 | Read-only transactions, 100M rows, 20 clients | 16,839 transactions/s | 7,951 transactions/s | **2.12x throughput** |
+| Read-write transactions, 100M rows, 20 clients | 7,806 transactions/s | 4,780 transactions/s | **1.63x throughput** |
+| TPC-C-derived New-Order, 10 warehouses, 20 terminals | 151,238.40 commits/min | 117,943.00 commits/min | **1.28x throughput** |
 | TPC-H-derived analytics, SF=10, sum of 22 matching query medians | 51.031 s | 1,216.016 s | **23.83x speedup** |
 | TPC-DS-derived analytics, SF=10, 85/99 verified query files | 107.243 s | 4,594.374 s | **42.84x speedup on that subset** |
 | TPC-H-derived bulk import, SF=10, LOAD DATA LOCAL INFILE | 25.346 s | 370.317 s | **14.61x speedup** |
@@ -244,9 +284,10 @@ correctness checks, conditions, per-query timings, and limitations.
 
 ### Familiar tools and integration
 
-wodenbase targets MySQL classic-protocol clients, common SQL, prepared statements,
-stored programs, and ROW/FULL binlog integration. Applications can adopt
-native retrieval and analytical capabilities through familiar tools and drivers.
+Start with the driver your application already uses. The [client examples](../examples/README.md)
+exercise parameter binding, generated keys, stored programs and transaction
+visibility across connections. For larger migrations, [ROW/FULL replication](mysql-migration.md)
+can carry changes from MySQL while you prepare for cutover.
 
 ### More expressive SQL
 

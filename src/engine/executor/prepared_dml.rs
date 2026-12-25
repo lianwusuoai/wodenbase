@@ -1038,6 +1038,8 @@ pub(super) fn execute_homogeneous_point_update_batch(
             Some(&update.user_changed_columns),
             |_| Ok(true),
             |values| {
+                // Each coalesced point update is a separate SQL statement.
+                let _diagnostic_row = crate::engine::api::DiagnosticInputRow::enter(1);
                 let key = table.index_key(&point.index, values)?;
                 let Some(group) = operations.get(&key) else {
                     return Err(crate::error::catalog::ER_UNKNOWN_ERROR
@@ -1365,8 +1367,16 @@ fn compile_point_write(
                 PreparedPointWriteKind::Update(compile_update(table, stmt)?),
             )
         }
+        // A proven unique equality can delete at most one row. A positive
+        // literal LIMIT can use the same replacement-aware point probe.
+        // Keep zero and late-bound limits on the regular limit evaluator.
         Statement::Delete(stmt)
-            if stmt.order_by.is_empty() && stmt.limit.is_none() && stmt.returning.is_none() =>
+            if stmt.order_by.is_empty()
+                && matches!(
+                    stmt.limit,
+                    None | Some(crate::parser::LimitValue::Rows(1..))
+                )
+                && stmt.returning.is_none() =>
         {
             (stmt.selection.as_ref()?, PreparedPointWriteKind::Delete)
         }

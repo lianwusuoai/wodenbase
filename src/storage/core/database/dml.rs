@@ -221,6 +221,180 @@ enum BulkInsertMode {
     PartitionShadow,
 }
 
+// A physical candidate may be retired between index access and the locked
+// heap read. Keep only these rare misses, never a second copy of the scan.
+// The synchronous SQL scope nests across stored programs and triggers.
+struct DeleteMisses {
+    txn_id: u64,
+    table_id: u64,
+    since: u64,
+    rows: Vec<crate::storage::DmlRowRef>,
+    memory: Option<crate::engine::executor::mem_budget::ScopedCharge>,
+}
+
+thread_local! {
+    static DELETE_MISSES: std::cell::RefCell<Option<DeleteMisses>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(crate) struct DeleteRecheck(Option<DeleteMisses>);
+
+impl Drop for DeleteRecheck {
+    fn drop(&mut self) {
+        DELETE_MISSES.replace(self.0.take());
+    }
+}
+
+impl DeleteRecheck {
+    pub(crate) fn begin(db: &Database, table: &TableSchema, txn: TxnView) -> Self {
+        Self(DELETE_MISSES.replace(Some(DeleteMisses {
+            txn_id: txn.txn_id,
+            table_id: table.id,
+            // RR may have pinned a much older snapshot. Only retirements
+            // racing this current read can invalidate its initial candidates.
+            since: db.visible_scn(),
+            rows: Vec::new(),
+            memory: None,
+        })))
+    }
+
+    // Re-rank before mutating any row when the ordered locking pass lost
+    // a candidate. Its replacement may sort on either side of the cutoff.
+    pub(crate) fn restart_ordered(db: &Database, txn: TxnView, table: &TableSchema) -> bool {
+        DELETE_MISSES.with_borrow_mut(|scope| {
+            let Some(s) = scope.as_mut() else { return false };
+            if s.txn_id != txn.txn_id || s.table_id != table.id || s.rows.is_empty() {
+                return false;
+            }
+            let scn = db.visible_scn();
+            if scn <= s.since {
+                return false;
+            }
+            s.rows.clear();
+            s.since = scn;
+            true
+        })
+    }
+
+    // Revisit only the original logical keys. Repeating a predicate scan
+    // could delete unrelated inserts, replay triggers or double-count LIMIT.
+    pub(crate) fn replacements(
+        &self,
+        db: &Database,
+        txn: TxnView,
+        table: &TableSchema,
+        memory: &mut Option<crate::engine::executor::mem_budget::ScopedCharge>,
+    ) -> Result<Vec<crate::storage::DmlRowRef>, QueryError> {
+        let Some((rows, _charge)) = DELETE_MISSES.with_borrow_mut(|scope| {
+            let s = scope.as_mut()?;
+            if s.rows.is_empty() {
+                return None;
+            }
+            Some((std::mem::take(&mut s.rows), s.memory.take()))
+        }) else {
+            return Ok(Vec::new());
+        };
+        let mut next = Vec::new();
+        // Only retain the charge for the current retry batch. No lease or
+        // vector allocation is needed for an uncontended DELETE.
+        let memory = memory.insert(crate::engine::executor::mem_budget::ScopedCharge::tracked());
+        // A wait on a later key can make earlier probes obsolete. Do not
+        // lock a live suffix and then chase a retired prefix in reverse lock
+        // order. Re-probe only this batch, before running any row callbacks.
+        'probe: loop {
+            let before = db.visible_scn();
+            next.clear();
+            for old in &rows {
+                crate::engine::cancel::check_cancelled()?;
+                let Some(mut retired) = db.read_mvcc_row(old.storage_id, old.row_id)? else {
+                    continue;
+                };
+                if !retired.header.is_deleted() || retired.header.last_txn_id == txn.txn_id {
+                    continue;
+                }
+                Database::pad_full_row_to_schema(&mut retired.values, table);
+                for index in table.indexes.iter().filter(|idx| idx.enforces_uniqueness()) {
+                    for key in table.constraint_keys(index, &retired.values, true)? {
+                        if key.contains_null() {
+                            continue;
+                        }
+                        let Some(row_id) =
+                            db.lookup_unique_index_for_write_one(txn, table, index, key)?
+                        else {
+                            continue;
+                        };
+                        if row_id != old.row_id {
+                            memory.push_owned(
+                                &mut next,
+                                crate::storage::DmlRowRef {
+                                    storage_id: old.storage_id,
+                                    row_id,
+                                },
+                                0,
+                            )?;
+                        }
+                    }
+                }
+            }
+            next.sort_unstable();
+            next.dedup();
+            if next.len() > 1 && db.visible_scn() != before {
+                for row in &next {
+                    crate::engine::cancel::check_cancelled()?;
+                    if db.read_mvcc_row(row.storage_id, row.row_id)?
+                        .is_some_and(|current| current.header.is_deleted()
+                            && current.header.last_txn_id != txn.txn_id)
+                    {
+                        continue 'probe;
+                    }
+                }
+            }
+            break;
+        }
+        Ok(next)
+    }
+}
+
+impl Database {
+    #[cold]
+    fn note_retired_delete_candidate(
+        &self,
+        txn: TxnView,
+        storage_id: u64,
+        row: &MvccStoredRow,
+    ) -> Result<(), QueryError> {
+        DELETE_MISSES.with_borrow_mut(|scope| {
+            let Some(s) = scope.as_mut() else {
+                return Ok(());
+            };
+            if txn.txn_id != s.txn_id
+                || storage_id != s.table_id
+                || row.header.last_txn_id == txn.txn_id
+            {
+                return Ok(());
+            }
+            let current = TxnView {
+                snapshot_scn: s.since,
+                dirty_read: false,
+                ..txn
+            };
+            if !self.row_version_visible(row.header, current)? {
+                let memory = s.memory.get_or_insert_with(
+                    crate::engine::executor::mem_budget::ScopedCharge::tracked,
+                );
+                memory.push_owned(
+                    &mut s.rows,
+                    crate::storage::DmlRowRef {
+                        storage_id,
+                        row_id: row.row_id,
+                    },
+                    0,
+                )?;
+            }
+            Ok(())
+        })
+    }
+}
+
 enum DmlCandidates {
     RowIds(Option<Vec<RowId>>),
     WithOrigin(Option<Vec<crate::storage::DmlRowRef>>),
@@ -820,7 +994,7 @@ impl Database {
             .any(|column| column.generated_expr.is_some());
         let mut prepared_rows = Vec::with_capacity(rows.len());
         for (row_index, mut values) in rows.into_iter().enumerate() {
-            coerce_row(&table, &mut values).map_err(|err| err.with_input_row_number(row_index + 1))?;
+            coerce_input_row(&table, &mut values, row_index + 1)?;
             if has_generated_columns {
                 materialize_generated_columns(&table, &mut values, None)?;
             }
@@ -970,7 +1144,7 @@ impl Database {
                 };
             for (row_index, values) in rows.iter_mut().enumerate() {
                 if !hints.rows_prepared {
-                    coerce_row(&table, values).map_err(|err| err.with_input_row_number(row_index + 1))?;
+                    coerce_input_row(&table, values, row_index + 1)?;
                     if has_generated_columns {
                         materialize_generated_columns(&table, values, None)?;
                     }
@@ -980,7 +1154,7 @@ impl Database {
                         for key in table.constraint_keys(index, values, false)? {
                             match batch_unique_keys_vec[slot].entry(key) {
                                 hashbrown::hash_set::Entry::Occupied(entry) => {
-                                    return Err(duplicate_entry_error(&table, index, entry.get()));
+                                    return Err(duplicate_entry_error(&table, index, entry.get()).with_input_row_number(row_index + 1));
                                 }
                                 hashbrown::hash_set::Entry::Vacant(entry) => { entry.insert(); }
                             }
@@ -1286,7 +1460,7 @@ impl Database {
             }
             let mut prepared: Vec<Prepared> = Vec::with_capacity(rows.len());
             for (orig_idx, mut values) in rows.into_iter().enumerate() {
-                coerce_row(table, &mut values).map_err(|err| err.with_input_row_number(orig_idx + 1))?;
+                coerce_input_row(table, &mut values, orig_idx + 1)?;
                 materialize_generated_columns(table, &mut values, None)?;
                 for index in table
                     .indexes
@@ -1301,7 +1475,7 @@ impl Database {
                     for key in table.constraint_keys(index, &values, false)? {
                         match seen.entry(key) {
                             hashbrown::hash_set::Entry::Occupied(entry) => {
-                                return Err(duplicate_entry_error(&table, index, entry.get()));
+                                return Err(duplicate_entry_error(&table, index, entry.get()).with_input_row_number(orig_idx + 1));
                             }
                             hashbrown::hash_set::Entry::Vacant(entry) => { entry.insert(); }
                         }
@@ -1647,7 +1821,7 @@ impl Database {
                     .map(|index| (index.name.clone(), crate::util::fast_hash::ah_hash_set()))
                     .collect::<BTreeMap<_, crate::util::fast_hash::AhHashSet<IndexKey>>>();
                 for (row_index, mut values) in rows.into_iter().enumerate() {
-                    coerce_row(&table, &mut values).map_err(|err| err.with_input_row_number(row_index + 1))?;
+                    coerce_input_row(&table, &mut values, row_index + 1)?;
                     materialize_generated_columns(&table, &mut values, None)?;
                     for index in table
                         .indexes
@@ -1660,7 +1834,7 @@ impl Database {
                         for key in table.constraint_keys(index, &values, false)? {
                             match seen.entry(key) {
                                 hashbrown::hash_set::Entry::Occupied(entry) => {
-                                    return Err(duplicate_entry_error(&table, index, entry.get()));
+                                    return Err(duplicate_entry_error(&table, index, entry.get()).with_input_row_number(row_index + 1));
                                 }
                                 hashbrown::hash_set::Entry::Vacant(entry) => { entry.insert(); }
                             }
@@ -1694,7 +1868,7 @@ impl Database {
                 )?;
             } else {
                 for (row_index, mut values) in rows.into_iter().enumerate() {
-                    coerce_row(&table, &mut values).map_err(|err| err.with_input_row_number(row_index + 1))?;
+                    coerce_input_row(&table, &mut values, row_index + 1)?;
                     materialize_generated_columns(&table, &mut values, None)?;
                     prepared_rows.push(values);
                 }
@@ -1939,7 +2113,7 @@ impl Database {
             )?;
             let mut prepared_rows = Vec::with_capacity(rows.len());
             for (row_index, mut values) in rows.into_iter().enumerate() {
-                coerce_row(&table, &mut values).map_err(|err| err.with_input_row_number(row_index + 1))?;
+                coerce_input_row(&table, &mut values, row_index + 1)?;
                 materialize_generated_columns(&table, &mut values, None)?;
                 prepared_rows.push(values);
             }
@@ -2102,7 +2276,8 @@ impl Database {
             self.acquire_table_write_binding(txn.txn_id, &table)?;
             let rows = self.dml_candidate_rows(&table, txn, candidates, &mut retained)?;
             let mut count = 0;
-            for row in rows {
+            for (index, row) in rows.into_iter().enumerate() {
+                let _diagnostic_row = crate::engine::api::DiagnosticInputRow::enter(index + 1);
                 let _candidate = retained.split(row.values.allocated_bytes());
                 let _rowid_scope = crate::storage::rowid::RowScope::enter(
                     &table,
@@ -2188,7 +2363,8 @@ impl Database {
                 ..table.indexes.len())
                 .map(|_| Default::default())
                 .collect();
-            for row in rows {
+            for (index, row) in rows.into_iter().enumerate() {
+                let _diagnostic_row = crate::engine::api::DiagnosticInputRow::enter(index + 1);
                 let _candidate = retained.split(row.values.allocated_bytes());
                 let _rowid_scope = crate::storage::rowid::RowScope::enter(
                     &table,
@@ -2738,6 +2914,7 @@ impl Database {
                 };
                 self.check_dml_write_allowed(txn, table.id, &current)?;
                 if current.header.is_deleted() {
+                    self.note_retired_delete_candidate(txn, table.id, &current)?;
                     continue;
                 }
                 Self::pad_full_row_to_schema(&mut current.values, &table);
@@ -2776,6 +2953,7 @@ impl Database {
             };
             self.check_dml_write_allowed(txn, table.id, &current)?;
             if current.header.is_deleted() {
+                self.note_retired_delete_candidate(txn, table.id, &current)?;
                 continue;
             }
             Self::pad_full_row_to_schema(&mut current.values, &table);
@@ -2967,6 +3145,7 @@ impl Database {
             return Ok(false);
         };
         if current.header.is_deleted() {
+            self.note_retired_delete_candidate(txn, storage_id, &current)?;
             if txn.txn_id != 0 && !held_before {
                 self.release_new_point_row_lock(txn.txn_id, storage_id, row_id);
             }
@@ -3314,6 +3493,7 @@ impl Database {
             None,
             apply_updates,
             None,
+            false,
         )
     }
 
@@ -3330,6 +3510,7 @@ impl Database {
         row_id: RowId,
         changed_columns: Option<&[usize]>,
         noop_compare_columns: Option<&[usize]>,
+        typed_assignments: bool,
         apply: F,
     ) -> Result<(bool, Option<crate::storage::DmlRowImages>), QueryError>
     where
@@ -3347,6 +3528,7 @@ impl Database {
                 None,
                 apply,
                 Some(&mut images),
+                typed_assignments,
             )?;
         Ok((changed, images))
     }
@@ -3373,6 +3555,7 @@ impl Database {
                 row_id,
                 changed_columns,
                 noop_compare_columns,
+                false,
                 apply,
             )
         } else {
@@ -3416,6 +3599,7 @@ impl Database {
             Some(affected_index_positions),
             apply_updates,
             None,
+            false,
         )
     }
 
@@ -3791,6 +3975,7 @@ impl Database {
         affected_index_positions: Option<&[usize]>,
         mut apply_updates: F,
         mut images: Option<&mut Option<crate::storage::DmlRowImages>>,
+        typed_assignments: bool,
     ) -> Result<bool, QueryError>
     where
         F: FnMut(&[Value]) -> Result<Vec<Value>, QueryError>,
@@ -3859,7 +4044,15 @@ impl Database {
             }
             let base_values = &current.values;
             let mut new_values = apply_updates(base_values)?;
-            coerce_updated_row(table, &mut new_values, changed_columns)?;
+            // BEFORE triggers receive already-coerced assignments. Preserve
+            // their ordinal-zero ENUM values during the final validation.
+            if typed_assignments {
+                with_enum_field_copy_coercion(|| {
+                    coerce_updated_row(table, &mut new_values, changed_columns)
+                })?;
+            } else {
+                coerce_updated_row(table, &mut new_values, changed_columns)?;
+            }
             materialize_generated_columns(table, &mut new_values, effective_changed_columns)?;
             crate::engine::rls::check_row(
                 self,
@@ -4265,7 +4458,8 @@ impl Database {
             // statements without changing SQL ordering (ORDER/LIMIT uses the
             // point-write path before reaching this batch implementation).
             rows.sort_unstable_by_key(|row| row.row_ref);
-            for row in rows {
+            for (index, row) in rows.into_iter().enumerate() {
+                let _diagnostic_row = crate::engine::api::DiagnosticInputRow::enter(index + 1);
                 let _candidate = retained.split(row.values.allocated_bytes());
                 let _rowid_scope = crate::storage::rowid::RowScope::enter(&table, row.row_ref)?;
                 crate::engine::cancel::check_cancelled()?;

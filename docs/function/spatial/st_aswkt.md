@@ -7,7 +7,7 @@ Serializes a geometry to WKT; an alias of `ST_ASTEXT`. This function shares the 
 ## Syntax
 
 ```sql
-ST_ASWKT(geometry)
+ST_ASWKT(geometry [, options])
 ```
 
 ## Parameters and Return Value

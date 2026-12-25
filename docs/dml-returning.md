@@ -1,8 +1,10 @@
 # DML RETURNING (PostgreSQL 18 Semantics)
 
-wodenbase provides PostgreSQL 18-style `RETURNING` for `INSERT`, `UPDATE`, and `DELETE`
-over the MySQL protocol. Output is sent as an ordinary result set; the storage
-format is unchanged.
+Get generated IDs and changed values in the same round trip as a write.
+wodenbase supports PostgreSQL 18-style `RETURNING` with `INSERT`, `UPDATE`
+and `DELETE`. Use your MySQL driver's result-set API to read the returned rows.
+Try [inserting orders](../README.md#connect-and-try-sql) or
+[updating inventory](why-wodenbase.md#try-a-stock-aware-recommendation).
 
 ## Row Images
 

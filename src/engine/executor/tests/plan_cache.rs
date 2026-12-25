@@ -955,6 +955,7 @@ fn compiled_select_recosts_after_metadata_admission_without_reprepare_error() {
                 &db,
                 &session,
                 memo,
+                &parsed,
                 txn,
                 session.connection_id as u64,
             )

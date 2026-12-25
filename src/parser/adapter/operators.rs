@@ -125,6 +125,7 @@ pub(in crate::parser) fn parse_sql(
     } else {
         super::parameters::assign(&mut tokens)?;
     }
+    super::json_table::lower(sql, &mut tokens);
     super::sampling::lower(dialect, sql, &mut tokens)?;
     super::rrf::lower(dialect, sql, &mut tokens)?;
     Parser::new(dialect)
@@ -162,6 +163,7 @@ fn parse_ordinary_sql(
     } else {
         super::parameters::assign(&mut tokens)?;
     }
+    super::json_table::lower(sql, &mut tokens);
     super::sampling::lower(dialect, sql, &mut tokens)?;
     super::rrf::lower(dialect, sql, &mut tokens)?;
     Parser::new(dialect)

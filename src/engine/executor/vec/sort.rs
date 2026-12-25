@@ -166,6 +166,25 @@ fn sort_by_keys<P>(
     Ok(())
 }
 
+/// Materializing any cell in this lane needs only its inline Value slot.
+fn inline_sort_value(column: &ColumnVector) -> bool {
+    matches!(
+        column,
+        ColumnVector::Null { .. }
+            | ColumnVector::Bool { .. }
+            | ColumnVector::I64 { .. }
+            | ColumnVector::U64 { .. }
+            | ColumnVector::F64 { .. }
+            | ColumnVector::Decimal32 { .. }
+            | ColumnVector::Decimal64 { .. }
+            | ColumnVector::Decimal128 { .. }
+            | ColumnVector::Date32 { .. }
+            | ColumnVector::Time64 { .. }
+            | ColumnVector::DateTime64 { .. }
+            | ColumnVector::Timestamp64 { .. }
+    )
+}
+
 fn estimate_sort_row(row: &SortRow) -> usize {
     use crate::engine::executor::memory_footprint::AllocatedBytes;
     let key_slots = match &row.keys {
@@ -288,6 +307,35 @@ impl<'a> RunGeneration<'a> {
         self.bytes = 0;
         self.charge = self.charge.sibling();
         Ok(())
+    }
+
+    /// Reserve only rows that already have run slots. Capacity growth, a
+    /// soft miss, or a spill always goes through ordinary row admission.
+    fn admit_inline(
+        &mut self,
+        bytes: usize,
+        remaining: usize,
+        credit: &mut crate::engine::executor::mem_budget::ScopedCharge,
+    ) -> Result<crate::engine::executor::mem_budget::ScopedCharge, QueryError> {
+        if credit.charged() == 0 && !self.flushed && bytes != 0 {
+            let slots = self.rows.capacity() - self.rows.len();
+            let available = self
+                .limit
+                .saturating_sub(self.capacity_charge.charged())
+                .saturating_sub(self.bytes)
+                .min(credit.remaining());
+            let count = remaining
+                .min(slots)
+                .min(available / bytes)
+                .min(DEFAULT_BATCH_ROWS);
+            if count > 1 && credit.add(count * bytes).is_err() {
+                return self.admit(bytes);
+            }
+        }
+        if credit.charged() != 0 {
+            return Ok(credit.split(bytes));
+        }
+        self.admit(bytes)
     }
 
     fn admit(
@@ -1736,27 +1784,34 @@ impl<'a> ExternalSortBatchOperator<'a> {
                     }
                     _ => evaluated[0].as_ref(),
                 }
-                .filter(|column| {
-                    matches!(
-                        column,
-                        ColumnVector::Null { .. }
-                            | ColumnVector::Bool { .. }
-                            | ColumnVector::I64 { .. }
-                            | ColumnVector::U64 { .. }
-                            | ColumnVector::F64 { .. }
-                            | ColumnVector::Decimal32 { .. }
-                            | ColumnVector::Decimal64 { .. }
-                            | ColumnVector::Decimal128 { .. }
-                            | ColumnVector::Date32 { .. }
-                            | ColumnVector::Time64 { .. }
-                            | ColumnVector::DateTime64 { .. }
-                            | ColumnVector::Timestamp64 { .. }
-                    )
-                })
+                .filter(|column| inline_sort_value(column))
             } else {
                 None
             };
-            for row_index in batch.visible_indices() {
+            // Column-only fixed-width runs have identical retained sizes, even
+            // for NULLs. Amortize query and process admission across those rows.
+            let value_slot = std::mem::size_of::<Value>();
+            let inline_bytes = (topk.is_none()
+                && self
+                    .sources
+                    .iter()
+                    .all(|s| matches!(s, SortKeySource::Column(_)))
+                && batch.columns().iter().all(inline_sort_value))
+            .then(|| {
+                // One key lives inside SortRow, while multiple keys own a Vec.
+                let key_slots = if self.sources.len() == 1 {
+                    0
+                } else {
+                    self.sources.len()
+                };
+                self.output_schema
+                    .len()
+                    .saturating_add(key_slots)
+                    .saturating_mul(value_slot)
+            });
+            let mut credit = generation.charge.sibling();
+            let visible = batch.visible_rows();
+            for (offset, row_index) in batch.visible_indices().enumerate() {
                 let row_ordinal = match self.input_ordinal_column {
                     Some(column) => match batch.columns()[column].value_at(row_index) {
                         Value::UInt(ordinal) => ordinal,
@@ -1783,91 +1838,94 @@ impl<'a> ExternalSortBatchOperator<'a> {
                     None
                 };
                 let early_accepted = inline_key.is_some();
-                let value_slot = std::mem::size_of::<Value>();
-                let mut predicted = batch.columns()[..self.output_schema.len()]
-                    .iter()
-                    .enumerate()
-                    .fold(0usize, |bytes, (index, column)| {
-                        bytes.saturating_add(
-                            if self
-                                .payload_key_sources
-                                .get(index)
-                                .is_some_and(Option::is_some)
+                let pending_charge = if let Some(bytes) = inline_bytes {
+                    generation.admit_inline(bytes, visible - offset, &mut credit)?
+                } else {
+                    let mut predicted = batch.columns()[..self.output_schema.len()]
+                        .iter()
+                        .enumerate()
+                        .fold(0usize, |bytes, (index, column)| {
+                            bytes.saturating_add(
+                                if self
+                                    .payload_key_sources
+                                    .get(index)
+                                    .is_some_and(Option::is_some)
+                                {
+                                    value_slot
+                                } else {
+                                    column.owned_value_bytes(row_index)
+                                },
+                            )
+                        });
+                    if self.sources.len() != 1 {
+                        predicted =
+                            predicted.saturating_add(self.sources.len().saturating_mul(value_slot));
+                    }
+                    for (index, source) in self.sources.iter().enumerate() {
+                        let column = match source {
+                            SortKeySource::Column(column) => Some(&batch.columns()[*column]),
+                            SortKeySource::Program { .. } | SortKeySource::UnseededRand(_)
+                                if precomputed =>
                             {
-                                value_slot
-                            } else {
-                                column.owned_value_bytes(row_index)
-                            },
-                        )
-                    });
-                if self.sources.len() != 1 {
-                    predicted =
-                        predicted.saturating_add(self.sources.len().saturating_mul(value_slot));
-                }
-                for (index, source) in self.sources.iter().enumerate() {
-                    let column = match source {
-                        SortKeySource::Column(column) => Some(&batch.columns()[*column]),
-                        SortKeySource::Program { .. } | SortKeySource::UnseededRand(_)
-                            if precomputed =>
-                        {
-                            Some(&batch.columns()[upstream.computed_columns[index].unwrap()])
+                                Some(&batch.columns()[upstream.computed_columns[index].unwrap()])
+                            }
+                            SortKeySource::Program { .. } | SortKeySource::UnseededRand(_) => {
+                                evaluated.get(index).and_then(Option::as_ref)
+                            }
+                        };
+                        if column.is_none() && row_major_keys {
+                            if let SortKeySource::Program { program, .. }
+                            | SortKeySource::UnseededRand(program) = source
+                            {
+                                predicted = predicted.saturating_add(
+                                    super::evaluated_batch::result_bound(program)
+                                        .unwrap_or(value_slot)
+                                        .saturating_sub(value_slot),
+                                );
+                            }
                         }
-                        SortKeySource::Program { .. } | SortKeySource::UnseededRand(_) => {
-                            evaluated.get(index).and_then(Option::as_ref)
-                        }
-                    };
-                    if column.is_none() && row_major_keys {
-                        if let SortKeySource::Program { program, .. }
-                        | SortKeySource::UnseededRand(program) = source
-                        {
+                        if let Some(column) = column {
                             predicted = predicted.saturating_add(
-                                super::evaluated_batch::result_bound(program)
-                                    .unwrap_or(value_slot)
+                                column
+                                    .owned_value_bytes(row_index)
                                     .saturating_sub(value_slot),
                             );
                         }
                     }
-                    if let Some(column) = column {
-                        predicted = predicted.saturating_add(
-                            column
-                                .owned_value_bytes(row_index)
-                                .saturating_sub(value_slot),
-                        );
+                    // A heap stores even a single key in a Vec. Reserve that
+                    // additional inline slot before creating the key envelope.
+                    let heap_predicted =
+                        predicted.saturating_add(usize::from(self.sources.len() == 1) * value_slot);
+                    let mut heap_charge = generation.charge.sibling();
+                    if topk.as_ref().is_some_and(|heap| {
+                        heap.resident_bytes().saturating_add(heap_predicted) > topk_limit
+                            || heap_charge.add(heap_predicted).is_err()
+                    }) {
+                        drop(heap_charge);
+                        // Drain without cloning and keep each payload's original
+                        // charge and ordinal. Previously rejected rows cannot be
+                        // among the global K winners and need not be replayed.
+                        let candidates = topk.take().expect("active heap").drain_sorted();
+                        for candidate in candidates {
+                            let (keys, payload, ordinal, charge) = candidate.into_parts();
+                            generation.push(
+                                SortRow {
+                                    keys: SortKeyValues::Many(keys),
+                                    payload,
+                                    ordinal,
+                                },
+                                charge,
+                                DEFAULT_BATCH_ROWS,
+                            )?;
+                        }
+                        generation.flush()?;
+                        heap_charge = generation.charge.sibling();
                     }
-                }
-                // A heap stores even a single key in a Vec. Reserve that
-                // additional inline slot before creating the key envelope.
-                let heap_predicted =
-                    predicted.saturating_add(usize::from(self.sources.len() == 1) * value_slot);
-                let mut heap_charge = generation.charge.sibling();
-                if topk.as_ref().is_some_and(|heap| {
-                    heap.resident_bytes().saturating_add(heap_predicted) > topk_limit
-                        || heap_charge.add(heap_predicted).is_err()
-                }) {
-                    drop(heap_charge);
-                    // Drain without cloning and keep each payload's original
-                    // charge and ordinal. Previously rejected rows cannot be
-                    // among the global K winners and need not be replayed.
-                    let candidates = topk.take().expect("active heap").drain_sorted();
-                    for candidate in candidates {
-                        let (keys, payload, ordinal, charge) = candidate.into_parts();
-                        generation.push(
-                            SortRow {
-                                keys: SortKeyValues::Many(keys),
-                                payload,
-                                ordinal,
-                            },
-                            charge,
-                            DEFAULT_BATCH_ROWS,
-                        )?;
+                    if topk.is_some() {
+                        heap_charge
+                    } else {
+                        generation.admit(predicted)?
                     }
-                    generation.flush()?;
-                    heap_charge = generation.charge.sibling();
-                }
-                let pending_charge = if topk.is_some() {
-                    heap_charge
-                } else {
-                    generation.admit(predicted)?
                 };
                 let mut prepared_payload = None;
                 let keys = if let Some(key) = inline_key {

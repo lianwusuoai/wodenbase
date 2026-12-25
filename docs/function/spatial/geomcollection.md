@@ -18,7 +18,7 @@ GEOMCOLLECTION([geometry [, ...]])
 
 ## Return Value
 
-Returns a GEOMETRY value. With no arguments, returns an empty GeometryCollection with SRID 0. SQL NULL and other non-GEOMETRY arguments are errors; they are not silently omitted.
+Returns a GEOMETRY value. With no arguments, returns an empty GeometryCollection with SRID 0. A literal NULL raises error 1367. A geometry expression that evaluates to NULL returns SQL NULL for the whole constructor.
 
 ## Examples
 

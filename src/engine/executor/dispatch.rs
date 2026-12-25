@@ -8908,12 +8908,64 @@ fn auth_catalog_statement(statement: &Statement) -> bool {
     )
 }
 
+/// The first query block supplies statement hints, including for a UNION.
+fn window_precision_hint<'a>(query: impl Into<crate::parser::QueryRef<'a>>) -> Option<&'a str> {
+    use crate::parser::{QueryHint, QueryRef};
+    match query.into() {
+        QueryRef::Select(s) => s.query_hints.iter().find_map(|h| match h {
+            QueryHint::SetVar { name, value } if name == "windowing_use_high_precision" => {
+                Some(value.as_str())
+            }
+            _ => None,
+        }),
+        QueryRef::SetOperation(set) => window_precision_hint(&set.left),
+        QueryRef::WithCte(cte) => window_precision_hint(&cte.body),
+        QueryRef::Other(Statement::Explain { target, .. }) => window_precision_hint(target),
+        QueryRef::Other(
+            Statement::SelectIntoVars { inner, .. } | Statement::SelectIntoFile { inner, .. },
+        ) => window_precision_hint(inner),
+        _ => None,
+    }
+}
+
+// Apply before expressions are bound or workers capture the session. Restore
+// on every exit, including query errors, cancellation and lock-wait retries.
+struct WindowPrecisionOverride<'a> {
+    session: &'a mut SessionContext,
+    previous: bool,
+}
+impl Drop for WindowPrecisionOverride<'_> {
+    fn drop(&mut self) {
+        self.session.sysvars.windowing_use_high_precision = self.previous;
+    }
+}
+
 pub(super) fn execute_qualified_statement(
     db: &Arc<Database>,
     session: &mut SessionContext,
     mut statement: Statement,
     registry: &SessionRegistry,
 ) -> Result<QueryResponse, QueryError> {
+    let guard;
+    let session = if let Some(raw) = window_precision_hint(&statement) {
+        let previous = session.sysvars.windowing_use_high_precision;
+        session.sysvars.windowing_use_high_precision = match raw.to_ascii_uppercase().as_str() {
+            "1" | "ON" | "TRUE" => true,
+            "0" | "OFF" | "FALSE" => false,
+            _ => {
+                crate::engine::api::push_statement_warning(
+                    crate::error::ConditionLevel::Warning,
+                    crate::error::catalog::ER_WRONG_VALUE_FOR_VAR,
+                    format!("Variable 'windowing_use_high_precision' can't be set to the value of '{raw}'"),
+                );
+                previous
+            }
+        };
+        guard = WindowPrecisionOverride { session, previous };
+        &mut *guard.session
+    } else {
+        session
+    };
     super::rls::enforce_policy_statement(&statement)?;
     let _rowid_demand = crate::storage::rowid::DemandScope::enter_before_view_rewrite(&statement);
     authorize_statement(db, session, &statement)?;
@@ -9360,6 +9412,7 @@ fn execute_qualified_command(
         }
         Statement::ReplicationAdmin { sql } => {
             implicit_commit_for_ddl(db, session)?;
+            let _mode = crate::parser::ParserSqlModeGuard::activate(session.temporal_sql_mode_bits);
             crate::replication::handle_admin_sql(&sql)
         }
         Statement::WbReplicationAdmin { sql } => {
@@ -12278,19 +12331,8 @@ fn response_kind(response: &QueryResponse) -> &'static str {
 
 fn map_window_name_to_vec(name: &str) -> Option<crate::engine::executor::vec::window::WindowFn> {
     use crate::engine::executor::vec::window::WindowFn;
-    // Functions whose vec output is byte-identical to the legacy
-    // `evaluate_window_per_partition` path. COUNT (always `Value::Int`)
-    // and MIN/MAX (pass-through of the input value) match trivially.
-    //
-    // SUM/AVG now share the legacy `NumericAggState` kernel inside
-    // `vec::window::run_window_partition`, so an exact (integer/decimal)
-    // argument yields the same `DecimalCompact`/`Int` (and AVG keeps the
-    // `div_precision_increment` scale via `finalize_avg_value`). The
-    // sliding subtract is exact for i128 but would drift for f64, and a
-    // mixed-scale argument would diverge from the legacy per-frame scale,
-    // so `try_vec_window_fast_path` only routes SUM/AVG when every
-    // argument value is exact and shares one scale — otherwise it falls
-    // back here to the legacy path.
+    // SUM/AVG share NumericAggState with the row evaluator. Callers check
+    // the input domain and the session precision setting before sliding.
     Some(match name {
         "ROW_NUMBER" => WindowFn::RowNumber,
         "RANK" => WindowFn::Rank,
@@ -12406,6 +12448,8 @@ fn try_vec_window_fast_path(
             Vec::new()
         };
 
+    // Capture once on the caller, before dispatching parallel partitions.
+    let allow_float = !crate::engine::expr::windowing_use_high_precision();
     // Evaluate one partition. Returns `Ok(None)` to bail the *entire* vec
     // fast path to the legacy evaluator (SUM/AVG non-exact / mixed-scale
     // gate). `Ok(Some(part_out))` is the per-partition-position result,
@@ -12435,14 +12479,12 @@ fn try_vec_window_fast_path(
             // placeholder vector of the right length keeps the API happy.
             vec![Value::Null; n]
         };
-        // SUM/AVG exactness gate: route to vec only when every non-NULL
-        // argument value is exact (integer/decimal) AND shares a single
-        // scale. f64 sliding add/subtract is not associative (would drift
-        // from legacy's fresh per-frame sum), and a mixed-scale argument
-        // would leave the running `Exact` state at a higher scale than the
-        // legacy per-frame recompute, producing a numerically-equal but
-        // byte-different `DecimalCompact`. Either case bails to legacy.
-        if matches!(win_fn, WindowFn::Sum | WindowFn::Avg) {
+        // Never mix approximate and exact values or different decimal scales:
+        // an outgoing value must not change the type/scale of a later frame.
+        if matches!(win_fn, WindowFn::Sum | WindowFn::Avg)
+            && !(allow_float
+                && crate::engine::executor::vec::window::float_partition(&column_values))
+        {
             let mut scale: Option<u8> = None;
             for v in &column_values {
                 if matches!(v, Value::Null) {
@@ -12672,18 +12714,27 @@ fn run_select_response(
     if select_has_window_functions(&stmt) {
         return execute_select_with_window(db, session, stmt, registry);
     }
-    if can_use_read_only_select(session, &stmt) {
-        let (txn, _snapshot_guard) = tx::autocommit_read_only_view_with_guard(db, session);
-        execute_select(db, txn, stmt, registry)
+    // Probe and fallback must share one view and its purge guard. Lazy
+    // transactions refresh RC on each statement and pin RR on the first read.
+    let (txn, _snapshot_guard) = if can_use_read_only_select(session, &stmt) {
+        let (txn, guard) = tx::autocommit_read_only_view_with_guard(db, session);
+        (txn, Some(guard))
     } else if can_use_lazy_read_only_transaction_select(session, &stmt) {
-        // RR reuses the transaction's read view (pinned on the first
-        // consistent read) so repeated SELECTs are stable across
-        // intervening commits; RC takes a fresh snapshot per statement.
-        let (txn, _snapshot_guard) = tx::lazy_read_only_transaction_view_with_guard(db, session);
-        execute_select(db, txn, stmt, registry)
+        tx::lazy_read_only_transaction_view_with_guard(db, session)
     } else {
-        execute_select_in_transaction(db, session, stmt, registry)
+        return execute_select_in_transaction(db, session, stmt, registry);
+    };
+    if let Some(response) =
+        super::select::extremum_join::execute(db, txn, &stmt, &mut session.extremum_projection)?
+    {
+        return Ok(response);
     }
+    if crate::storage::lock_waits_nonblocking() && stmt.joins.iter().any(|j| j.derived.is_some()) {
+        // Never plan an unbounded derived fallback on a reactor after a
+        // catalog change, admission miss or speculative budget decline.
+        return Err(crate::storage::lock_would_block_error());
+    }
+    execute_select(db, txn, stmt, registry)
 }
 
 fn execute_select_calc_found_rows(

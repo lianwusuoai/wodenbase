@@ -81,7 +81,7 @@ CHANGE WB SEQUENCE SYNC TO '{"remote_apply":true,"replicas":["11111111-1111-4111
 RESUME MASTER WRITES;
 ```
 
-Replace the example UUID with the actual remote node UUID. The member list must be sorted, contain no duplicates, and have at most 64 entries. The change requires stopping writes and draining existing writes. Writes may resume only after the new set has caught up with all old reservations and the configuration commit. On failure, the primary keeps writes stopped. Operations tooling must retain the configuration epoch and revoke and fence the promotion eligibility of nodes removed from the set.
+Replace the example UUID with the actual remote node UUID exactly as reported. UUIDs containing hyphens must use the `8-4-4-4-12` layout; misplaced or extra hyphens are rejected during configuration validation. The member list must be sorted, contain no duplicates, and have at most 64 entries. The change requires stopping writes and draining existing writes. Writes may resume only after the new set has caught up with all old reservations and the configuration commit. On failure, the primary keeps writes stopped. Operations tooling must retain the configuration epoch and revoke and fence the promotion eligibility of nodes removed from the set.
 
 Promotion in strict mode also requires the current configuration epoch confirmed by the operator:
 

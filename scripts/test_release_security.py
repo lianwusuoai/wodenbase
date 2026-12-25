@@ -183,6 +183,30 @@ def key_configuration_matrix(servers, root, results):
         cases.append({"configuration": name, "startup_rejected": True})
 
 
+def named_channel_controls(admin, results):
+    names = ["audit_named_one", "audit_named_two"]
+    for name in names:
+        query(admin, "CHANGE REPLICATION SOURCE TO SOURCE_HOST='127.0.0.1',"
+              f"SOURCE_PORT={free_port()},SOURCE_USER='owned-test' FOR CHANNEL '{name}'")
+        query(admin, f"START REPLICA FOR CHANNEL '{name}'")
+    try:
+        query(admin, "STOP REPLICA")
+        # This guard refuses OFF while any named channel still owns an IO thread.
+        query(admin, "SET GLOBAL wb_replica_read_only=OFF")
+        query(admin, "RESET REPLICA ALL")
+        with admin.cursor(pymysql.cursors.DictCursor) as cursor:
+            cursor.execute("SHOW REPLICA STATUS")
+            rows = cursor.fetchall()
+        assert all(not row["Source_Host"] for row in rows), rows
+        assert query(admin, "SELECT 1") == ((1,),)
+        results["named_channel_controls"] = "unqualified STOP joins all named receivers; RESET ALL clears their sources"
+    finally:
+        for name in names:
+            query(admin, f"STOP REPLICA FOR CHANNEL '{name}'")
+            query(admin, f"RESET REPLICA ALL FOR CHANNEL '{name}'")
+        query(admin, "SET GLOBAL wb_replica_read_only=OFF")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", required=True, type=Path)
@@ -198,6 +222,7 @@ def main():
     try:
         port = free_port()
         _, admin = servers.start("server", port)
+        named_channel_controls(admin, results)
         scripts = Path(__file__).resolve().parent
         env = dict(os.environ, TMPDIR="/tmp/mydb")
         with (root / "authentication.log").open("wb") as log:

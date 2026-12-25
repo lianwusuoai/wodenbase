@@ -112,7 +112,7 @@ impl WorkQueue {
 
 /// A scheduling hint, never ownership of a worker. Sharing or retaining a hint
 /// cannot pin queued work behind a blocked thread or keep a pool alive.
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Affinity {
     last: Arc<Mutex<Weak<WorkerSleeper>>>,
 }

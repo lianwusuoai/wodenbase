@@ -6,6 +6,7 @@ pub enum ErrorKind {
     InvalidGeoJson,
     GeoJsonCrsNotTopLevel,
     GeoJsonMissingMember,
+    GeoJsonWrongType,
     DimensionUnsupported,
 }
 

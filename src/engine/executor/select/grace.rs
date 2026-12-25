@@ -352,8 +352,19 @@ impl PartitionWriter {
                 self.writer
                     .write_all(&[u8::from(f.source.dynamic_parameter)
                         | (u8::from(f.source.round_decimal_result) << 1)
-                        | (u8::from(f.source.canonical_metadata_name) << 2)])
+                        | (u8::from(f.source.canonical_metadata_name) << 2)
+                        | (u8::from(f.source.temporal_extremum) << 5)
+                        | (u8::from(f.source.group_concat) << 6)
+                        | (u8::from(f.source.numeric_field) << 7)
+                        | (u8::from(f.source.derived_origin.is_some()) << 3)
+                        | (u8::from(f.source.derived_origin.as_ref().is_some_and(|o| o.merged))
+                            << 4)])
                     .map_err(io_err)?;
+                // Query-local partition metadata is consumed by this statement only.
+                if let Some(origin) = &f.source.derived_origin {
+                    write_str(&mut self.writer, &origin.name).map_err(io_err)?;
+                    write_opt_str(&mut self.writer, origin.table.as_deref()).map_err(io_err)?;
+                }
             }
             self.schema_written = true;
         }
@@ -587,7 +598,19 @@ impl PartitionReader {
                         vector_type,
                         dynamic_parameter: dynamic_parameter[0] & 1 != 0,
                         round_decimal_result: dynamic_parameter[0] & 2 != 0,
+                        derived_origin: if dynamic_parameter[0] & 8 != 0 {
+                            Some(std::sync::Arc::new(crate::types::DerivedOrigin {
+                                name: read_str(&mut reader).map_err(io_err)?.into(),
+                                table: read_opt_str(&mut reader).map_err(io_err)?,
+                                merged: dynamic_parameter[0] & 16 != 0,
+                            }))
+                        } else {
+                            None
+                        },
                         canonical_metadata_name: dynamic_parameter[0] & 4 != 0,
+                        temporal_extremum: dynamic_parameter[0] & 32 != 0,
+                        group_concat: dynamic_parameter[0] & 64 != 0,
+                        numeric_field: dynamic_parameter[0] & 128 != 0,
                         schema: source_schema,
                         table: source_table,
                         org_table: source_org_table,
@@ -1759,7 +1782,15 @@ mod tests {
             collation_coercibility: Some(0),
             dynamic_parameter: true,
             round_decimal_result: true,
+            derived_origin: Some(std::sync::Arc::new(crate::types::DerivedOrigin {
+                name: "Alias".into(),
+                table: Some("inner".into()),
+                merged: true,
+            })),
             canonical_metadata_name: true,
+            temporal_extremum: true,
+            group_concat: true,
+            numeric_field: true,
             wire_type: Some(crate::mysql::protocol::MYSQL_TYPE_STRING),
             schema: "db".into(),
             table: "alias_t".into(),

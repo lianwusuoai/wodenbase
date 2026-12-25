@@ -64,7 +64,7 @@ Start an isolated wodenbase with the policy:
 
 ```bash
 mkdir -p /tmp/mydb/function-docs
-cargo run -- --host 127.0.0.1 --port 4837 \
+cargo run -- --port 4837 \
   --data-dir /tmp/mydb/function-docs/data \
   --http-local-config /tmp/mydb/function-docs/http-local.json
 ```

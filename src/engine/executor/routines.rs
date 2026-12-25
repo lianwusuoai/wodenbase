@@ -551,84 +551,40 @@ pub(super) fn select_references_stored_function(
 
 fn expr_references_stored_function(db: &Database, current_database: &str, expr: &Expr) -> bool {
     let nested = |expr: &Expr| expr_references_stored_function(db, current_database, expr);
+    if let Expr::Function { name, .. } = expr {
+        if db
+            .routine_definition(current_database, RoutineKindSchema::Function, name)
+            .is_some()
+        {
+            return true;
+        }
+    }
+    if crate::parser::visit::try_for_each_expr_child_with_frame(expr, |child| {
+        if nested(child) {
+            Err(())
+        } else {
+            Ok(())
+        }
+    })
+    .is_err()
+    {
+        return true;
+    }
+    // Only the projection of a nested query participates in this check.
     match expr {
-        Expr::Function { name, args, .. } => {
-            db.routine_definition(current_database, RoutineKindSchema::Function, name)
-                .is_some()
-                || args.iter().any(nested)
-        }
-        Expr::Unary { expr, .. }
-        | Expr::IsNull(expr)
-        | Expr::IsNotNull(expr)
-        | Expr::GroupKeyRef { expr, .. } => nested(expr),
-        Expr::Binary { left, right, .. }
-        | Expr::Like {
-            expr: left,
-            pattern: right,
-            ..
-        } => nested(left) || nested(right),
-        Expr::InList { expr, list, .. } => nested(expr) || list.iter().any(nested),
-        Expr::InSubquery { expr, subquery, .. } => {
-            nested(expr)
-                || subquery.projection.iter().any(|item| match item {
-                    crate::parser::SelectItem::Expr { expr, .. } => nested(expr),
-                    _ => false,
-                })
-        }
-        Expr::QuantifiedComparison { left, right, .. } => {
-            nested(left)
-                || match right {
-                    crate::parser::QuantifiedComparisonRight::Subquery(select) => {
-                        select.projection.iter().any(|item| match item {
-                            crate::parser::SelectItem::Expr { expr, .. } => nested(expr),
-                            _ => false,
-                        })
-                    }
-                    crate::parser::QuantifiedComparisonRight::List(list) => list.iter().any(nested),
-                }
-        }
         Expr::Subquery(select)
+        | Expr::InSubquery {
+            subquery: select, ..
+        }
         | Expr::Exists {
             subquery: select, ..
-        } => select.projection.iter().any(|item| match item {
-            crate::parser::SelectItem::Expr { expr, .. } => nested(expr),
-            _ => false,
-        }),
-        Expr::Between {
-            expr, low, high, ..
-        } => nested(expr) || nested(low) || nested(high),
-        Expr::Case {
-            operand,
-            conditions,
-            results,
-            else_result,
-        } => {
-            operand.as_deref().is_some_and(nested)
-                || conditions.iter().any(nested)
-                || results.iter().any(nested)
-                || else_result.as_deref().is_some_and(nested)
         }
-        Expr::WindowFunction { args, spec, .. } => {
-            let crate::parser::WindowSpec {
-                partition_by,
-                order_by,
-                frame,
-                ..
-            } = spec.as_ref();
-
-            args.iter().any(nested)
-                || partition_by.iter().any(nested)
-                || order_by.iter().any(|order| nested(&order.expr))
-                || frame.as_ref().is_some_and(|frame| {
-                    let bound_has_function = |bound: &crate::parser::WindowFrameBound| match bound {
-                        crate::parser::WindowFrameBound::Preceding(expr)
-                        | crate::parser::WindowFrameBound::Following(expr) => nested(expr),
-                        _ => false,
-                    };
-                    bound_has_function(&frame.start) || bound_has_function(&frame.end)
-                })
-        }
-        Expr::Tuple(items) => items.iter().any(nested),
+        | Expr::QuantifiedComparison {
+            right: crate::parser::QuantifiedComparisonRight::Subquery(select),
+            ..
+        } => select.projection.iter().any(
+            |item| matches!(item, crate::parser::SelectItem::Expr { expr, .. } if nested(expr)),
+        ),
         _ => false,
     }
 }
@@ -3792,7 +3748,7 @@ fn exec_block_inner(
                             format!("invalid warning condition: {invalid}"),
                         ))
                     })?
-                    .with_condition_information(warning.condition_information());
+                    .with_shared_metadata(warning.shared_metadata());
                     let warning = RoutineExecError::Warning(condition_from_query_error(&err), err);
                     if find_matching_handler(frame, &handlers, &warning).is_some()
                         || find_outer_handler(frame, &warning).is_some()
@@ -4606,12 +4562,14 @@ fn exec_stmt(
                     format!("Invalid RESIGNAL condition: {invalid}"),
                 )
             })?;
-            let err = err.with_condition_information(signal_information_values(
-                session,
-                &frame.locals,
-                information,
-                active_error.condition_information(),
-            )?);
+            let err = err
+                .with_shared_metadata(active_error.shared_metadata())
+                .with_condition_information(signal_information_values(
+                    session,
+                    &frame.locals,
+                    information,
+                    active_error.condition_information(),
+                )?);
             if resolved.is_some() {
                 let original = crate::engine::api::SqlWarning::from_error(
                     crate::error::ConditionLevel::Error,

@@ -14,13 +14,14 @@ Starts the native replica receiver/apply pipeline.
 
 - The node must be a replica with a configured master endpoint and valid transport security settings.
 - A plain START refuses to resume when a resync marker exists; repeated starts are idempotent.
-- `FORCE_RESYNC` persists a reseed marker, drains connections and replication tasks, then performs a controlled restart that pulls the staged base backup before restarting replication. It disconnects existing connections and replaces local data; it is not a no-downtime online hot swap.
-- `FORCE_RESYNC` requires both the `SYSTEM_VARIABLES_ADMIN` and `SHUTDOWN` privileges; the platform must support RESTART and `WB_RESTART_DISABLE` must not be set. When unsupported, an explicit error is returned before any state is changed.
-- If the master is unreachable or the backup fails, the process stays alive and retries with exponential backoff starting from `WB_REPL_RECONNECT_MS` (100 ms to 30 s), capped at a 30 s interval; it does not listen for SQL until seeding completes.
+- `FORCE_RESYNC` requires `SYSTEM_VARIABLES_ADMIN`, `SHUTDOWN` and in-process RESTART support with `WB_RESTART_DISABLE` off. The replica probes the source with a 10-second timeout. If the probe fails, the command returns an error before writing a new resync marker or disconnecting clients.
+- After a successful probe the replica records a resync marker and requests a controlled restart. This disconnects clients and replaces local data with a staged base backup. SQL remains unavailable until seeding completes.
+- Bootstrap stops on a permanent handshake rejection. For transient failures the retry delay starts at `WB_REPL_RECONNECT_MS` (clamped to 100 ms through 30 s) and doubles up to 30 s. Exhausting `WB_REPL_BOOTSTRAP_MAX_ATTEMPTS` ends startup. The default is 10 attempts, and 0 allows unlimited retries.
+- With `WB_REPL_AUTO_START=OFF`, issue a plain START after bootstrap to begin incremental replay.
 
 ## Privileges, Results, and Operational Details
 
-Normal START requires SYSTEM_VARIABLES_ADMIN; FORCE_RESYNC additionally requires SHUTDOWN and process-restart support. OK for START means the receiver was started or already running, not that applied data is current. Wait for Durable_Applied_LSN to cover the desired source boundary, then begin a fresh read statement/transaction. A resync marker requires an explicit supported reseed path, not repeated plain START.
+A plain START requires `SYSTEM_VARIABLES_ADMIN`. Success means the receiver has started or was already running. Check [SHOW WB REPLICA STATUS](status-fields.md#show-wb-replica-status) for a resync request or connection error. Wait for `Durable_Applied_LSN` to reach the desired source position before starting a fresh read statement or transaction.
 
 ## Examples
 

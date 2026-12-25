@@ -5,6 +5,7 @@ use super::{
 use crate::engine::executor::select::aggregate::{
     accumulate_numeric_state, finalize_avg_value, numeric_state_to_value, NumericAggState,
 };
+use crate::engine::executor::vec::window::WindowFn;
 use crate::engine::expr::compare_values;
 use crate::parser::Expr;
 use crate::storage::error;
@@ -12,6 +13,7 @@ use crate::types::{Column, QueryError, Value};
 
 pub(super) trait WindowAggregate: Default {
     const COUNT_STAR: bool = false;
+    const FLOAT_SLIDE: Option<WindowFn> = None;
     fn update(&mut self, value: Value) -> Result<(), QueryError>;
     fn value(&self) -> Value;
     fn finish(self) -> Value {
@@ -57,6 +59,11 @@ pub(super) struct Numeric<const AVERAGE: bool> {
     count: u64,
 }
 impl<const AVERAGE: bool> WindowAggregate for Numeric<AVERAGE> {
+    const FLOAT_SLIDE: Option<WindowFn> = Some(if AVERAGE {
+        WindowFn::Avg
+    } else {
+        WindowFn::Sum
+    });
     #[inline]
     fn update(&mut self, value: Value) -> Result<(), QueryError> {
         if !matches!(value, Value::Null) {
@@ -165,6 +172,25 @@ fn exact_argument(expr: &Expr, columns: &[Column]) -> bool {
     }
 }
 
+/// Only nonempty, contiguous frames with nondecreasing bounds can
+/// reuse a running state without reintroducing an already removed row.
+pub(super) fn can_slide(ranges: &[WindowFrameRange]) -> bool {
+    let mut previous = (0, 0);
+    for frame in ranges {
+        if frame.start > frame.end {
+            continue;
+        }
+        if frame.start < previous.0
+            || frame.end < previous.1
+            || !matches!(frame.exclusion, super::WindowFrameExclusion::NoOthers)
+        {
+            return false;
+        }
+        previous = (frame.start, frame.end);
+    }
+    true
+}
+
 impl PartitionInput<'_> {
     pub(super) fn try_sliding(
         &self,
@@ -178,21 +204,18 @@ impl PartitionInput<'_> {
         let Some(func) = super::map_window_name_to_vec(name) else {
             return Ok(false);
         };
-        if !exact_argument(arg, self.columns) {
+        let float = matches!(func, WindowFn::Sum | WindowFn::Avg)
+            && !crate::engine::expr::windowing_use_high_precision()
+            && expr_column_position(arg, self.columns)
+                .and_then(|pos| self.columns.get(pos))
+                .is_some_and(|col| {
+                    matches!(
+                        col.column_type,
+                        crate::types::ColumnType::Float | crate::types::ColumnType::Double
+                    )
+                });
+        if !(float || exact_argument(arg, self.columns)) || !can_slide(ranges) {
             return Ok(false);
-        }
-        let mut previous = (0, 0);
-        for frame in ranges {
-            if frame.start > frame.end {
-                continue;
-            }
-            if frame.start < previous.0
-                || frame.end < previous.1
-                || !matches!(frame.exclusion, super::WindowFrameExclusion::NoOthers)
-            {
-                return Ok(false);
-            }
-            previous = (frame.start, frame.end);
         }
         let mut charge = mem_budget::ScopedCharge::new(0);
         let bytes = self
@@ -218,7 +241,11 @@ impl PartitionInput<'_> {
                     crate::engine::cancel::check_cancelled()?;
                 }
                 let value = argument.value(&self.rows[self.partition[next]])?;
-                if !matches!(value, Value::Null) {
+                if float {
+                    if !matches!(value, Value::Null | Value::Float(_) | Value::Double(_)) {
+                        return Ok(false);
+                    }
+                } else if !matches!(value, Value::Null) {
                     if !matches!(
                         value,
                         Value::Int(_) | Value::UInt(_) | Value::DecimalCompact(..)

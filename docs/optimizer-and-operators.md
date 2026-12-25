@@ -87,6 +87,12 @@ cost is higher.
 | `VectorIndexScan` | HNSW/IVF vector KNN | After candidates are generated, re-ranks using MVCC-visible heap vectors; the approximate index affects recall but never relaxes visibility |
 | `VectorBruteScan` | Exact brute-force KNN | Scans all visible vectors with a bounded Top-K; materializes only the winners |
 
+A short `IN` list can still match many rows per key. For noncovering
+`IndexMultiLookup` with estimated fanout, the optimizer prices index leaf
+visits, row ID deduplication and heap probes within each read batch. A
+page visited by two batches counts twice toward lookup work, even if it
+stays in memory. Covering and exact unique lookups keep point-probe costs.
+
 On selective scans with wide output, the executor can evaluate leading
 simple conditions in an AND expression before decoding the remaining
 columns. Only a definite false result rejects a row at this stage. The
@@ -151,6 +157,15 @@ private aliases to conflicting inputs. The optimizer keeps the subquery boundary
 cannot prove the binding or when moving the predicate could change
 warnings, errors, or volatile evaluation. Use `EXPLAIN ANALYZE` to distinguish a join from `Apply`.
 
+An integer comparison on `DATEDIFF` between a DATE or DATETIME column
+and a statement clock such as `NOW()` or `CURDATE()` can reduce a join
+input early. The optimizer first checks which inputs can be filtered
+without changing outer join semantics. The clock is bound on execution
+and respects the session time zone. The original condition remains above
+the join. Zero and calendar-invalid dates pass the early check so that
+diagnostics are produced at the original evaluation point. Real-time
+functions such as `SYSDATE()` are ineligible.
+
 ### Join Algorithm Selection
 
 | Operator | Applicable shape | Execution characteristics |
@@ -166,6 +181,26 @@ SEMI/ANTI without a residual can use a key-only set that carries no right-side
 payload. At runtime, a Bloom filter, an exact integer set, or a key set can be
 injected into the probe scan; the parent join always remains the final
 correctness check.
+
+When a selective input can probe a complete unique B-tree key on a
+direct join, the optimizer can skip generating a redundant single-column
+`IN` subquery. Other join edges remain eligible for filter propagation.
+The optimizer still costs the available join algorithms and retains the
+original join conditions.
+
+A small, deterministic query projecting one table's columns with
+`alias.*` can finish on the current worker when the expanded columns fit
+the query budget. The executor checks column ownership and limits the
+probe to 256 rows. If the estimate is too low, it discards the provisional
+rows and diagnostics and streams the query using the same read view.
+
+For repeated batches of exact unique-index probes, an index can retain
+up to four sorted runs of positive key-to-row-ID mappings within a
+256 KiB budget charged to the derived cache. Reuse requires matching
+keys and an unchanged index generation with no active writer. The
+executor still reads the visible heap version and evaluates residual
+predicates. Older snapshots, pending index repairs and transactions
+with their own changes use the ordinary visibility checks.
 
 When memory is insufficient, Hash Join uses Grace partition spill. A hot
 partition that remains too large can be recursively repartitioned, protected by
@@ -224,6 +259,74 @@ their query boundary. A scalar `COUNT(*)` can consume distinct rows directly,
 including the NULL representative, without restoring their original order
 after a spill. Consumers that depend on order retain the stable path.
 
+A derived table that projects a single wildcard over inner or cross joins
+can discard unused output columns before materialization. The optimizer
+binds the wildcard against the original inputs and retains columns needed
+by the consumer, including join conditions, residual filters and ordering.
+It can move a leading sequence of compatible local predicates into the
+join block while leaving a grouped input's aggregation domain intact.
+The first predicate that cannot move, such as a string-to-number comparison,
+and all subsequent predicates stay outside this join. This preserves
+short-circuit evaluation and the number of conversion warnings.
+This optimization requires no row bound. A filter on an optional input
+can still prevent early termination even when column pruning succeeds.
+
+For a grouped derived table over a single input, the optimizer can trim
+unused fields and simple aggregates before materialization. It binds wildcard
+columns and checks grouping rules first. For a wildcard over another
+single-table wildcard, pruning can reach the base scan even when the inner
+query has a removable `ORDER BY`. Group keys remain available when the
+outer query does not return them. An inner `LIMIT` or `OFFSET` preserves
+the row selection boundary.
+
+A join on a grouping column can also restrict the input to keys from a
+filtered relation on the driving side. This membership test preserves
+duplicate rows within each group and keeps the original join and filter.
+The optimizer can follow a required equality through an earlier inner
+join when the comparison domains agree.
+An optional join alone does not establish such an equality.
+
+The key filter uses the ordinary subquery access paths and can use an
+existing index. Look for `Using IN subquery lookup` in `EXPLAIN` when
+the planner chooses indexed probes. A limit, grouping sets, window
+expressions, or a comparison requiring a different collation can prevent
+the rewrite. Permissive grouping still provides no guarantee about which
+row supplies a nonaggregated column.
+
+In a consistent read, a projection joining grouped derived tables can
+also omit unused base tables on the right of a `LEFT JOIN`. Each omitted
+lookup must match at most one row. Ordinary equality must cover a complete
+unique key with matching comparison domains, including string collation.
+The optimizer checks dependencies from the last join back to the first.
+A column used by a filter or a retained join still requires its source.
+Partial keys, null-safe equality and additional non-equality conditions
+keep the lookup.
+
+A consistent read at READ COMMITTED or REPEATABLE READ can fuse a join
+to a derived `MIN` or `MAX` over the same table when both inputs have
+the same equality-constrained index prefix. The join must match every group key and the signed integer
+extremum. The operator keeps all ties and excludes NULL equality keys.
+It can also evaluate a second scalar extremum over the first set of ties
+and probe a unique right-hand table for an optional left join. A unique
+two-column index can supply a single visible endpoint directly.
+
+Client prepared statements can bind a VARCHAR prefix or a signed integer
+prefix or bound. The executor checks types, character repertoire and
+agreement between repeated predicates on each execution. NULL bindings
+and comparisons requiring implicit conversion use the general plan.
+
+Within a transaction, the operator uses the statement snapshot at READ
+COMMITTED and the pinned snapshot at REPEATABLE READ. It retains visibility
+of the transaction's own writes. Locking reads, unsupported
+expressions, oversized candidate sets and insufficient working memory
+use the general derived-table plan. A session can reuse column descriptors
+across reads of the same schema and projection. Within one read-only
+snapshot a session can also reuse the location of a unique endpoint for the same
+key and direction. The executor reads the visible row again, verifies
+the key, and repeats the index lookup if validation fails. No row
+payload is cached. Static EXPLAIN describes the general plan. TREE and JSON
+EXPLAIN ANALYZE report `Bounded index extremum join` when fusion succeeds.
+
 ### Sorting and LIMIT
 
 | Operator | Selection condition | Complexity/characteristics |
@@ -235,6 +338,84 @@ after a spill. Consumers that depend on order retain the stable path.
 | `Limit` | Ordinary LIMIT/OFFSET | Stops early on streaming input; a parameterized limit is rebound at execution time |
 | `ParallelSort` | Large sorts that can run in parallel | Workers sort locally; the coordinator performs a k-way merge |
 | `ParallelTopK` | Small k over parallel input | O(k) per worker; at most `degree × k` rows are merged at the end |
+
+For a bounded `ORDER BY` on columns of the preserved table, the optimizer
+can compare the ordinary join plan with a plan that places `TopK` below
+a chain of `LEFT JOIN` lookups. Each lookup must use ordinary equality in
+matching comparison domains and cover a complete unique key. The driver
+must apply all filters before ranking. A filter above the joins, ordering
+by a right-side column, or a lookup that can multiply rows prevents this
+pushdown. The inner heap retains up to `offset + limit` rows. The final
+`Limit` applies the offset once, above the joins.
+
+For a small page from a wide, nonpartitioned heap, a vectorized `TopK`
+can scan just the filter and ordering columns along with row addresses.
+It fetches the projected columns of the winning rows in order using the
+same statement snapshot. This also works without a primary key.
+`EXPLAIN ANALYZE` reports the number of rows fetched this way as
+`deferred_sort_rows` on the `TopK` node. Dirty reads, sampling, historical
+table references and runtime filters use the ordinary scan path.
+
+For a small unordered page over a materialized derived table followed by
+`LEFT JOIN`s, the optimizer can push a filter on the preserved side into
+the derived table, trim unused columns and cap its output at `offset + limit`.
+Each qualifying driver row produces at least one result. The final limit
+and offset stay above the joins to handle multiple matches. An unused
+right input can be removed when ordinary equality covers a complete
+unique key or a full set of grouping columns with compatible comparison
+semantics. Later join conditions count as uses. Ordering, distinct output,
+window functions and locking reads prevent this rewrite. Without `ORDER BY`,
+the selected rows can vary across plans.
+
+A filter on a nullable lookup normally prevents early pagination. One
+exception is an indexed self-join that selects the rows holding a group
+minimum or maximum. For one grouping column and an integer extremum, a
+B-tree starting with those two columns can support an anti join against
+the unfiltered table. The candidate must have non-NULL keys and no strictly
+better row in its group. Ties survive. A null-rejecting filter on one
+unique lookup can be checked inside the driver before counting rows.
+The outer lookup, predicate and page window remain in place. A grouping
+name that conflicts with a different output alias keeps the grouped read
+so that the server can report the ambiguity.
+
+The optimizer checks the chosen index for both the group key and the
+extremum. For a non-covering index probe with a single strict integer
+comparison, the executor walks the range in the statement snapshot and
+stops at the first visible match. A hash anti join can compare every pair
+when all versions share a group. The optimizer only accepts this alternative
+when the square of the estimated table size fits within one batch of
+candidate pairs. For a large witness build, it can instead price an
+indexed range probe against the requested prefix. The probe must pass
+the same index checks and reduce estimated cost. Otherwise the grouped
+plan remains in place.
+
+A comparison of a string column with an integer can produce conversion
+warnings. One snapshot check covers repeated `=` and `<>` comparisons on
+the same column. Unsafe values retain the grouped plan. Plain `EXPLAIN`
+does not scan data and shows the conservative plan. Use `EXPLAIN ANALYZE`
+to see the selected operators and client timing to include the column check.
+For a projected text field with a known origin, a complete frequency table
+can inform the estimate by counting distinct spellings with equal numeric
+values. Estimates never authorize conversion or row elimination.
+
+An additional grouped lookup used only to test `MAX(x) > c` or
+`MIN(x) < c` can become a semi join before pagination. Inclusive comparisons
+are eligible too. The lookup must preserve the complete group, use an
+indexed grouping key and compare an integer measure with an integer
+constant. An earlier row can satisfy the test even when the extremal row
+does not. Other dependencies on the aggregate retain the original join.
+
+An empty, resident driver can skip a joined derived input after binding
+when all outer joins preserve emptiness and the skipped block contains
+only safe projections, comparisons and supported grouped inputs. The
+same guard applies to dependent producers in `EXPLAIN ANALYZE`. Expressions
+that could emit diagnostics still run.
+
+For a `DATETIME` formatted with `DATE_FORMAT(ts, '%Y-%m-%d %H:%i:%s')`,
+a comparison with a typed whole-second constant can restrict B-tree
+and Zone Map scans to the corresponding time range. Equality includes
+the entire fractional second. The original predicate remains in place
+and special temporal values retain their diagnostic path.
 
 If a B-tree, a KNN scan, or an existing Sort already provides the full
 required order, the planner eliminates the redundant Sort. When only a partial
@@ -250,8 +431,8 @@ batch exceeds the run limit but its keys and row positions fit, the operator
 can write it as one run before requesting the next batch. The query budget
 still covers the input. The sort run peak excludes transient producer
 buffers. Sparse selections, oversized keys, row-ordered evaluation, payload
-tie breakers and bounded heaps can use ordinary row admission. In
-`EXPLAIN ANALYZE`, `deferred_sort_rows` counts rows admitted by reference,
+tie breakers and bounded heaps can use ordinary row admission. For a full sort,
+`EXPLAIN ANALYZE` reports rows admitted by reference as `deferred_sort_rows`,
 including rows subsequently written to runs. It does not count saved bytes.
 
 The optimizer estimates resident state separately from bytes written over
@@ -316,7 +497,11 @@ usually collected by an `Exchange`:
 | `Exchange` | Unordered concatenation, reuse of an exact global sort order, or an explicit sort and merge with spill support |
 
 Automatic parallelism considers input size, page count, and the expected
-benefit after worker setup costs.
+benefit after worker setup costs. For a simple single-table query where a
+blocking `Sort` or `TopK` will establish the requested order, the optimizer
+can compare a parallel heap scan with index access before choosing a path.
+The sort cost includes the selected input once, worker-local ordering and
+the final merge. An index that supplies the order can still stop early.
 `PARALLEL(n)` can request a degree and `NO_PARALLEL` forbids the rewrite;
 order-sensitive ancestors such as natural index order, streaming aggregation,
 and ordered LIMIT block parallel scans that would destroy the order. At
@@ -335,6 +520,17 @@ the merge order of partials within a group. They do not split a single group.
 these paths. The latter counts partitions with a positive scheduling
 estimate and can differ from the number of partitions written to disk.
 
+## Prepared Result Metadata
+
+For a direct column projection over a base table and inner or cross joins
+with independent derived inputs, PREPARE can bind result metadata without
+choosing a physical join order. It validates column references and static
+collations, describes each input and preserves aliases, catalog origins,
+wire types and flags. Wide projections share a column lookup for the
+duration of that binding. Preparing the statement again resolves the
+current schema. Outer joins, LATERAL references and merged USING or
+NATURAL columns continue to use their existing binding paths.
+
 ## Reusable Plans and the Plan Cache
 
 A cached plan retains the normalized query, physical operators, object
@@ -349,6 +545,11 @@ changes invalidate a cache entry or prevent a hit:
   character set/collation, and `optimizer_switch`;
 - An incompatible plan signature of prepared parameters or LIMIT magnitude
   bucket.
+
+A simple derived input on the right of a left equijoin can have a
+separate producer plan and consumer plan. Execution materializes the
+current input each time. Reuse of a consumer containing a transparent
+CTE scan requires matching column descriptors and cardinality.
 
 Parameters are still bound lazily at execution time. Parameters inside index
 keys, LIMIT/OFFSET, and vector query expressions are re-resolved in the
@@ -369,6 +570,11 @@ permanently baked into result semantics.
 All execution modes preserve SQL values, NULL handling, errors, exact decimal
 arithmetic, time-zone rules, and collation semantics. Selecting another mode
 does not enable otherwise unsupported SQL.
+
+For a searched `CASE` with integer literal results, a mixed string and
+numeric comparison can use scalar conversion inside a compiled projection.
+The executor evaluates conditions in order and skips unneeded comparisons,
+preserving short-circuit behavior and conversion warnings.
 
 ### Errors and Resource Limits
 
@@ -471,7 +677,10 @@ SELECT * FROM orders WHERE customer_id = 42;
 ```
 
 - TRADITIONAL is suited to quickly confirming access type, possible keys,
-  chosen key, rows, filtered, and Extra.
+  chosen key, rows, filtered, and Extra. For independent inline derived
+  joins, it shows the planned base-table access and lists the derived
+  producer separately. Use `EXPLAIN ANALYZE FORMAT=TREE` for actual
+  operator statistics on these joins.
 - TREE is suited to confirming operator parent-child relationships, join
   build/probe sides, and sort/aggregation/parallelism boundaries.
 - JSON is suited to inspecting structured costs, estimate sources, memory/

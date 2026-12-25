@@ -1635,6 +1635,11 @@ fn writable_view_reference<'a>(
 }
 
 fn implicit_view_literal_name(expr: &Expr) -> Option<String> {
+    if matches!(expr, Expr::Literal(literal) if !matches!(literal, crate::parser::Literal::String(_)))
+    {
+        let name = crate::engine::expr::expr_name(expr);
+        return (name.chars().count() <= 64).then_some(name);
+    }
     let Expr::Literal(crate::parser::Literal::String(text)) = expr else {
         return None;
     };
@@ -1834,6 +1839,7 @@ fn derive_view_output_columns_inner(
             .chain(select.joins.iter().map(|j| &j.table))
             .any(|t| {
                 t.graph_table.is_some()
+                    || t.generate_series.is_some()
                     || t.name == "$nested_join_preserve"
                     || is_reserved_system_table_name(&qualify_table_name_in_database(
                         current_database,

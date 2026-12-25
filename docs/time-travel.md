@@ -35,10 +35,27 @@ accepted; each AS OF expression is evaluated once at statement start.
 User variables cannot appear directly in AS OF: bind their values through
 EXECUTE USING as above, or submit a temporal literal.
 
-`SET GLOBAL` changes the live node. Use `SET PERSIST` if the policy must survive
-a restart. Increasing retention cannot recreate history that has already been
-purged. Shrinking it can immediately make older targets unavailable. Retained
-versions consume undo, metadata and disk space; see
+`SET GLOBAL` changes the live node. To enable one hour of history now and on
+subsequent starts, run the following before the first change you need to track.
+
+```sql
+SET PERSIST wb_undo_retention_ms = 3600000;
+```
+
+On an ordinary writable restart the server reads the persisted policy before
+selecting retained undo and initializing the history baseline. A valid positive
+persisted value overrides a shorter or zero startup default. Time spent offline
+counts toward expiration. A restart with tracking continuously enabled preserves
+the existing baseline unless maintenance advances it as history expires.
+
+`SET PERSIST_ONLY` changes the next startup policy. `RESET PERSIST` removes the
+override and leaves the running value unchanged. If the next start resolves
+to zero, tracking stops. A later positive setting starts a new window.
+
+Increasing retention cannot recreate history that has already been purged or
+restore a baseline that a previous startup replaced. Shrinking the window can
+immediately make older targets unavailable. Retained versions consume undo,
+metadata and disk space. See
 [undo configuration](configuration-resources.md#undo-and-history). Enabling
 retention from zero establishes a new visibility baseline; earlier targets
 remain unavailable. Active write transactions can make enabling return 1205;
@@ -100,9 +117,12 @@ SELECT * FROM information_schema.WB_TEMPORAL_HISTORY;
 SELECT * FROM information_schema.WB_UNDO_HISTORY;
 ```
 
-Error `50040` means the target is outside available history; `50041` identifies
-a structural epoch boundary; `50042` / SQLSTATE `22007` identifies an invalid
-time. Preserve the requested time, build identity, schema changes and relevant
+Error `50040` means the target is outside available history. `50041` identifies
+a structural epoch boundary, and `50042` / SQLSTATE `22007` identifies an invalid
+time. Error `50043` indicates that the snapshot needs a missing undo version.
+Check both the available boundary and the undo records. A zero history-index
+entry count can be normal for an update that leaves the indexed keys unchanged.
+Preserve the requested time, build identity, schema changes and relevant
 history settings when [reporting a failure](reporting-issues.md). A successful
 AS OF query does not prove that every table has the same retained window.
 

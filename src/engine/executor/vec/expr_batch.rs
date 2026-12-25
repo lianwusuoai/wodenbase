@@ -1384,16 +1384,18 @@ pub fn compile_legacy_for_batch(
     }
 }
 
-/// Compile a post-aggregate scalar expression with the same dynamic
-/// conditional coercion used by the PlanRow aggregate oracle.
-pub fn compile_post_aggregate(
-    expr: &Expr,
+/// Bind the finalized schema at most once per projection or sort layout.
+/// Plain group keys and aggregate slots need no scalar compiler. For other
+/// expressions keep the PlanRow oracle's dynamic conditional coercion.
+pub(crate) fn post_aggregate_compiler(
     schema: &BatchSchema,
-) -> Result<Option<Arc<ExprProgram>>, QueryError> {
-    let input = batch_schema_input(schema);
-    match ExprCompiler::compile_dynamic_conditional(expr, &input) {
-        Ok(program) => Ok(Some(Arc::new(program))),
-        Err(_) => Ok(None),
+) -> impl FnMut(&Expr) -> Option<Arc<ExprProgram>> + '_ {
+    let mut input = None;
+    move |expr| {
+        let input = input.get_or_insert_with(|| batch_schema_input(schema));
+        ExprCompiler::compile_dynamic_conditional(expr, input)
+            .ok()
+            .map(Arc::new)
     }
 }
 

@@ -1,8 +1,12 @@
-//! Reduce materialized single-relation projections before the producer runs.
+//! Reduce materialized projections before the producer runs.
 //! A physical CteScan projection alone is too late to avoid decoding the rows.
 use super::*;
 use crate::parser::visit;
 use crate::planner;
+
+pub(super) mod grouped;
+pub(super) mod merge;
+pub(super) mod page;
 
 /// Bare references are retained on every candidate (including references
 /// that might be output aliases). Qualified references belong to one input.
@@ -35,9 +39,26 @@ impl visit::AstVisitor for Required {
 }
 
 fn eligible(inner: &Select) -> bool {
+    if !inner.joins.is_empty() {
+        // Expand only direct wildcard outputs. A computed output, a grouping
+        // boundary or a null-extending join needs its own safety proof.
+        return matches!(
+            inner.projection.as_slice(),
+            [SelectItem::QualifiedWildcard(_) | SelectItem::Wildcard]
+        ) && !inner.inlined_cte
+            && inner.merged_output.is_none()
+            && inner.group_by.is_empty()
+            && inner.order_by.is_empty()
+            && inner.limit.is_none()
+            && inner.offset.is_none()
+            && inner
+                .joins
+                .iter()
+                .all(|j| matches!(j.join_type, JoinType::Inner | JoinType::Cross))
+            && page::ordinary_block(inner);
+    }
     inner.from.len() == 1
         && inner.derived.is_none()
-        && inner.joins.is_empty()
         && inner.values.is_none()
         && inner.json_table.is_none()
         && inner.group_by.is_empty()
@@ -201,6 +222,14 @@ pub(super) fn optimize(db: &Database, select: &mut Select) -> usize {
         if !table.column_aliases.is_empty() || table.name == "$nested_join_preserve" {
             continue;
         }
+        let joined = if inner.joins.is_empty() {
+            None
+        } else {
+            let Some(scope) = page::join_scope(db, inner) else {
+                continue;
+            };
+            Some(scope)
+        };
         let mut expanded = None;
         let producer = if inner
             .projection
@@ -229,15 +258,26 @@ pub(super) fn optimize(db: &Database, select: &mut Select) -> usize {
             .to_ascii_lowercase();
         if safe[idx] && !predicates.is_empty() {
             let mut moved = Vec::new();
+            let mut blocked = false;
             predicates.retain(|expr| {
-                let Some(rewritten) = rewrite_for_pushdown(expr, &alias, &map) else {
-                    return true;
-                };
-                if !can_move_filter(db, inner, &rewritten) {
+                if blocked {
                     return true;
                 }
-                moved.push(rewritten);
-                false
+                let movable =
+                    rewrite_for_pushdown(expr, &alias, &map).filter(|rewritten| match &joined {
+                        Some(scope) => page::safe_filter(scope, rewritten),
+                        None => can_move_filter(db, inner, rewritten),
+                    });
+                if let Some(rewritten) = movable {
+                    moved.push(rewritten);
+                    false
+                } else {
+                    // Only move a safe prefix through a join. A later test
+                    // could suppress warnings from this residual by rejecting
+                    // rows before it runs, even if that later test is safe.
+                    blocked = joined.is_some();
+                    true
+                }
             });
             // Keep the source order and a balanced tree even for long AND lists.
             if !moved.is_empty() {
@@ -265,6 +305,7 @@ pub(super) fn optimize(db: &Database, select: &mut Select) -> usize {
         }
     }
     visit::visit_select(&mut required, select);
+    let single_input = select.joins.is_empty();
     for (idx, alias, mut items) in candidates {
         if required.all.contains(&alias) {
             continue;
@@ -280,12 +321,18 @@ pub(super) fn optimize(db: &Database, select: &mut Select) -> usize {
             &mut select.joins[idx - 1].derived
         };
         if let Some(inner) = source.as_mut().and_then(SubQuery::as_select_mut) {
-            // Expanding a wildcard must not make an otherwise non-mergeable
-            // boundary eligible for a later scalar projection substitution.
-            inner.no_merge |= inner
+            // An expanded projection must not expose previously rejected
+            // filters to the generic pushdown pass on a later visit.
+            if inner
                 .projection
                 .iter()
-                .any(|item| !matches!(item, SelectItem::Expr { .. }));
+                .any(|item| !matches!(item, SelectItem::Expr { .. }))
+            {
+                inner.pruned_join_wildcard = !inner.joins.is_empty();
+                // Preserve the existing scalar flattening boundary. A join
+                // consumer already rules out scalar substitution.
+                inner.no_merge |= inner.joins.is_empty() || single_input;
+            }
             inner.projection = items;
         }
     }

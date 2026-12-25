@@ -332,50 +332,12 @@ pub(in crate::engine::executor) fn index_order_covers_order_by(
     let mut eq_values = HashMap::new();
     let mut ranges = HashMap::new();
     collect_index_constraints(table, filter, &mut eq_values, &mut ranges);
-    eq_values.retain(|column, value| {
-        crate::planner::index_bounds::equality_fixes_order_value(table, column, value)
-    });
-    let mut index_pos = 0usize;
-    while index_pos < index.columns.len()
-        && eq_values.contains_key(&normalize_expr_column(&index.columns[index_pos]))
-    {
-        index_pos += 1;
-    }
-    for item in order_by {
-        let Some(column) = expr_column_name(&item.expr) else {
-            return false;
-        };
-        let column = normalize_expr_column(column);
-        if eq_values.contains_key(&column) {
-            continue;
-        }
-        let mut matched = false;
-        while index_pos < index.columns.len() {
-            let index_column = normalize_expr_column(&index.columns[index_pos]);
-            if index_column == column {
-                if index.column_prefix_len(index_pos).is_some() {
-                    return false;
-                }
-                index_pos += 1;
-                matched = true;
-                break;
-            }
-            if eq_values.contains_key(&index_column) {
-                index_pos += 1;
-                continue;
-            }
-            return false;
-        }
-        if !matched
-            || table
-                .columns
-                .iter()
-                .all(|schema_col| !schema_col.name.eq_ignore_ascii_case(&column))
-        {
-            return false;
-        }
-    }
-    true
+    crate::planner::index_bounds::covers_order_by(
+        table,
+        index,
+        eq_values,
+        order_by.iter().map(|item| expr_column_name(&item.expr)),
+    )
 }
 
 pub(crate) fn projected_lookup_shape_supported(stmt: &Select) -> bool {
@@ -397,6 +359,251 @@ pub(crate) fn projected_lookup_shape_supported(stmt: &Select) -> bool {
             .projection
             .iter()
             .all(|item| !select_item_has_subquery(item))
+}
+
+#[cfg(test)]
+pub(crate) static BOUNDED_CORRELATED_PROBES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// A correlated equality lookup may have a non-unique driving key and
+/// another predicate bound by the outer row. Fetch at most one batch of
+/// candidate RIDs, then decode only the filter and projection columns.
+/// Never trust an NDV estimate as a memory bound or cache the first key.
+pub(super) fn bounded_correlated_lookup(
+    db: &Arc<Database>,
+    txn: TxnView,
+    stmt: &Select,
+    plan: &PhysicalPlan,
+) -> Result<Option<ResultSet>, QueryError> {
+    if txn.dirty_read
+        || txn.historical
+        || stmt.limit.is_some()
+        || stmt.offset.is_some()
+        || stmt.lock_clause.is_some()
+        || stmt.sql_calc_found_rows
+        || !projected_lookup_shape_supported(stmt)
+        || !stmt.projection.iter().all(|p| {
+            matches!(
+                p,
+                SelectItem::Expr {
+                    expr: Expr::Identifier(_) | Expr::CompoundIdentifier(_),
+                    ..
+                }
+            )
+        })
+    {
+        return Ok(None);
+    }
+    let Some(predicate) = &stmt.selection else {
+        return Ok(None);
+    };
+    let mut scan = plan;
+    while let PhysicalPlan::Projection { input, .. } | PhysicalPlan::Filter { input, .. } = scan {
+        scan = input;
+    }
+    let PhysicalPlan::IndexLookup {
+        table,
+        index,
+        key,
+        exact: true,
+        covering: false,
+        ..
+    } = scan
+    else {
+        return Ok(None);
+    };
+    let schema = &table.schema;
+    if index.unique
+        || index.primary
+        || index.is_global()
+        || !index.included_columns.is_empty()
+        || schema.is_partitioned()
+        || schema.system
+        || schema.row_security.enabled
+        || schema
+            .iter_select_columns()
+            .any(|(_, c)| c.generated_expr.is_some() && !c.generated_stored)
+        || !stmt.from[0].partitions.is_empty()
+        || stmt.from[0].sample.is_some()
+        || stmt.from[0].system_time.is_some()
+        || crate::parser::visit::any_expr(predicate, |e| {
+            // Correlation keeps the outer field's type and collation in
+            // an internal wrapper. The full expression is evaluated below.
+            if let Expr::Function {
+                name,
+                args,
+                distinct: false,
+            } = e
+            {
+                return !matches!(name.as_str(), "__TYPED_CONST" | "__COLLATED_CONST")
+                    || !matches!(args.first(), Some(Expr::Placeholder(_)));
+            }
+            !matches!(
+                e,
+                Expr::Binary {
+                    op: BinaryOp::Eq | BinaryOp::And,
+                    ..
+                } | Expr::Identifier(_)
+                    | Expr::CompoundIdentifier(_)
+                    | Expr::Placeholder(_)
+                    | Expr::Literal(_)
+                    | Expr::BoundValue(_)
+            )
+        })
+    {
+        return Ok(None);
+    }
+    let Some(mut ids) = candidate_ids(db, txn, schema, index, key)? else {
+        return Ok(None);
+    };
+    // A second equality may become indexable only after the outer row is
+    // bound. Intersect before visiting the heap and preserve driving order.
+    // A declined intersection still has the complete driving candidate set.
+    if !ids.is_empty() && stmt.query_hints.is_empty() && stmt.from[0].index_hints.is_empty() {
+        if let Some((other, key)) = correlated_index_key(schema, index, predicate, txn.snapshot_scn)
+        {
+            if let Some(mut matches) = candidate_ids(db, txn, schema, other, &key)? {
+                matches.sort_unstable();
+                ids.retain(|id| matches.binary_search(id).is_ok());
+                #[cfg(test)]
+                BOUNDED_CORRELATED_INTERSECTIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    }
+    #[cfg(test)]
+    BOUNDED_CORRELATED_PROBES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // A single index key is only a necessary condition. Re-evaluate the
+    // complete predicate on snapshot-visible rows, retaining duplicates
+    // from different row IDs and scalar-subquery cardinality errors.
+    execute_fused_single_table_from_source(
+        db,
+        txn,
+        stmt,
+        plan,
+        (table.clone(), Some(ids), Some(predicate.clone())),
+        None,
+    )
+}
+
+#[cfg(test)]
+pub(crate) static BOUNDED_CORRELATED_INTERSECTIONS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+fn candidate_ids(
+    db: &Arc<Database>,
+    txn: TxnView,
+    schema: &TableSchema,
+    index: &IndexSchema,
+    key: &IndexKey,
+) -> Result<Option<Vec<RowId>>, QueryError> {
+    db.check_index_read_view(schema, index, txn)?;
+    let bound = IndexBound {
+        key: key.clone(),
+        inclusive: true,
+    };
+    // A snapshot cursor resolves deferred parameters and merges retired
+    // entries. Read one sentinel beyond the budget before any evaluation.
+    const MAX_CANDIDATES: usize = 256;
+    let mut cursor =
+        db.range_index_snapshot_cursor(schema, index, Some(bound.clone()), Some(bound), txn)?;
+    let mut ids = Vec::new();
+    loop {
+        crate::engine::cancel::check_cancelled()?;
+        let chunk = cursor.next_chunk_row_ids(MAX_CANDIDATES + 1 - ids.len())?;
+        if chunk.is_empty() {
+            break;
+        }
+        if ids.len() + chunk.len() > MAX_CANDIDATES {
+            return Ok(None);
+        }
+        ids.extend(chunk);
+    }
+    Ok(Some(ids))
+}
+
+// Only an ordinary equality with a matching comparison domain is necessary
+// for every surviving row. No OR traversal, casts, partial or prefix keys.
+fn correlated_index_key<'a>(
+    schema: &'a TableSchema,
+    driver: &IndexSchema,
+    predicate: &Expr,
+    snapshot: u64,
+) -> Option<(&'a IndexSchema, IndexKey)> {
+    let mut terms = Vec::new();
+    crate::parser::boolean::collect_expr_conjuncts(predicate, &mut terms);
+    for term in terms {
+        let Expr::Binary {
+            op: BinaryOp::Eq,
+            left,
+            right,
+        } = term
+        else {
+            continue;
+        };
+        for (field, bound) in [(left, right), (right, left)] {
+            let Some(column) =
+                crate::planner::expr_column_name(field).and_then(|name| schema.live_column(name))
+            else {
+                continue;
+            };
+            let Expr::Function {
+                name,
+                args,
+                distinct: false,
+            } = bound.as_ref()
+            else {
+                continue;
+            };
+            let Some(Expr::Placeholder(slot)) = args.first() else {
+                continue;
+            };
+            let Some(value) = crate::engine::params::current_param(*slot) else {
+                continue;
+            };
+            let compatible = match (&column.data_type, &value) {
+                (
+                    crate::storage::DataTypeKind::VarChar { .. },
+                    Value::String(_) | Value::SmallString(_),
+                ) => {
+                    name == "__COLLATED_CONST"
+                        && matches!(args.as_slice(),
+                        [_,Expr::Literal(crate::parser::Literal::String(c)),Expr::Literal(crate::parser::Literal::Int(2))]
+                        if column.collation.as_ref().is_some_and(|inner|inner.eq_ignore_ascii_case(c)))
+                }
+                (ty, Value::Int(_)) => {
+                    ty.is_integer() && !column.unsigned && name == "__TYPED_CONST"
+                }
+                (ty, Value::UInt(_)) => {
+                    ty.is_integer() && column.unsigned && name == "__TYPED_CONST"
+                }
+                _ => false,
+            };
+            if !compatible {
+                continue;
+            }
+            let Some(other) = schema.iter_queryable_indexes().find(|i| {
+                i.name != driver.name
+                    && i.readable_from_scn <= snapshot
+                    && i.predicate.is_none()
+                    && !i.has_expression_parts()
+                    && !i.has_prefix_columns()
+                    && i.included_columns.is_empty()
+                    && !i.is_spatial()
+                    && !i.is_fulltext()
+                    && !i.is_vector()
+                    && matches!(i.columns.as_slice(),[c] if c.eq_ignore_ascii_case(&column.name))
+            }) else {
+                continue;
+            };
+            let key = crate::storage::KeyPart::from_column_value_with_collation(
+                &value,
+                &column.data_type,
+                column.collation.as_deref(),
+            );
+            return Some((other, IndexKey::from(vec![key])));
+        }
+    }
+    None
 }
 
 pub(crate) fn execute_fused_single_table_operator(
@@ -603,7 +810,7 @@ fn execute_fused_single_table_from_source(
             collect_single_table_rows(&mut memory, db, txn, &table.schema, ids, filter.as_ref())?
         };
 
-    let mut rows = rows
+    let rows = rows
         .into_iter()
         .map(|values| {
             // Order keys evaluate against the intact source row, then
@@ -623,7 +830,17 @@ fn execute_fused_single_table_from_source(
         })
         .collect::<Result<Vec<_>, QueryError>>()?;
 
-    let distinct_columns = &columns;
+    let rows = finish_single_table_rows(stmt, &table.schema, &columns, &memory, rows)?;
+    Ok(Some(ResultSet::new(columns, rows)))
+}
+
+fn finish_single_table_rows(
+    stmt: &Select,
+    schema: &TableSchema,
+    distinct_columns: &[Column],
+    memory: &ScopedCharge,
+    mut rows: Vec<(Vec<Value>, Vec<Value>)>,
+) -> Result<Vec<Vec<Value>>, QueryError> {
     let dedup_after_sort = can_dedup_distinct_after_sort(stmt);
     if stmt.distinct && !dedup_after_sort {
         let mut seen = ah_hash_set();
@@ -654,7 +871,7 @@ fn execute_fused_single_table_from_source(
     }
 
     if !stmt.order_by.is_empty() {
-        let sort_fields = sort_fields_with_schema(&stmt.order_by, &table.schema);
+        let sort_fields = sort_fields_with_schema(&stmt.order_by, schema);
         // This fused shape never handles ORDER BY with LIMIT/OFFSET, so SQL
         // does not expose a tie-selection boundary.  The input row order is
         // deterministic and Rust's in-place unstable sort is deterministic
@@ -676,18 +893,8 @@ fn execute_fused_single_table_from_source(
         Some(limit) => offset.saturating_add(limit).min(rows.len()),
         None => rows.len(),
     };
-    // Move out of the intermediate Vec rather than cloning every row.
-    // The previous `iter().map(|(v,_)| v.clone())` cloned every
-    // `Vec<Value>` (and every `Value::String` inside it) into a fresh
-    // allocation just to drop the order-key half of the tuple. For a
-    // sysbench range scan that's ~25 Vec clones × ~50 String clones per
-    // query and shows up clearly as `_xzm_free` self time in
-    // `execute_fused_single_table_operator`. Truncating, then draining
-    // the kept range, transfers each row by ownership in one step.
     rows.truncate(end);
-    let rows: Vec<Vec<Value>> = rows.drain(offset..).map(|(values, _)| values).collect();
-
-    Ok(Some(ResultSet::new(columns, rows)))
+    Ok(rows.drain(offset..).map(|(values, _)| values).collect())
 }
 
 #[derive(Clone, Copy)]
@@ -1473,59 +1680,7 @@ fn collect_single_table_rows_projected_direct(
     } else {
         Vec::new()
     };
-    let dedup_after_sort = can_dedup_distinct_after_sort(stmt);
-    if stmt.distinct && !dedup_after_sort {
-        let mut seen = ah_hash_set();
-        let mut keys = memory.sibling();
-        let mut unique = 0;
-        for i in 0..rows.len() {
-            let values = &rows[i].0;
-            let key = values
-                .iter()
-                .zip(distinct_columns.iter())
-                .map(|(value, column)| {
-                    crate::engine::expr::ValueKey::from_with_collation(
-                        value,
-                        column.source.collation_id,
-                    )
-                })
-                .collect::<Vec<_>>();
-            let bytes = key.allocated_bytes().saturating_add(128);
-            keys.add_force(bytes)?;
-            if seen.insert(key) {
-                rows.swap(unique, i);
-                unique += 1;
-            } else {
-                keys.release_bytes(bytes);
-            }
-        }
-        rows.truncate(unique);
-    }
-
-    if !stmt.order_by.is_empty() {
-        let sort_fields = sort_fields_with_schema(&stmt.order_by, &projected_schema);
-        // See the fused caller above: this path also rejects an ordered
-        // LIMIT/OFFSET, so equal-key stability is not semantically observable.
-        rows.sort_unstable_by(|left, right| {
-            crate::engine::executor::sort::compare_sort_keys(&sort_fields, &left.1, &right.1)
-        });
-        if dedup_after_sort {
-            rows.dedup_by(|left, right| {
-                crate::engine::executor::sort::compare_sort_keys(&sort_fields, &left.1, &right.1)
-                    == std::cmp::Ordering::Equal
-            });
-        }
-    }
-
-    let offset = select_offset(stmt)?.min(rows.len());
-    let end = match select_limit(stmt)? {
-        Some(limit) => offset.saturating_add(limit).min(rows.len()),
-        None => rows.len(),
-    };
-    rows.truncate(end);
-    Ok(Some(
-        rows.drain(offset..).map(|(values, _)| values).collect(),
-    ))
+    finish_single_table_rows(stmt, &projected_schema, &distinct_columns, memory, rows).map(Some)
 }
 
 /// Fused full-scan path for unordered `LIMIT [OFFSET]`.
@@ -2251,12 +2406,16 @@ pub(in crate::engine::executor) fn single_table_result_columns(
                             .and_then(catalog_column_name)
                             .and_then(|column| table.column_index(column).ok())
                         {
+                            let column_type = table.result_type(index);
+                            let source = table.wire_column_source_with_alias(index, table_alias);
                             columns.push(Column {
                                 name: alias.clone().unwrap_or_else(|| expr_name(expr)),
-                                column_type: table.result_type(index),
-                                source: super::plan::min_max_column_source(
-                                    table.wire_column_source_with_alias(index, table_alias),
-                                ),
+                                column_type,
+                                source: if name.eq_ignore_ascii_case("__HIDDEN_FIRST_VALUE") {
+                                    source.nullable_field()
+                                } else {
+                                    source.nullable_aggregate(column_type)
+                                },
                             });
                             continue;
                         }
@@ -2284,7 +2443,9 @@ pub(in crate::engine::executor) fn single_table_result_columns(
                 if let Some(collation) =
                     crate::engine::expr::expr_type_descriptor(expr, table).collation
                 {
-                    source.collation_id = Some(collation.collation_id);
+                    if !super::is_temporal_cast(expr, &descriptor) {
+                        source.collation_id = Some(collation.collation_id);
+                    }
                 }
                 source.length =
                     crate::engine::expr::expression_metadata_length_in_table(expr, table)
@@ -2412,46 +2573,22 @@ pub(in crate::engine::executor) fn select_item_has_subquery(item: &SelectItem) -
 }
 
 pub(in crate::engine::executor) fn expr_has_subquery(expr: &Expr) -> bool {
-    match expr {
-        Expr::Subquery(_)
-        | Expr::InSubquery { .. }
-        | Expr::QuantifiedComparison {
-            right: QuantifiedComparisonRight::Subquery(_),
-            ..
-        }
-        | Expr::Exists { .. } => true,
-        Expr::Unary { expr, .. } | Expr::IsNull(expr) | Expr::IsNotNull(expr) => {
-            expr_has_subquery(expr)
-        }
-        Expr::Binary { left, right, .. } => expr_has_subquery(left) || expr_has_subquery(right),
-        Expr::InList { expr, list, .. } => {
-            expr_has_subquery(expr) || list.iter().any(expr_has_subquery)
-        }
-        Expr::QuantifiedComparison { left, right, .. } => {
-            expr_has_subquery(left)
-                || match right {
-                    QuantifiedComparisonRight::Subquery(_) => true,
-                    QuantifiedComparisonRight::List(list) => list.iter().any(expr_has_subquery),
-                }
-        }
-        Expr::Between {
-            expr, low, high, ..
-        } => expr_has_subquery(expr) || expr_has_subquery(low) || expr_has_subquery(high),
-        Expr::Function { args, .. } => args.iter().any(expr_has_subquery),
-        Expr::Like { expr, pattern, .. } => expr_has_subquery(expr) || expr_has_subquery(pattern),
-        Expr::Case {
-            operand,
-            conditions,
-            results,
-            else_result,
-        } => {
-            operand.as_ref().is_some_and(|e| expr_has_subquery(e))
-                || conditions.iter().any(expr_has_subquery)
-                || results.iter().any(expr_has_subquery)
-                || else_result.as_ref().is_some_and(|e| expr_has_subquery(e))
-        }
-        _ => false,
-    }
+    crate::parser::visit::any_expr_matching(
+        expr,
+        |node| {
+            matches!(
+                node,
+                Expr::Subquery(_)
+                    | Expr::InSubquery { .. }
+                    | Expr::Exists { .. }
+                    | Expr::QuantifiedComparison {
+                        right: QuantifiedComparisonRight::Subquery(_),
+                        ..
+                    }
+            )
+        },
+        crate::parser::visit::scalar_query_operand_children,
+    )
 }
 
 pub(super) fn simple_scan_source(

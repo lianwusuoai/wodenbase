@@ -734,7 +734,27 @@ impl Coordinator {
         // Keep the sole durable close intent until its publication is confirmed.
         // Policy changes are serialized by the archive lock; budget patches bypass it.
         if closing {
-            self.reconcile()?;
+            if let Err(error) = self.reconcile() {
+                let mut guard = self.control.lock().unwrap_or_else(|e| e.into_inner());
+                let state = guard
+                    .as_mut()
+                    .ok_or_else(|| backup_err("source control disappeared"))?;
+                // DISCARD explicitly abandons the unarchived tail. Its durable
+                // local close is sufficient to start a fresh baseline even if
+                // the old repository can never accept the close publication.
+                if state.close_discarded
+                    && state.effective == Policy::Disabled
+                    && state.lifecycle == "CLOSED"
+                {
+                    let mut next = state.clone();
+                    next.close_publication_pending = false;
+                    next.error.clear();
+                    self.save(&next)?;
+                    *state = next;
+                } else {
+                    return Err(error);
+                }
+            }
         }
         let mut repo = Repository::open_for_source(
             &repository,
