@@ -1,7 +1,7 @@
 # wodenbase Documentation
 
 wodenbase is a high-performance MySQL-compatible database for HTAP and AI agents.
-[Download wodenbase 1.1.4](../README.md#quick-start) for macOS Apple Silicon,
+[Download wodenbase 1.1.5](../README.md#quick-start) for macOS Apple Silicon,
 Linux x86_64, Linux ARM64 or Windows x64, or [start with Docker](dockerhub.md#quick-start).
 
 | Start with a task | Next steps |
@@ -15,14 +15,13 @@ Linux x86_64, Linux ARM64 or Windows x64, or [start with Docker](dockerhub.md#qu
 These guides cover this source checkout. For a downloaded release, use the
 matching Git tag. Before upgrading an existing instance, review
 [version compatibility](changing-versions.md) and the
-[1.1.4 upgrade checks](release-notes-1.1.4.md#moving-from-113-to-114).
+[1.1.5 upgrade checks](release-notes-1.1.5.md#moving-from-114-to-115).
 
 ## Getting Started and Deployment
 
 | Document | Contents |
 | --- | --- |
 | [Project README](../README.md) | Downloads, quick start, building, and client examples |
-| [wodenbase 1.1.4 Release Notes](release-notes-1.1.4.md) | SQL diagnostics, JSON_TABLE, join and vector search optimizations, time travel and upgrade checks |
 | [Why wodenbase](why-wodenbase.md) | HTAP mixed workloads, AI capabilities, application benefits, and performance evidence |
 | [Feature Overview](feature-overview.md) | Product capabilities, architecture, and deployment planning |
 | [Character sets and collations](character-sets.md) | Repertoires, conversion, comparisons, and storage compatibility |
@@ -123,10 +122,11 @@ points to the November 24 report.
 
 These notes record the capabilities, interfaces and migration requirements
 of each earlier version.
-For the current release, start with the [1.1.4 release notes](release-notes-1.1.4.md).
+For the current release, start with the [1.1.5 release notes](release-notes-1.1.5.md).
 
 | Release | Highlights |
 | --- | --- |
+| [wodenbase 1.1.4](release-notes-1.1.4.md) | SQL diagnostics, JSON_TABLE, join and vector search optimizations, time travel and upgrade checks |
 | [wodenbase 1.1.3](release-notes-1.1.3.md) | Query optimization, SQL fixes, retrieval quality, online COPY, security and recovery |
 | [wodenbase 1.1.2](release-notes-1.1.2.md) | Analytical SQL, MyISAM imports, SQL memory limits, online COPY and Windows services |
 | [wodenbase 1.1.1](release-notes-1.1.1.md) | MySQL compatibility, monitoring, DDL, replica retries and backup recovery |

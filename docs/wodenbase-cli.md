@@ -4,7 +4,7 @@ Run interactive queries, execute scripts and export formatted results with
 `wodenbase-cli`. The Rust client speaks the MySQL classic protocol and
 includes TLS support, SQL completion and command history.
 
-The [1.1.4 release packages](release-notes-1.1.4.md#downloads) include the
+The [1.1.5 release packages](release-notes-1.1.5.md#downloads) include the
 PGO-built client alongside the server and backup launcher. After
 [starting the server](../README.md#run-a-downloaded-binary), open a second
 terminal in the extracted directory. On macOS or Linux, connect with the

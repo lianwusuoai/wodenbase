@@ -1,12 +1,12 @@
 # Current Source Changes
 
-This checkout builds wodenbase **1.1.4**. See the
-[1.1.4 release notes](release-notes-1.1.4.md) for changes and upgrade checks
-since [1.1.3](release-notes-1.1.3.md).
+This checkout builds wodenbase **1.1.5**. See the
+[1.1.5 release notes](release-notes-1.1.5.md) for new features, performance
+improvements, fixes and upgrade checks since [1.1.4](release-notes-1.1.4.md).
 
-The [official 1.1.4 release](https://github.com/yzsind/wodenbase/releases/tag/v1.1.4)
-was published on December 22, 2026. Its
-[distribution notes](release-notes-1.1.4.md#validation-and-distribution) describe
+The [official 1.1.5 release](https://github.com/yzsind/wodenbase/releases/tag/v1.1.5)
+was published on December 24, 2026. Its
+[distribution notes](release-notes-1.1.5.md#validation-and-distribution) describe
 PGO builds, platform validation and download verification.
 Physical compatibility is determined by the format versions below. For a
 downloaded package, use the documentation at its matching Git tag.
