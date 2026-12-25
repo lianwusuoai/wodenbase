@@ -2765,6 +2765,20 @@ impl LogManager {
         result
     }
 
+    /// Append redo for page bytes that have already changed. Refusing it would
+    /// leave those bytes without WAL and fail-stop the instance, so it may use
+    /// the same emergency memory and disk path as a transaction buffer drain.
+    pub(crate) fn append_applied_redo_to(
+        log: &Arc<LogMutex>,
+        txn_id: u64,
+        payload: WalPayload,
+    ) -> Result<u64, QueryError> {
+        crate::engine::executor::mem_budget::with_critical_memory_reservations(|| {
+            let rec = Self::pre_encode_record(txn_id, payload)?.for_admitted_drain();
+            Self::append_pre_encoded_to(log, rec)
+        })
+    }
+
     /// Keep ownership at the caller so a guarded batch can retire its records
     /// after releasing the append mutex.
     pub(crate) fn append_pre_encoded_ref(

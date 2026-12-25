@@ -4130,6 +4130,22 @@ impl IndexFile {
     /// Preserve transaction statement order when a deferred mutation falls back
     /// to eager WAL. Call only after releasing leaf and topology latches: the
     /// drain also finalizes heap frames and may emit their owed page images.
+    /// A buffered change that declined midway may already own changed leaves.
+    /// Only then must its redo be admitted; otherwise the statement can still
+    /// fail cleanly.
+    fn append_fallback_redo(
+        &self,
+        txn_id: u64,
+        payload: WalPayload,
+        applied: bool,
+    ) -> Result<u64, QueryError> {
+        if applied {
+            return crate::wal::LogManager::append_applied_redo_to(&self.log, txn_id, payload);
+        }
+        let pre = crate::wal::LogManager::pre_encode_record(txn_id, payload)?;
+        crate::wal::LogManager::append_pre_encoded_to(&self.log, pre)
+    }
+
     fn publish_wal_before_eager_index_write(
         &self,
         txn_id: u64,
@@ -4361,10 +4377,9 @@ impl IndexFile {
                         let appended = self
                             .publish_wal_before_eager_index_write(txn_id, wal_owner)
                             .and_then(|()| {
-                                crate::wal::LogManager::pre_encode_record(txn_id, payload)
-                            })
-                            .and_then(|pre| {
-                                crate::wal::LogManager::append_pre_encoded_to(&self.log, pre)
+                                crate::wal::LogManager::append_applied_redo_to(
+                                    &self.log, txn_id, payload,
+                                )
                             });
                         match appended {
                             Ok(lsn) => {
@@ -5247,8 +5262,7 @@ impl IndexFile {
         // No leaf or topology guard is held while touching the WAL mutex.
         let appended = self
             .publish_wal_before_eager_index_write(txn_id, wal_owner)
-            .and_then(|()| crate::wal::LogManager::pre_encode_record(txn_id, payload))
-            .and_then(|pre| crate::wal::LogManager::append_pre_encoded_to(&self.log, pre));
+            .and_then(|()| self.append_fallback_redo(txn_id, payload, !keys.is_empty()));
         let lsn = match appended {
             Ok(lsn) => {
                 for key in &keys {
@@ -7895,8 +7909,7 @@ impl IndexFile {
                 // has assigned a real LSN.
                 let appended = self
                     .publish_wal_before_eager_index_write(txn_id, wal_owner)
-                    .and_then(|()| crate::wal::LogManager::pre_encode_record(txn_id, payload))
-                    .and_then(|pre| crate::wal::LogManager::append_pre_encoded_to(&self.log, pre));
+                    .and_then(|()| self.append_fallback_redo(txn_id, payload, !keys.is_empty()));
                 let lsn = match appended {
                     Ok(lsn) => {
                         for key in &keys {
