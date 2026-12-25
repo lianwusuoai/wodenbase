@@ -217,7 +217,7 @@ SELECT FT_TOKENS(body, 'Rust全文检索') FROM mixed_docs WHERE id=1;
 ### Jieba Chinese segmentation
 
 `WITH PARSER jieba` selects the built-in Chinese dictionary tokenizer.
-The v1 rules use jieba-rs 0.12.1 with its bundled dictionary, Search
+Both query modes use jieba-rs 0.12.1 with its bundled dictionary, Search
 expansion and HMM enabled. Each continuous CJK run is segmented separately.
 Other letters, digits and underscores follow the mixed parser's word rules.
 CJK tokens skip the minimum length check. The maximum length, stopwords and
@@ -247,6 +247,35 @@ other rows containing `粤` alone. In boolean mode an unquoted hyphen introduces
 an exclusion. A quoted phrase checks word adjacency and ignores punctuation.
 Use an equality predicate on a separate code column for exact identifiers.
 
+The per-index `query_mode` controls natural-language queries and plain
+boolean operands. The default `'search'` includes dictionary subwords in
+the query. The optional `'primary'` uses primary dictionary words only.
+Both modes index the same Search expansions. For example, a natural
+query for `变速箱` can match `变速器` through `变速` in search mode.
+Primary mode requires `变速箱` for this query. A query for `变速` still
+matches both words. Primary mode can miss a name split across several
+words in the document, such as `北京 大学` for a query of `北京大学`.
+Stopwords and length limits still apply, even if they remove every primary
+word. Multiple remaining natural-language query terms still use union
+semantics, including in mixed codes.
+
+```sql
+CREATE TABLE primary_parts (id INT PRIMARY KEY, body TEXT);
+CREATE FULLTEXT INDEX ft_body ON primary_parts(body)
+  WITH PARSER jieba WITH (query_mode='primary');
+INSERT INTO primary_parts VALUES (1,'变速箱'),(2,'变速器'),(3,'变速');
+SELECT id FROM primary_parts WHERE MATCH(body) AGAINST('变速箱');
+SELECT FT_TOKENS(body), FT_EXPLAIN(body,'变速箱') FROM primary_parts WHERE id=1;
+```
+
+The search returns row 1. `FT_TOKENS` and `FT_TOKEN_TRACE` display the index
+stream. `FT_EXPLAIN`, `FT_HIGHLIGHT`, BM25F and the initial pass of query
+expansion use the index's query mode. Expansion can subsequently add
+subwords from feedback documents. Quoted phrases, proximity and wildcard
+verification use the same rules in both modes. See the
+[Chinese search benchmark](chinese-search-benchmark.md) for measured
+precision, recall and latency.
+
 Jieba Search expansions participate in BM25 frequency and document length.
 `FT_TOKENS` positions count emitted terms, including overlapping subwords.
 The following boolean operations check the visible text of each candidate,
@@ -267,10 +296,10 @@ one indexed column at a time, with either value of `positions`.
   followed by the final prefix. Signs and grouping apply to the entire
   operand. A single prefix such as `B12*` can match any indexed word.
 
-On first CJK use the process reserves 128 MiB to load the shared dictionary,
+On first CJK use the process reserves 96 MiB to load the shared dictionary,
 retaining an 80 MiB reservation until exit. Segment buffers and a conservative
 workspace estimate are admitted before each cut, including on storage workers.
-The v1 workspace estimate is 1 KiB plus 320 bytes per Unicode character
+The workspace estimate is 1 KiB plus 320 bytes per Unicode character
 in the longest run of the stream. Insufficient memory returns error 1037. Continuous CJK runs are limited to
 65,536 Unicode characters each, independent of input chunk boundaries.
 Longer runs return error 1406. This bounds work between cancellation checks
@@ -341,6 +370,9 @@ SHOW CREATE TABLE notes;
   mixed parsers and non-CJK words in Jieba. The Jieba maximum also applies
   to CJK words. `ngram_size` controls grams in the ngram and mixed parsers. Widths use the same ranges as
   process defaults.
+- `query_mode='search'` (default) and `query_mode='primary'` are valid only
+  for Jieba. `SHOW CREATE TABLE` omits the default. With a selected FULLTEXT
+  index, `INFORMATION_SCHEMA.INNODB_FT_CONFIG` reports its Jieba query mode.
 - `positions` and `stopwords` accept 1/0, ON/OFF and TRUE/FALSE.
   `position_gap` controls the separation of columns.
 - `stopword_list` replaces the built-in list and enables filtering for

@@ -31,7 +31,11 @@ use tables created with the collations introduced in 1.1.1.
 
 The catalog stores a per-index version for [Jieba segmentation](fulltext-search.md#jieba-chinese-segmentation).
 Version 1 binds the dictionary fingerprint, segmentation algorithm, HMM and
-posting order. The posting layout and the global catalog version are unchanged.
+posting order for the default search mode. Version 2 uses identical postings
+with `query_mode='primary'`. Both versions can be opened by this build.
+A v1-only build rejects v2 indexes. To switch modes, drop and recreate the
+affected index. Existing v1 indexes retain their query behavior on upgrade.
+The posting layout and the global catalog version are unchanged.
 Existing default, mixed and ngram indexes require no rebuild for this feature.
 
 Use a compatible binary on every physical replica and restore target before
