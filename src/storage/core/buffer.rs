@@ -3249,7 +3249,11 @@ impl BufferPool {
                 let mut second_page = decode_index_tree_page(second_bytes)?;
                 let (modified, value) = f(&mut first_page, &mut second_page)?;
                 if modified {
+                    #[cfg(test)]
+                    check_index_write_fault()?;
                     let mut first_encoded = encode_index_tree_page(&first_page)?;
+                    #[cfg(test)]
+                    check_index_write_fault()?;
                     let mut second_encoded = encode_index_tree_page(&second_page)?;
                     set_page_lsn_if_formatted(&mut first_encoded, dirty_lsn);
                     set_page_lsn_if_formatted(&mut second_encoded, dirty_lsn);

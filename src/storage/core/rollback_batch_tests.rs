@@ -411,6 +411,108 @@ fn update(db: &Database, txn: TxnView, delta: i64) {
     .unwrap();
 }
 
+const MOVE_ROWS: i64 = 3000;
+
+fn fail_cross_leaf_update(engine: &StorageQueryEngine, fail_after: usize) -> TxnView {
+    engine
+        .execute("CREATE TABLE rb(id BIGINT PRIMARY KEY, v BIGINT NOT NULL, UNIQUE KEY uv(v))")
+        .unwrap();
+    let db = engine.database();
+    let seed = db.begin_dml_txn().unwrap();
+    let ids = db
+        .insert_rows(
+            seed,
+            "test.rb",
+            (0..MOVE_ROWS)
+                .map(|id| vec![Value::Int(id), Value::Int(2 * id)])
+                .collect(),
+        )
+        .unwrap();
+    db.commit_txn(seed.txn_id).unwrap();
+    db.checkpoint().unwrap();
+    let table = db.table("test.rb").unwrap();
+    let txn = db.begin_dml_txn().unwrap();
+    let row = ids[12];
+    let target = 2 * MOVE_ROWS - 3;
+    db.with_index_read(table.id, "uv", |index| {
+        let entry = |key| IndexEntry {
+            key: IndexKey::from(vec![KeyPart::Int(key)]),
+            row_id: row,
+        };
+        let (_, same_leaf) =
+            index.find_leaf_for_entry_with_candidate(&entry(24), &entry(target))?;
+        assert!(!same_leaf);
+        Ok(())
+    })
+    .unwrap();
+    INDEX_FORCE_DECODED_MOVE.with(|flag| flag.set(true));
+    INDEX_FAIL_WRITE_AFTER.with(|fail| fail.set(Some(fail_after)));
+    let result = db.update_row_by_id_with_changed_columns(txn, &table, row, Some(&[1]), |_| {
+        Ok(vec![Value::Int(12), Value::Int(target)])
+    });
+    INDEX_FAIL_WRITE_AFTER.with(|fail| fail.set(None));
+    INDEX_FORCE_DECODED_MOVE.with(|flag| flag.set(false));
+    let err = result.unwrap_err();
+    assert!(
+        err.message().contains("injected index write failure"),
+        "{err:?}"
+    );
+    assert!(
+        txn_wal_buffer_len(&db.log, txn.txn_id) > 0,
+        "heap redo must still be deferred"
+    );
+    db.ensure_operational().unwrap();
+    txn
+}
+
+fn assert_cross_leaf_original(db: &Database) {
+    let table = db.table("test.rb").unwrap();
+    let actual = db
+        .with_index_read(table.id, "uv", |index| index.entries())
+        .unwrap();
+    assert_eq!(actual.len(), MOVE_ROWS as usize);
+    for (id, (key, row_id)) in actual.into_iter().enumerate() {
+        let id = id as i64;
+        assert_eq!(key, IndexKey::from(vec![KeyPart::Int(id * 2)]));
+        assert_eq!(
+            db.read_mvcc_row(table.id, row_id).unwrap().unwrap().values,
+            vec![Value::Int(id), Value::Int(2 * id)]
+        );
+    }
+    db.check_consistency().unwrap();
+}
+
+#[test]
+fn cross_leaf_update_failure_keeps_index_intact_before_and_after_rollback() {
+    for fail_after in [0, 1] {
+        let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+        let engine = open_engine(dir.path(), DurabilityMode::Strict);
+        let db = engine.database();
+        let txn = fail_cross_leaf_update(&engine, fail_after);
+        // Check the physical keys before undo can hide a partial publication.
+        let table = db.table("test.rb").unwrap();
+        let keys = db
+            .with_index_read(table.id, "uv", |index| index.entries())
+            .unwrap();
+        assert_eq!(keys.len(), MOVE_ROWS as usize);
+        assert_eq!(keys[12].0, IndexKey::from(vec![KeyPart::Int(24)]));
+        db.rollback_txn(txn.txn_id).unwrap();
+        db.flush_data_cache().unwrap();
+        assert_cross_leaf_original(db);
+    }
+}
+
+#[test]
+fn cross_leaf_update_failure_recovers_after_crash_before_rollback() {
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    run_rollback_crash_worker(dir.path(), "cross_leaf_update");
+    for _ in 0..2 {
+        let engine = open_engine(dir.path(), DurabilityMode::Strict);
+        assert_cross_leaf_original(engine.database());
+        engine.database().checkpoint().unwrap();
+    }
+}
+
 #[test]
 fn deferred_secondary_delete_marks_follow_views_savepoints_and_key_reuse() {
     let dir = test_dir();
@@ -965,6 +1067,13 @@ fn rollback_batch_crash_worker() {
     let mode = std::env::var("WB_ROLLBACK_CRASH_MODE").unwrap();
     ROLLBACK_BATCH_RECORD_LIMIT.with(|limit| limit.set(CRASH_BATCH_RECORDS));
     let engine = open_engine(Path::new(&path), DurabilityMode::Strict);
+    if mode == "cross_leaf_update" {
+        fail_cross_leaf_update(&engine, 1);
+        // Force any incorrectly unpinned source leaf to disk while the heap
+        // change is still parked. Exit without rollback or a clean shutdown.
+        engine.database().flush_dirty_data().unwrap();
+        std::process::exit(91);
+    }
     if mode == "prepared_logical_partial" {
         engine
             .execute("CREATE TABLE rb(id BIGINT PRIMARY KEY,v BIGINT,KEY kv(v))")
@@ -1189,19 +1298,23 @@ mod rollback_batches_survive_process_crash_and_repeated_recovery {
     );
 }
 
-fn assert_crash_recovery(mode: &str) {
-    let dir = test_dir();
+fn run_rollback_crash_worker(dir: &Path, mode: &str) {
     let status = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
             "storage::core::rollback_batch_tests::rollback_batch_crash_worker",
             "--nocapture",
         ])
-        .env("WB_ROLLBACK_CRASH_DIR", dir.path())
+        .env("WB_ROLLBACK_CRASH_DIR", dir)
         .env("WB_ROLLBACK_CRASH_MODE", mode)
         .status()
         .unwrap();
     assert_eq!(status.code(), Some(91), "{mode}");
+}
+
+fn assert_crash_recovery(mode: &str) {
+    let dir = test_dir();
+    run_rollback_crash_worker(dir.path(), mode);
     for _ in 0..2 {
         let engine = open_engine(dir.path(), DurabilityMode::Strict);
         let db = engine.database();
