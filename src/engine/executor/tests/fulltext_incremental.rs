@@ -39,7 +39,7 @@ pub(super) fn assert_corpora(e: &StorageQueryEngine, name: &str, txn: TxnView) {
                 if *v == Value::Null {
                     continue;
                 }
-                let tokens = tokenizer.tokenize(&v.to_display_string());
+                let tokens = tokenizer.tokenize(&v.to_display_string()).unwrap();
                 length += tokens.len() as u64;
                 seen.extend(tokens);
             }
@@ -1270,4 +1270,62 @@ fn fulltext_incremental_rr_before_index_publication_uses_complete_visible_corpus
         ),
         vec![vec![Value::Int(4)]]
     );
+}
+
+// Use the existing crash worker so the recovery path sees the same WAL and
+// checkpoint sequence as the default-parser counter test.
+#[test]
+fn fulltext_jieba_crash_reconstructs_postings_and_corpus() {
+    for committed in [false, true] {
+        let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+        {
+            let e = open_strict_test_engine(dir.path());
+            e.execute("CREATE TABLE ft_inc(id INT PRIMARY KEY,body TEXT,active INT)")
+                .unwrap();
+            e.execute("INSERT INTO ft_inc VALUES(1,'北京大学 粤B12345',1),(2,'中华人民共和国',0),(3,NULL,NULL)").unwrap();
+            e.execute(
+                "ALTER TABLE ft_inc ADD FULLTEXT KEY ft(body) WITH PARSER jieba WHERE active=1",
+            )
+            .unwrap();
+            e.shutdown().unwrap();
+        }
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "engine::executor::tests::fulltext_incremental::fulltext_incremental_crash_child",
+                "--nocapture",
+            ])
+            .env("WB_FT_COUNTER_CRASH_DIR", dir.path())
+            .env(
+                "WB_FT_COUNTER_CRASH_COMMIT",
+                if committed { "1" } else { "0" },
+            )
+            .output()
+            .unwrap();
+        assert_eq!(
+            result.status.code(),
+            Some(86),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let e = open_strict_test_engine(dir.path());
+        assert_corpora(&e, "test.ft_inc", current(&e));
+        for query in ["\"北京 大学\"", "粤B123*"] {
+            let sql=format!("SELECT id FROM ft_inc WHERE active=1 AND MATCH(body) AGAINST('{query}' IN BOOLEAN MODE)");
+            assert_eq!(
+                rows(&e, &sql),
+                if committed {
+                    vec![]
+                } else {
+                    vec![vec![Value::Int(1)]]
+                },
+                "{sql}"
+            );
+        }
+        assert_eq!(rows(&e,"SELECT id FROM ft_inc WHERE MATCH(body) AGAINST('\"中华人民共和国\"' IN BOOLEAN MODE)"), vec![vec![Value::Int(2)]]);
+        assert_eq!(
+            rows(&e, "CHECK TABLE ft_inc EXTENDED")[0][3].to_display_string(),
+            "OK"
+        );
+    }
 }

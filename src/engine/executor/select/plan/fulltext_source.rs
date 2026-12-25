@@ -73,7 +73,7 @@ pub(super) fn feedback_terms(
         candidates
     };
     selected.sort_unstable_by(order);
-    let original: AhHashSet<_> = tokenizer.tokenize(query).into_iter().collect();
+    let original: AhHashSet<_> = tokenizer.tokenize(query)?.into_iter().collect();
     let columns = index
         .columns
         .iter()
@@ -173,7 +173,7 @@ impl<'a> FtSearchSource<'a> {
         let mut prefixes = Vec::new();
         match mode {
             crate::parser::FtMode::NaturalLanguage | crate::parser::FtMode::QueryExpansion => {
-                tokens.extend(tokenizer.tokenize(query));
+                tokens.extend(tokenizer.tokenize(query)?);
                 tokens.extend(extra.iter().cloned());
             }
             crate::parser::FtMode::Boolean => {
@@ -183,6 +183,10 @@ impl<'a> FtSearchSource<'a> {
                         | Matcher::Phrase(terms)
                         | Matcher::FilteredPhrase { terms, .. } => tokens.extend(terms),
                         Matcher::Prefix(prefix) => prefixes.push(prefix),
+                        Matcher::JiebaPhrase { terms, prefix, .. } => {
+                            tokens.extend(terms);
+                            prefixes.extend(prefix);
+                        }
                     }
                 }
             }
@@ -220,7 +224,9 @@ impl<'a> FtSearchSource<'a> {
                         crate::engine::cancel::check_cancelled()?;
                     }
                     if !tokens.contains(term.as_ref())
-                        && !prefixes.iter().any(|prefix| term.starts_with(prefix))
+                        && !prefixes
+                            .iter()
+                            .any(|prefix| tokenizer.matches_prefix(&term, prefix))
                     {
                         return Ok(());
                     }
@@ -309,25 +315,66 @@ impl<'a> FtSearchSource<'a> {
 
     pub(super) fn scan_prefix(
         &mut self,
+        tokenizer: &dyn Tokenizer,
         prefix: &str,
     ) -> Result<Vec<(String, FtPostingBatch)>, QueryError> {
         if self.heap_rows.is_some() {
             let mut groups: Vec<_> = self
                 .postings
                 .iter()
-                .filter(|(token, _)| token.starts_with(prefix))
+                .filter(|(token, _)| tokenizer.matches_prefix(token, prefix))
                 .map(|(token, batch)| (token.clone(), copy_batch(batch, false)))
                 .collect();
             groups.sort_unstable_by(|left, right| left.0.cmp(&right.0));
             return Ok(groups);
         }
-        self.db.fulltext_scan_prefix(
+        let probe = tokenizer.prefix_levels(prefix)[0];
+        let mut groups = self.db.fulltext_scan_prefix(
             &self.table.schema,
             self.index,
-            prefix,
+            probe,
             self.txn,
             &mut self.charge,
-        )
+        )?;
+        if probe != prefix {
+            groups.retain(|(token, _)| tokenizer.matches_prefix(token, prefix));
+        }
+        Ok(groups)
+    }
+
+    pub(super) fn contains_jieba_phrase(
+        &self,
+        id: RowId,
+        tokenizer: &dyn Tokenizer,
+        columns: &[String],
+        words: &[String],
+        prefix: Option<&str>,
+    ) -> Result<bool, QueryError> {
+        crate::engine::cancel::check_cancelled()?;
+        let stored;
+        let mut charge = ScopedCharge::tracked();
+        let values = if let Some(rows) = self.heap_rows {
+            &rows[heap_document_offset(id)]
+        } else {
+            let Some(row) = self.db.read_row(&self.table.schema, id, self.txn)? else {
+                return Ok(false);
+            };
+            stored = row;
+            charge.add_non_spillable(estimate_row_bytes(&stored.values))?;
+            &stored.values
+        };
+        for column in columns {
+            let idx = self.table.schema.column_index(column)?;
+            if let Some(text) = values
+                .get(idx)
+                .and_then(crate::storage::fulltext::posting_text)
+            {
+                if super::fulltext_jieba::phrase(tokenizer, &text, words, prefix)? {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
     }
 
     pub(super) fn contains_phrase(

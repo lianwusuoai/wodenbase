@@ -5,13 +5,12 @@
 //! **The indexing side and the query side must use the same tokenizer and the same normalization
 //! rules**, otherwise matches are missed (false negatives). Normalization follows the persisted column collation.
 //!
-//! Two tokenizers, matching MySQL 8.0:
-//! - [`DefaultTokenizer`]: splits on Unicode non-alphanumeric boundaries, subject to min/max token size
-//!   and stopword filtering. Suited to whitespace-delimited languages such as English. CJK text here
-//!   falls into one overlong "token" (Chinese characters satisfy `is_alphanumeric()`), usually filtered
-//!   out by max_token_size, so Chinese must use ngram.
-//! - [`NgramTokenizer`]: `WITH PARSER ngram`, takes fixed-length n-grams (default 2) by sliding a window over `char`s,
-//!   targeting CJK. Token length is always n, **not subject to min/max token size**.
+//! Default words, ngrams, mixed-script windows and Jieba dictionary segmentation
+//! share the same fallible streaming interface for DDL, DML and queries.
+
+mod jieba;
+pub(crate) use jieba::{jieba_words, visit_jieba_spans, JiebaSpan, JIEBA_VERSION};
+use jieba::{scan_jieba_spans, JiebaTokenizer};
 
 use crate::util::env::process_bool as parse_env_bool;
 use std::collections::HashSet;
@@ -117,49 +116,65 @@ pub trait Tokenizer: Send + Sync {
     fn normalize_word(&self, word: &str) -> String {
         word.chars().flat_map(char::to_lowercase).collect()
     }
-    /// Split a piece of text into normalized tokens (duplicates included, order preserved).
-    fn tokenize(&self, text: &str) -> Vec<String>;
-    /// Unfiltered words for exact phrase verification. Ngram tokenizers retain
-    /// their established token adjacency semantics.
-    fn raw_tokens(&self, text: &str) -> Vec<String> {
+    fn jieba_config(&self) -> Option<&TokenizerConfig> {
+        None
+    }
+
+    /// A range on the first level supplies candidates. Multi-level
+    /// collations must also check every remaining level before scoring.
+    fn prefix_levels<'a>(&self, key: &'a str) -> [&'a str; 3] {
+        [key, "", ""]
+    }
+    fn matches_prefix(&self, token: &str, prefix: &str) -> bool {
+        self.prefix_levels(token)
+            .into_iter()
+            .zip(self.prefix_levels(prefix))
+            .all(|(value, part)| value.starts_with(part))
+    }
+
+    fn tokenize(&self, text: &str) -> Result<Vec<String>, QueryError> {
+        let mut tokens = Vec::new();
+        let mut retained = self
+            .jieba_config()
+            .map(|_| crate::engine::executor::mem_budget::ScopedCharge::tracked());
+        self.visit_positioned_tokens(text, &mut |term, _| {
+            if let Some(charge) = &mut retained {
+                charge.add_non_spillable(48 + term.len())?;
+            }
+            tokens.push(term.into_owned());
+            Ok(())
+        })?;
+        Ok(tokens)
+    }
+    /// Unfiltered words for exact phrase verification.
+    fn raw_tokens(&self, text: &str) -> Result<Vec<String>, QueryError> {
         let mut tokens = Vec::new();
         let _ = self.visit_raw_tokens(text, &mut |token| {
             tokens.push(token.to_owned());
             ControlFlow::Continue(())
-        });
-        tokens
+        })?;
+        Ok(tokens)
     }
     fn visit_raw_tokens(
         &self,
         text: &str,
         visit: &mut dyn FnMut(&str) -> ControlFlow<()>,
-    ) -> ControlFlow<()>;
-    /// Raw word offsets must survive stopword and length filtering.
-    fn positioned_tokens(&self, text: &str) -> (Vec<(String, u64)>, u64) {
-        let tokens = self.tokenize(text);
-        let extent = tokens.len() as u64;
-        (
-            tokens
-                .into_iter()
-                .enumerate()
-                .map(|(i, t)| (t, i as u64))
-                .collect(),
-            extent,
-        )
+    ) -> Result<ControlFlow<()>, QueryError>;
+
+    /// Offsets include filtered words, preserving gaps between indexed terms.
+    fn positioned_tokens(&self, text: &str) -> Result<(Vec<(String, u64)>, u64), QueryError> {
+        let mut tokens = Vec::new();
+        let extent = self.visit_positioned_tokens(text, &mut |term, pos| {
+            tokens.push((term.into_owned(), pos));
+            Ok(())
+        })?;
+        Ok((tokens, extent))
     }
-    /// Visit indexed terms with their original word offsets. The returned
-    /// extent includes filtered words and keeps multi-column offsets stable.
     fn visit_positioned_tokens<'a>(
         &self,
         text: &'a str,
         visit: &mut dyn FnMut(std::borrow::Cow<'a, str>, u64) -> Result<(), QueryError>,
-    ) -> Result<u64, QueryError> {
-        let (tokens, extent) = self.positioned_tokens(text);
-        for (token, position) in tokens {
-            visit(std::borrow::Cow::Owned(token), position)?;
-        }
-        Ok(extent)
-    }
+    ) -> Result<u64, QueryError>;
     fn visit_indexed_chunks(
         &self,
         input: &mut ChunkSource<'_>,
@@ -326,6 +341,9 @@ fn config_for_meta(meta: &crate::storage::schema::FulltextMeta) -> TokenizerConf
 /// process defaults change. Explicit index settings and `parser` are preserved.
 pub fn snapshot_tokenizer_config_into(meta: &mut crate::storage::schema::FulltextMeta) {
     let g = global_config();
+    if meta.parser == "jieba" && meta.tokenizer_version.is_none() {
+        meta.tokenizer_version = Some(JIEBA_VERSION);
+    }
     if meta.ngram_size.is_none() {
         meta.ngram_size = Some(u32::try_from(g.ngram_size).expect("validated FULLTEXT size"));
     }
@@ -448,39 +466,25 @@ impl Tokenizer for DefaultTokenizer {
             word.chars().flat_map(char::to_lowercase).collect()
         }
     }
-    fn tokenize(&self, text: &str) -> Vec<String> {
-        self.positioned_tokens(text)
-            .0
-            .into_iter()
-            .map(|(token, _)| token)
-            .collect()
-    }
 
     fn visit_raw_tokens(
         &self,
         text: &str,
         visit: &mut dyn FnMut(&str) -> ControlFlow<()>,
-    ) -> ControlFlow<()> {
+    ) -> Result<ControlFlow<()>, QueryError> {
         for word in default_words(text) {
-            if self.cfg.preserve_case {
-                visit(word)?;
+            let flow = if self.cfg.preserve_case {
+                visit(word)
             } else {
-                visit(&self.normalize_word(word))?;
+                visit(&self.normalize_word(word))
+            };
+            if flow.is_break() {
+                return Ok(flow);
             }
         }
-        ControlFlow::Continue(())
+        Ok(ControlFlow::Continue(()))
     }
 
-    fn positioned_tokens(&self, text: &str) -> (Vec<(String, u64)>, u64) {
-        let mut tokens = Vec::new();
-        let extent = self
-            .visit_positioned_tokens(text, &mut |token, position| {
-                tokens.push((token.into_owned(), position));
-                Ok(())
-            })
-            .expect("collecting tokens is infallible");
-        (tokens, extent)
-    }
     fn visit_positioned_tokens<'a>(
         &self,
         text: &'a str,
@@ -661,36 +665,47 @@ impl Tokenizer for CollatedTokenizer {
                 visit(&self.normalize(term), offset)
             })
     }
+    fn prefix_levels<'a>(&self, key: &'a str) -> [&'a str; 3] {
+        if self.collation_id != crate::charset::UTF8MB4_0900_AS_CS_ID
+            || self.jieba_config().is_none()
+        {
+            return [key, "", ""];
+        }
+        // 0900_as_cs keys contain three big-endian u16 weight sequences.
+        // normalize_key maps each byte to one private-use scalar for this
+        // collation. Split at zero *weights*, never at an unaligned byte pair.
+        let mut levels = ["", "", ""];
+        let mut rest = key;
+        for level in &mut levels[..2] {
+            let Some((offset, _)) = rest
+                .char_indices()
+                .step_by(2)
+                .find(|(at, _)| rest[*at..].starts_with("\u{e000}\u{e000}"))
+            else {
+                return [key, "", ""];
+            };
+            *level = &rest[..offset];
+            rest = &rest[offset + "\u{e000}\u{e000}".len()..];
+        }
+        levels[2] = rest;
+        levels
+    }
+    fn jieba_config(&self) -> Option<&TokenizerConfig> {
+        self.tokenizer.jieba_config()
+    }
     fn ngram_size(&self) -> Option<usize> {
         self.tokenizer.ngram_size()
     }
     fn normalize_word(&self, word: &str) -> String {
         self.normalize(&self.tokenizer.normalize_word(word))
     }
-    fn tokenize(&self, text: &str) -> Vec<String> {
-        self.tokenizer
-            .tokenize(text)
-            .into_iter()
-            .map(|token| self.normalize(&token))
-            .collect()
-    }
     fn visit_raw_tokens(
         &self,
         text: &str,
         visit: &mut dyn FnMut(&str) -> ControlFlow<()>,
-    ) -> ControlFlow<()> {
+    ) -> Result<ControlFlow<()>, QueryError> {
         self.tokenizer
             .visit_raw_tokens(text, &mut |token| visit(&self.normalize(token)))
-    }
-    fn positioned_tokens(&self, text: &str) -> (Vec<(String, u64)>, u64) {
-        let (tokens, extent) = self.tokenizer.positioned_tokens(text);
-        (
-            tokens
-                .into_iter()
-                .map(|(token, pos)| (self.normalize(&token), pos))
-                .collect(),
-            extent,
-        )
     }
     fn visit_positioned_tokens<'a>(
         &self,
@@ -722,6 +737,7 @@ struct MixedTokenizer {
 enum ScanMode {
     Index,
     Raw,
+    Primary,
     Trace,
 }
 
@@ -882,265 +898,6 @@ pub(crate) fn visit_token_spans(
     Ok(())
 }
 
-fn jieba_instance() -> &'static jieba_rs::Jieba {
-    static JIEBA: OnceLock<jieba_rs::Jieba> = OnceLock::new();
-    JIEBA.get_or_init(|| {
-        const DICT_GZ: &[u8] = include_bytes!("../../../assets/jieba_dict.txt.gz");
-        let mut reader = std::io::BufReader::new(flate2::read::GzDecoder::new(DICT_GZ));
-        jieba_rs::Jieba::with_dict(&mut reader).expect("embedded jieba dictionary is valid")
-    })
-}
-
-struct JiebaTokenizer {
-    cfg: TokenizerConfig,
-}
-
-fn scan_jieba_spans(
-    cfg: &TokenizerConfig,
-    input: &mut ChunkSource<'_>,
-    mode: ScanMode,
-    mut visit: impl FnMut(
-        &str,
-        u64,
-        usize,
-        usize,
-        Option<&'static str>,
-    ) -> Result<ControlFlow<()>, QueryError>,
-) -> Result<(u64, ControlFlow<()>), QueryError> {
-    let mut word = String::new();
-    let mut word_len = 0usize;
-    let mut word_start = 0usize;
-    let mut cjk_run = String::new();
-    let mut cjk_start = 0usize;
-    let mut at = 0usize;
-    let mut extent = 0u64;
-
-    let flush_word = |word: &mut String,
-                      word_len: &mut usize,
-                      word_start: usize,
-                      end_at: usize,
-                      extent: &mut u64,
-                      visit: &mut dyn FnMut(
-        &str,
-        u64,
-        usize,
-        usize,
-        Option<&'static str>,
-    ) -> Result<ControlFlow<()>, QueryError>|
-     -> Result<ControlFlow<()>, QueryError> {
-        if *word_len == 0 {
-            return Ok(ControlFlow::Continue(()));
-        }
-        let pos = next_token_offset(extent)?;
-        let reason = if *word_len < cfg.min_token_size {
-            Some("short_word")
-        } else if *word_len > cfg.max_token_size {
-            Some("long_word")
-        } else if is_stopword(cfg, word) {
-            Some("stopword")
-        } else {
-            None
-        };
-        let flow = if mode != ScanMode::Index || reason.is_none() {
-            visit(word, pos, word_start, end_at, reason)?
-        } else {
-            ControlFlow::Continue(())
-        };
-        word.clear();
-        *word_len = 0;
-        Ok(flow)
-    };
-
-    let flush_cjk = |cjk_run: &mut String,
-                     cjk_start: usize,
-                     extent: &mut u64,
-                     visit: &mut dyn FnMut(
-        &str,
-        u64,
-        usize,
-        usize,
-        Option<&'static str>,
-    ) -> Result<ControlFlow<()>, QueryError>|
-     -> Result<ControlFlow<()>, QueryError> {
-        if cjk_run.is_empty() {
-            return Ok(ControlFlow::Continue(()));
-        }
-        let mut tokens = jieba_instance().tokenize(cjk_run, jieba_rs::TokenizeMode::Search, true);
-        tokens.sort_by_key(|t| (t.start, t.end));
-        let mut flow = ControlFlow::Continue(());
-        for tok in tokens {
-            let tok_len = tok.end.saturating_sub(tok.start);
-            if tok_len == 0 {
-                continue;
-            }
-            let normalized: std::borrow::Cow<'_, str> = if cfg.preserve_case {
-                std::borrow::Cow::Borrowed(tok.word)
-            } else {
-                std::borrow::Cow::Owned(tok.word.chars().flat_map(char::to_lowercase).collect())
-            };
-            let pos = next_token_offset(extent)?;
-            let reason = if tok_len > cfg.max_token_size {
-                Some("long_word")
-            } else if is_stopword(cfg, &normalized) {
-                Some("stopword")
-            } else {
-                None
-            };
-            if mode != ScanMode::Index || reason.is_none() {
-                flow = visit(
-                    &normalized,
-                    pos,
-                    cjk_start + tok.start,
-                    cjk_start + tok.end,
-                    reason,
-                )?;
-                if flow.is_break() {
-                    break;
-                }
-            }
-        }
-        cjk_run.clear();
-        Ok(flow)
-    };
-
-    let mut flow = ControlFlow::Continue(());
-    visit_utf8_chunks(input, |text| {
-        for ch in text.chars() {
-            if flow.is_break() {
-                break;
-            }
-            let is_cjk = ch.is_alphanumeric() && cjk(ch);
-            let is_mark = word_len != 0 && unicode_normalization::char::is_combining_mark(ch);
-            let is_ordinary = !is_cjk && (ch.is_alphanumeric() || ch == '_' || is_mark);
-
-            if !is_ordinary && word_len != 0 {
-                flow = flush_word(
-                    &mut word,
-                    &mut word_len,
-                    word_start,
-                    at,
-                    &mut extent,
-                    &mut visit,
-                )?;
-                if flow.is_break() {
-                    break;
-                }
-            }
-            if !is_cjk && !cjk_run.is_empty() {
-                flow = flush_cjk(&mut cjk_run, cjk_start, &mut extent, &mut visit)?;
-                if flow.is_break() {
-                    break;
-                }
-            }
-            if is_cjk {
-                if cjk_run.is_empty() {
-                    cjk_start = at;
-                }
-                cjk_run.push(ch);
-            } else if is_ordinary {
-                if word_len == 0 {
-                    word_start = at;
-                }
-                if cfg.preserve_case {
-                    word_len += 1;
-                    if mode == ScanMode::Raw || word_len <= cfg.max_token_size {
-                        word.push(ch);
-                    }
-                } else {
-                    for unit in ch.to_lowercase() {
-                        word_len += 1;
-                        if mode == ScanMode::Raw || word_len <= cfg.max_token_size {
-                            word.push(unit);
-                        }
-                    }
-                }
-            }
-            at += 1;
-        }
-        Ok(())
-    })?;
-    if flow.is_continue() && word_len != 0 {
-        flow = flush_word(
-            &mut word,
-            &mut word_len,
-            word_start,
-            at,
-            &mut extent,
-            &mut visit,
-        )?;
-    }
-    if flow.is_continue() && !cjk_run.is_empty() {
-        flow = flush_cjk(&mut cjk_run, cjk_start, &mut extent, &mut visit)?;
-    }
-    Ok((extent, flow))
-}
-
-impl Tokenizer for JiebaTokenizer {
-    fn parser_name(&self) -> &'static str {
-        "jieba"
-    }
-    fn normalize_word(&self, word: &str) -> String {
-        if self.cfg.preserve_case {
-            word.to_owned()
-        } else {
-            word.chars().flat_map(char::to_lowercase).collect()
-        }
-    }
-    fn tokenize(&self, text: &str) -> Vec<String> {
-        self.positioned_tokens(text)
-            .0
-            .into_iter()
-            .map(|x| x.0)
-            .collect()
-    }
-    fn positioned_tokens(&self, text: &str) -> (Vec<(String, u64)>, u64) {
-        let mut words = Vec::new();
-        let n = self
-            .visit_indexed_chunks(&mut |sink| sink(text.as_bytes()), &mut |word, pos| {
-                words.push((word.to_owned(), pos));
-                Ok(())
-            })
-            .expect("valid UTF-8");
-        (words, n)
-    }
-    fn visit_raw_tokens(
-        &self,
-        text: &str,
-        visit: &mut dyn FnMut(&str) -> ControlFlow<()>,
-    ) -> ControlFlow<()> {
-        scan_jieba_spans(
-            &self.cfg,
-            &mut |sink| sink(text.as_bytes()),
-            ScanMode::Raw,
-            |word, _, _, _, _| Ok(visit(word)),
-        )
-        .expect("valid UTF-8")
-        .1
-    }
-    fn visit_positioned_tokens<'a>(
-        &self,
-        text: &'a str,
-        visit: &mut dyn FnMut(std::borrow::Cow<'a, str>, u64) -> Result<(), QueryError>,
-    ) -> Result<u64, QueryError> {
-        self.visit_indexed_chunks(&mut |sink| sink(text.as_bytes()), &mut |word, pos| {
-            visit(std::borrow::Cow::Owned(word.to_owned()), pos)
-        })
-    }
-    fn visit_indexed_chunks(
-        &self,
-        input: &mut ChunkSource<'_>,
-        visit: &mut TermVisitor<'_>,
-    ) -> Result<u64, QueryError> {
-        Ok(
-            scan_jieba_spans(&self.cfg, input, ScanMode::Index, |word, pos, _, _, _| {
-                visit(word, pos)?;
-                Ok(ControlFlow::Continue(()))
-            })?
-            .0,
-        )
-    }
-}
-
 impl Tokenizer for MixedTokenizer {
     fn parser_name(&self) -> &'static str {
         "mixed"
@@ -1152,28 +909,11 @@ impl Tokenizer for MixedTokenizer {
             word.chars().flat_map(char::to_lowercase).collect()
         }
     }
-    fn tokenize(&self, text: &str) -> Vec<String> {
-        self.positioned_tokens(text)
-            .0
-            .into_iter()
-            .map(|x| x.0)
-            .collect()
-    }
-    fn positioned_tokens(&self, text: &str) -> (Vec<(String, u64)>, u64) {
-        let mut words = Vec::new();
-        let n = self
-            .visit_indexed_chunks(&mut |sink| sink(text.as_bytes()), &mut |word, pos| {
-                words.push((word.to_owned(), pos));
-                Ok(())
-            })
-            .expect("valid UTF-8");
-        (words, n)
-    }
     fn visit_raw_tokens(
         &self,
         text: &str,
         visit: &mut dyn FnMut(&str) -> ControlFlow<()>,
-    ) -> ControlFlow<()> {
+    ) -> Result<ControlFlow<()>, QueryError> {
         scan_spans(
             &self.cfg,
             "mixed",
@@ -1181,8 +921,7 @@ impl Tokenizer for MixedTokenizer {
             ScanMode::Raw,
             |word, _, _, _, _| Ok(visit(word)),
         )
-        .expect("valid UTF-8")
-        .1
+        .map(|(_, flow)| flow)
     }
     fn visit_positioned_tokens<'a>(
         &self,
@@ -1299,21 +1038,13 @@ impl Tokenizer for NgramTokenizer {
             word.chars().flat_map(char::to_lowercase).collect()
         }
     }
-    fn tokenize(&self, text: &str) -> Vec<String> {
-        let mut out = Vec::new();
-        let _ = self.visit_ngrams(text, |token| {
-            out.push(token);
-            ControlFlow::<()>::Continue(())
-        });
-        out
-    }
 
     fn visit_raw_tokens(
         &self,
         text: &str,
         visit: &mut dyn FnMut(&str) -> ControlFlow<()>,
-    ) -> ControlFlow<()> {
-        self.visit_ngrams(text, |token| visit(&token))
+    ) -> Result<ControlFlow<()>, QueryError> {
+        Ok(self.visit_ngrams(text, |token| visit(&token)))
     }
 
     fn visit_positioned_tokens<'a>(
@@ -1380,7 +1111,7 @@ mod tests {
                     ..Default::default()
                 };
                 let tokenizer = build_tokenizer_from_meta(&meta);
-                let expected = tokenizer.positioned_tokens(input);
+                let expected = tokenizer.positioned_tokens(input).unwrap();
                 for size in [1, 2, 3, 5, 11, 64] {
                     let mut actual = Vec::new();
                     let extent = tokenizer
@@ -1417,7 +1148,7 @@ mod tests {
                     ..Default::default()
                 };
                 let tokenizer = build_tokenizer_from_meta(&meta);
-                let expected = tokenizer.positioned_tokens(sample);
+                let expected = tokenizer.positioned_tokens(sample).unwrap();
                 let mut terms = Vec::new();
                 let extent = tokenizer
                     .visit_indexed_chunks(
@@ -1447,6 +1178,7 @@ mod tests {
                 if parser == "mixed" {
                     assert!(tokenizer
                         .tokenize(sample)
+                        .unwrap()
                         .contains(&tokenizer.normalize_word("cafe\u{301}")));
                 }
             }
@@ -1486,7 +1218,7 @@ mod tests {
     fn default_lowercases_and_splits() {
         // Filter stopword the; retain other words lowercased.
         assert_eq!(
-            default_tok().tokenize("The Quick Brown FOX!"),
+            default_tok().tokenize("The Quick Brown FOX!").unwrap(),
             vec!["quick", "brown", "fox"]
         );
     }
@@ -1494,15 +1226,15 @@ mod tests {
     #[test]
     fn default_filters_short_and_stopwords() {
         // Only short words or stopwords yields no tokens.
-        assert!(default_tok().tokenize("a an be of to").is_empty());
+        assert!(default_tok().tokenize("a an be of to").unwrap().is_empty());
         // Two-character ox is below minimum length three and is filtered.
-        assert_eq!(default_tok().tokenize("ox cat"), vec!["cat"]);
+        assert_eq!(default_tok().tokenize("ox cat").unwrap(), vec!["cat"]);
     }
 
     #[test]
     fn default_preserves_duplicates_and_order() {
         assert_eq!(
-            default_tok().tokenize("cat dog cat"),
+            default_tok().tokenize("cat dog cat").unwrap(),
             vec!["cat", "dog", "cat"]
         );
     }
@@ -1510,9 +1242,12 @@ mod tests {
     #[test]
     fn ngram_cjk_sliding_window() {
         // Multibyte-safe slicing uses characters, not bytes.
-        assert_eq!(ngram_tok(2).tokenize("数据库"), vec!["数据", "据库"]);
         assert_eq!(
-            ngram_tok(2).tokenize("全文检索"),
+            ngram_tok(2).tokenize("数据库").unwrap(),
+            vec!["数据", "据库"]
+        );
+        assert_eq!(
+            ngram_tok(2).tokenize("全文检索").unwrap(),
             vec!["全文", "文检", "检索"]
         );
     }
@@ -1520,29 +1255,37 @@ mod tests {
     #[test]
     fn ngram_segments_on_non_alnum() {
         // Split at whitespace/punctuation, then generate ngrams independently inside each segment.
-        assert_eq!(ngram_tok(2).tokenize("数据 检索"), vec!["数据", "检索"]);
+        assert_eq!(
+            ngram_tok(2).tokenize("数据 检索").unwrap(),
+            vec!["数据", "检索"]
+        );
     }
 
     #[test]
     fn ngram_short_segment_yields_nothing() {
         // Segments shorter than n emit nothing.
-        assert!(ngram_tok(2).tokenize("我").is_empty());
-        assert_eq!(ngram_tok(2).tokenize("我们好"), vec!["我们", "们好"]);
+        assert!(ngram_tok(2).tokenize("我").unwrap().is_empty());
+        assert_eq!(
+            ngram_tok(2).tokenize("我们好").unwrap(),
+            vec!["我们", "们好"]
+        );
     }
 
     #[test]
     fn ngram_lowercases_ascii() {
-        assert_eq!(ngram_tok(2).tokenize("AB"), vec!["ab"]);
+        assert_eq!(ngram_tok(2).tokenize("AB").unwrap(), vec!["ab"]);
     }
 
     #[test]
     fn jieba_segments_industrial_chinese_and_codes() {
         let tok = build_tokenizer("jieba", None);
-        let t1 = tok.tokenize("内六角圆柱头螺栓 M8×30 304不锈钢");
+        let t1 = tok.tokenize("内六角圆柱头螺栓 M8×30 304不锈钢").unwrap();
         assert!(t1.contains(&"螺栓".to_string()), "got {t1:?}");
         assert!(t1.contains(&"304".to_string()), "got {t1:?}");
 
-        let t2 = tok.tokenize("伺服电机驱动轴 SKF-6308 粤B12345 温升过快");
+        let t2 = tok
+            .tokenize("伺服电机驱动轴 SKF-6308 粤B12345 温升过快")
+            .unwrap();
         assert!(
             t2.contains(&"轴".to_string()),
             "single-char 轴 missing: {t2:?}"
@@ -1552,7 +1295,7 @@ mod tests {
         assert!(t2.contains(&"b12345".to_string()), "got {t2:?}");
         assert!(t2.contains(&"驱动".to_string()), "got {t2:?}");
 
-        let t3 = tok.tokenize("单独的 轴 字测试");
+        let t3 = tok.tokenize("单独的 轴 字测试").unwrap();
         assert!(
             t3.contains(&"轴".to_string()),
             "standalone 轴 missing: {t3:?}"

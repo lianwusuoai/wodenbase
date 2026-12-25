@@ -27,6 +27,23 @@ covers changes to replication defaults, persisted settings and rollback.
 The recorded formats match 1.1.0. Binaries from 1.1.0 and earlier cannot
 use tables created with the collations introduced in 1.1.1.
 
+## Jieba FULLTEXT indexes
+
+The catalog stores a per-index version for [Jieba segmentation](fulltext-search.md#jieba-chinese-segmentation).
+Version 1 binds the dictionary fingerprint, segmentation algorithm, HMM and
+posting order. The posting layout and the global catalog version are unchanged.
+Existing default, mixed and ngram indexes require no rebuild for this feature.
+
+Use a compatible binary on every physical replica and restore target before
+creating a Jieba index. Older binaries reject the parser. This build rejects
+unversioned development Jieba indexes and unsupported tokenizer versions.
+Before downgrading, remove affected indexes with the compatible build and
+verify a clean reopen on a copy, or transfer the data logically without
+those indexes. For a change in tokenizer semantics, drop the old indexes
+with the source build, recreate them with the target build and run
+`CHECK TABLE ... EXTENDED`. Retain the source backup and matching binary.
+Physical restore does not retokenize existing rows.
+
 ## Persisted expression migration
 
 The corrected FLOAT/temporal DECIMAL conversions, fractional date arithmetic,

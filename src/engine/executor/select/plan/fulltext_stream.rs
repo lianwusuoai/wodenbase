@@ -268,14 +268,19 @@ fn open_leaf(
             {
                 None
             }
-            crate::parser::FtMode::NaturalLanguage => match tokenizer.tokenize(&query).as_slice() {
-                [term] => Some((term.clone(), true)),
-                _ => None,
-            },
+            crate::parser::FtMode::NaturalLanguage => {
+                match tokenizer.tokenize(&query)?.as_slice() {
+                    [term] => Some((term.clone(), true)),
+                    _ => None,
+                }
+            }
             crate::parser::FtMode::Boolean => {
                 match parse_boolean_query(&query, tokenizer.as_ref())?.as_slice() {
                     [clause] if clause.occur != Occur::MustNot => match &clause.matcher {
-                        Matcher::Prefix(prefix) => Some((prefix.clone(), false)),
+                        // The raw cursor cannot recheck secondary/tertiary weights.
+                        Matcher::Prefix(prefix) if tokenizer.prefix_levels(prefix)[0] == prefix => {
+                            Some((prefix.clone(), false))
+                        }
                         Matcher::Term(tokens) if tokens.len() == 1 => {
                             Some((tokens[0].clone(), true))
                         }

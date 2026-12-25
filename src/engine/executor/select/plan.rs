@@ -18,6 +18,7 @@ mod window;
 pub(in crate::engine::executor) use window::WINDOW_RANK_PREFILTER_REJECTED;
 pub(super) use window::*;
 mod fulltext_expression;
+mod fulltext_jieba;
 mod fulltext_source;
 mod fulltext_spill;
 mod fulltext_stream;

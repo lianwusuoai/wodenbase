@@ -2494,7 +2494,14 @@ fn reconstruct_index(
         && fulltext.as_ref().is_none_or(|meta| {
             meta.corpus_id == 0
                 || meta.snapshot_origin_txn_id == u64::MAX
-                || !matches!(meta.parser.as_str(), "" | "ngram" | "mixed" | "jieba")
+                || !matches!(
+                    (meta.parser.as_str(), meta.tokenizer_version),
+                    ("" | "ngram" | "mixed", None)
+                        | (
+                            "jieba",
+                            Some(crate::storage::fulltext::tokenizer::JIEBA_VERSION)
+                        )
+                )
                 || meta.min_token_size.unwrap_or(0) == 0
                 || meta.max_token_size < meta.min_token_size
                 || meta.ngram_size.unwrap_or(0) == 0
@@ -3035,6 +3042,42 @@ mod tests {
     }
 
     #[test]
+    fn fulltext_jieba_rejects_unversioned_or_unknown_catalog_semantics() {
+        let mut catalog = sample_catalog();
+        let table = std::sync::Arc::make_mut(catalog.tables.get_mut("test.t").unwrap());
+        let idx = &mut table.indexes[1];
+        idx.index_type = "FULLTEXT".into();
+        let mut meta = crate::storage::FulltextMeta {
+            corpus_id: idx.index_id,
+            parser: "jieba".into(),
+            collation_id: Some(crate::charset::collation_id(
+                crate::charset::DEFAULT_COLLATION,
+            )),
+            ..Default::default()
+        };
+        crate::storage::fulltext::snapshot_tokenizer_config_into(&mut meta);
+        assert_eq!(meta.tokenizer_version, Some(1));
+        idx.fulltext = Some(meta);
+        let rebuilt = catalog_from_dd_rows(&catalog_to_dd_rows(&catalog).unwrap()).unwrap();
+        assert_eq!(
+            rebuilt.tables["test.t"].indexes[1]
+                .fulltext
+                .as_ref()
+                .unwrap()
+                .tokenizer_version,
+            Some(1)
+        );
+        for (parser, version) in [("jieba", None), ("jieba", Some(2)), ("mixed", Some(1))] {
+            let table = std::sync::Arc::make_mut(catalog.tables.get_mut("test.t").unwrap());
+            let meta = table.indexes[1].fulltext.as_mut().unwrap();
+            meta.parser = parser.into();
+            meta.tokenizer_version = version;
+            let rows = catalog_to_dd_rows(&catalog).unwrap();
+            assert_eq!(catalog_from_dd_rows(&rows).err().unwrap().code(), 1030);
+        }
+    }
+
+    #[test]
     fn audit_fulltext_config_roundtrip() {
         let mut catalog = sample_catalog();
         let table = std::sync::Arc::make_mut(catalog.tables.get_mut("test.t").unwrap());
@@ -3047,6 +3090,7 @@ mod tests {
                 crate::charset::DEFAULT_COLLATION,
             )),
             parser: "ngram".into(),
+            tokenizer_version: None,
             ngram_size: Some(2),
             min_token_size: Some(4),
             max_token_size: Some(60),

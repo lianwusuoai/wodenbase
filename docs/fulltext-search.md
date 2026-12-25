@@ -162,7 +162,7 @@ For accent-insensitive collations, only ASCII-digit grams currently qualify
 for this prefilter; other tokens retain the ordinary LIKE scan. Binary and
 accent-sensitive collations retain their existing token eligibility.
 
-### Mixed text, Jieba Chinese segmentation, token preview and highlighting
+### Mixed text, token preview and highlighting
 
 `WITH PARSER mixed` is a wodenbase extension. Continuous runs of Han
 characters, kana and Hangul use the configured ngram window. Other
@@ -171,13 +171,6 @@ starts a new run, even without whitespace. A CJK run shorter than the
 window produces no gram. Use `ngram_size=1` to index single characters.
 The mixed parser accepts both word-length and ngram settings. The LIKE
 prefilter still requires a dedicated ngram index.
-
-`WITH PARSER jieba` is a wodenbase extension for Chinese dictionary word
-segmentation powered by `jieba-rs` (search mode). Continuous CJK runs are
-segmented by dictionary words and sub-words (including single-character
-words), while non-CJK letters, digits and underscores follow the standard
-word rules (`min_token_size` and `max_token_size`). Because `jieba` does
-not use a fixed ngram window, `ngram_size` is rejected on `jieba` indexes.
 
 ```sql
 SELECT FT_TOKENS('Rust数据库', 'mixed', 2);
@@ -220,6 +213,73 @@ SELECT FT_TOKENS(body, 'Rust全文检索') FROM mixed_docs WHERE id=1;
   context returns the initial characters. Omitted text is marked with an
   ellipsis. A NULL input produces NULL. Boolean operators have no special
   meaning here.
+
+### Jieba Chinese segmentation
+
+`WITH PARSER jieba` selects the built-in Chinese dictionary tokenizer.
+The v1 rules use jieba-rs 0.12.1 with its bundled dictionary, Search
+expansion and HMM enabled. Each continuous CJK run is segmented separately.
+Other letters, digits and underscores follow the mixed parser's word rules.
+CJK tokens skip the minimum length check. The maximum length, stopwords and
+column collation still apply. A Jieba index rejects `ngram_size`.
+
+```sql
+CREATE TABLE jieba_parts (
+  id INT PRIMARY KEY, body TEXT,
+  FULLTEXT KEY ft_body(body) WITH PARSER jieba
+);
+INSERT INTO jieba_parts VALUES
+  (1,'驱动轴 SKF-6308'), (2,'主轴 SKF-6208'), (3,'轴承 粤B12345');
+SELECT FT_TOKENS('北京大学','jieba');
+SELECT id FROM jieba_parts WHERE MATCH(body) AGAINST('轴');
+SELECT id FROM jieba_parts WHERE MATCH(body) AGAINST('"SKF-6308"' IN BOOLEAN MODE);
+SELECT id FROM jieba_parts WHERE MATCH(body) AGAINST('粤B123*' IN BOOLEAN MODE);
+```
+
+With the default settings, the three searches return row 1, row 1 and row 3,
+respectively. Only independently emitted single characters are searchable.
+`驱动轴` emits `驱动` and `轴`, while `主轴` and `轴承` each emit one word.
+Use a unigram index when every character must be searchable.
+
+Natural-language search takes the union of all emitted terms. Searching for
+`SKF-6308` also finds `SKF-6208` through `SKF`. Likewise, `粤B12345` can find
+other rows containing `粤` alone. In boolean mode an unquoted hyphen introduces
+an exclusion. A quoted phrase checks word adjacency and ignores punctuation.
+Use an equality predicate on a separate code column for exact identifiers.
+
+Jieba Search expansions participate in BM25 frequency and document length.
+`FT_TOKENS` positions count emitted terms, including overlapping subwords.
+The following boolean operations check the visible text of each candidate,
+one indexed column at a time, with either value of `positions`.
+
+- Quoted phrases use primary query words. Document subwords can match
+  consecutive words if their character spans touch without overlapping,
+  ignoring delimiters. Thus `"北京 大学"` matches `北京大学`, while
+  `"华人 人民"` does not match `中华人民共和国`. As with default word
+  phrases, leading filtered terms are skipped. Internal and trailing
+  filtered words must be present.
+- Proximity uses primary words in either order. Each intervening primary
+  word counts once, and selecting two disjoint subwords from one primary
+  word consumes two slots. Repeated words require separate spans. Highly
+  ambiguous windows exceeding one million candidate steps per column
+  return error 1235.
+- A compound wildcard such as `粤B123*` checks adjacent complete words
+  followed by the final prefix. Signs and grouping apply to the entire
+  operand. A single prefix such as `B12*` can match any indexed word.
+
+On first CJK use the process reserves 128 MiB to load the shared dictionary,
+retaining an 80 MiB reservation until exit. Segment buffers and a conservative
+workspace estimate are admitted before each cut, including on storage workers.
+The v1 workspace estimate is 1 KiB plus 320 bytes per Unicode character
+in the longest run of the stream. Insufficient memory returns error 1037. Continuous CJK runs are limited to
+65,536 Unicode characters each, independent of input chunk boundaries.
+Longer runs return error 1406. This bounds work between cancellation checks
+without introducing artificial word boundaries. Separate runs in a large
+document can each use the full limit.
+
+Jieba indexes persist a tokenizer version. See the
+[upgrade and rollback rules](changing-versions.md#jieba-fulltext-indexes)
+before changing binaries.
 
 ### Mixed text and literal snippets
 
@@ -278,7 +338,8 @@ SHOW CREATE TABLE notes;
 ```
 
 - `min_token_size` and `max_token_size` control words in the default and
-  mixed parsers. `ngram_size` controls grams in the ngram and mixed parsers. Widths use the same ranges as
+  mixed parsers and non-CJK words in Jieba. The Jieba maximum also applies
+  to CJK words. `ngram_size` controls grams in the ngram and mixed parsers. Widths use the same ranges as
   process defaults.
 - `positions` and `stopwords` accept 1/0, ON/OFF and TRUE/FALSE.
   `position_gap` controls the separation of columns.

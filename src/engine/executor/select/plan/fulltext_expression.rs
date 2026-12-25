@@ -59,7 +59,18 @@ impl Eval<'_> {
                     Operand::Near(phrase, distance) => {
                         let mut hits =
                             self.leaf(phrase, crate::parser::FtMode::NaturalLanguage, fingerprint)?;
-                        let mut window = Window::new(self.tokenizer.raw_tokens(phrase), *distance)?;
+                        let words = if self.tokenizer.jieba_config().is_some() {
+                            crate::storage::fulltext::tokenizer::jieba_words(
+                                self.tokenizer,
+                                phrase,
+                            )?
+                            .into_iter()
+                            .map(|word| word.key)
+                            .collect()
+                        } else {
+                            self.tokenizer.raw_tokens(phrase)?
+                        };
+                        let mut window = Window::new(words, *distance)?;
                         let mut kept = 0;
                         for i in 0..hits.candidates.len() {
                             let row = hits.candidates[i];
@@ -207,6 +218,16 @@ impl Window {
     }
 
     fn found(&mut self, tokenizer: &dyn Tokenizer, text: &str) -> Result<bool, QueryError> {
+        if tokenizer.jieba_config().is_some() {
+            return super::fulltext_jieba::near(
+                tokenizer,
+                text,
+                self.terms
+                    .iter()
+                    .map(|(key, (count, _))| (key.as_str(), *count)),
+                self.width,
+            );
+        }
         for (_, offsets) in self.terms.values_mut() {
             offsets.clear();
         }
@@ -234,7 +255,7 @@ impl Window {
                 }
             }
             ControlFlow::Continue(())
-        });
+        })?;
         if let Some(error) = stopped {
             return Err(error);
         }
