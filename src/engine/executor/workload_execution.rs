@@ -1943,6 +1943,10 @@ impl Drop for ScheduledCursor {
 }
 
 impl crate::engine::api::ResultCursor for ScheduledCursor {
+    fn flush_first_row(&self) -> bool {
+        self.cursor.flush_first_row()
+    }
+
     fn workload_ticket(&self) -> Option<Arc<Ticket>> {
         Some(Arc::clone(&self.ticket))
     }

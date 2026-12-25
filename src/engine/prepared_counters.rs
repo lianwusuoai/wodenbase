@@ -111,6 +111,9 @@ impl Drop for CountCursor {
     }
 }
 impl ResultCursor for CountCursor {
+    fn flush_first_row(&self) -> bool {
+        self.inner.flush_first_row()
+    }
     fn external_http_io(&self) -> bool {
         self.inner.external_http_io()
     }

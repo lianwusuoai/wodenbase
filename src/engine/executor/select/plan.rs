@@ -2815,7 +2815,7 @@ pub(super) fn execute_plan_rows_inner(
             let metas = synthetic_plan_metas(relation, columns);
             let mut cursor = super::JsonTableRows::new(source)?;
             let mut out = Vec::new();
-            while let Some(values) = cursor.next()? {
+            while let Some(values) = cursor.next(source)? {
                 let row = PlanRow {
                     fields: metas
                         .iter()

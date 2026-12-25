@@ -7561,6 +7561,7 @@ where
         .expect("empty protocol scratch");
         let mut row_payload = Vec::new();
         let mut sent_rows = 0_u64;
+        let flush_first = result.cursor.flush_first_row();
         let zerofill_spec = match encoding {
             StreamRowEncoding::Text(_) | StreamRowEncoding::VectorText(_) => {
                 crate::mysql::protocol::zerofill_pad_spec(&result.columns)
@@ -7618,6 +7619,10 @@ where
                 }
             };
             sent_rows = sent_rows.saturating_add(1);
+            if sent_rows == 1 && flush_first {
+                batch.flush().await?;
+                batch.begin_streaming_rows();
+            }
         }
         StreamCompletion {
             sequence_id,
@@ -7672,6 +7677,7 @@ where
             stream_offload_batch_rows()
         };
         let batch_bytes = stream_offload_batch_bytes();
+        let flush_first = cursor.flush_first_row();
 
         let mut encoded = EncodedStreamRows::new();
         let mut scratch = Vec::new();
@@ -7682,6 +7688,10 @@ where
             )
             .expect("zero-byte protocol reservation cannot fail");
         loop {
+            // Do not cross into a potentially blocking second branch while
+            // the first row is still waiting in the encoding buffer.
+            let first_pull = sent_rows == 0 && flush_first;
+            let batch_rows = if first_pull { 1 } else { batch_rows };
             let ready = !external
                 && zerofill.is_none()
                 && match encoding {
@@ -7851,6 +7861,10 @@ where
                 sent_rows = sent_rows.saturating_add(1);
             }
 
+            if first_pull && sent_rows != 0 {
+                batch.flush().await?;
+                batch.begin_streaming_rows();
+            }
             if let Some(e) = pull_err {
                 return finish_failed_stream(batch, sequence_id, &e, &mut self.text_batch).await;
             }

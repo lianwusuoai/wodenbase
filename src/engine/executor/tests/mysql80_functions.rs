@@ -1009,3 +1009,394 @@ fn json_table_collated_view_and_derived_union() {
     let engine = open_strict_test_engine(dir.path());
     assert_eq!(one_row(&engine, query), expected);
 }
+
+#[test]
+fn json_table_filters_left_input_before_expansion() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    engine
+        .execute("CREATE TABLE docs (id INT PRIMARY KEY, tag VARCHAR(20), payload TEXT)")
+        .unwrap();
+    engine
+        .execute(
+            r#"INSERT INTO docs VALUES
+        (1, 'keep', '[{"v":"Ab"},{"v":"cd"}]'), (2, 'skip', 'invalid'),
+        (3, NULL, 'invalid'), (4, 'keep', '[]'), (5, 'keep', NULL)"#,
+        )
+        .unwrap();
+    let source = r#"docs d JOIN JSON_TABLE(d.payload, '$[*]' COLUMNS (
+        n FOR ORDINALITY, v VARCHAR(8) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin PATH '$.v'
+    )) j"#;
+    let query = format!(
+        "SELECT d.id, j.n, j.v, COLLATION(j.v) FROM ({source})
+        WHERE d.tag LIKE 'ke%' AND j.v = 'Ab'"
+    );
+    assert_eq!(
+        one_row(&engine, &query),
+        vec![
+            Value::Int(1),
+            Value::UInt(1),
+            Value::String("Ab".into()),
+            Value::String("utf8mb4_bin".into())
+        ]
+    );
+    assert_eq!(
+        engine
+            .execute(&query.replace("ke%", "sk%"))
+            .unwrap_err()
+            .code(),
+        3141
+    );
+    assert_eq!(
+        engine
+            .execute(&query.replace(" AND j.v", " OR j.v"))
+            .unwrap_err()
+            .code(),
+        3141
+    );
+    let left = source.replace("JOIN JSON_TABLE", "LEFT JOIN JSON_TABLE");
+    let rows = super::support::query_rows(
+        &engine,
+        &format!("SELECT d.id, j.v FROM {left} ON j.n = 2 WHERE tag = 'keep' ORDER BY d.id"),
+    );
+    assert_eq!(
+        rows,
+        vec![
+            vec![Value::Int(1), Value::String("cd".into())],
+            vec![Value::Int(4), Value::Null],
+            vec![Value::Int(5), Value::Null]
+        ]
+    );
+    let empty = format!("SELECT * FROM {source} WHERE d.id = 99");
+    assert!(super::support::query_rows(&engine, &empty).is_empty());
+    assert_eq!(
+        engine
+            .execute(&empty.replace("$.v", "bad"))
+            .unwrap_err()
+            .code(),
+        3143
+    );
+}
+
+#[test]
+fn json_table_lateral_preserves_nested_conversions_and_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    engine
+        .execute("CREATE TABLE docs (id INT PRIMARY KEY, payload JSON)")
+        .unwrap();
+    engine
+        .execute(
+            r#"INSERT INTO docs VALUES
+        (1, '{"a":[{"s":"é","x":2},{}]}'), (2, '{"a":[{"x":"bad"}]}')"#,
+        )
+        .unwrap();
+    let query = r#"SELECT d.id, j.n, j.s, CHARSET(j.s), LENGTH(j.s), j.x
+        FROM docs d JOIN JSON_TABLE(d.payload, '$' COLUMNS (
+          NESTED PATH '$.a[*]' COLUMNS (
+            n FOR ORDINALITY, s VARCHAR(8) CHARACTER SET latin1 PATH '$.s',
+            x INT PATH '$.x' DEFAULT '7' ON EMPTY ERROR ON ERROR
+          )
+        )) j WHERE d.id=1 ORDER BY j.n"#;
+    assert_eq!(
+        super::support::query_rows(&engine, query),
+        vec![
+            vec![
+                Value::Int(1),
+                Value::UInt(1),
+                Value::String("é".into()),
+                Value::String("latin1".into()),
+                Value::Int(1),
+                Value::Int(2)
+            ],
+            vec![
+                Value::Int(1),
+                Value::UInt(2),
+                Value::Null,
+                Value::String("latin1".into()),
+                Value::Null,
+                Value::Int(7)
+            ]
+        ]
+    );
+    assert_eq!(
+        engine
+            .execute(&query.replace("d.id=1", "d.id=2"))
+            .unwrap_err()
+            .code(),
+        3155
+    );
+}
+
+#[test]
+fn json_table_reuses_character_projection_across_documents() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    engine
+        .execute("CREATE TABLE docs (id INT PRIMARY KEY, payload JSON)")
+        .unwrap();
+    engine.execute("INSERT INTO docs SELECT n, JSON_ARRAY(JSON_OBJECT('v', CONCAT('a',n))) FROM generate_series(1,64) g(n)").unwrap();
+    let query = r#"SELECT d.id, j.v FROM docs d
+        JOIN JSON_TABLE(JSON_EXTRACT(d.payload,'$[*]'), '$[*]' COLUMNS(
+            v VARCHAR(8) CHARACTER SET utf8mb4 PATH '$.v'
+        )) j ORDER BY d.id"#;
+    use crate::planner::JSON_TABLE_PLAN_BUILDS;
+    let before = JSON_TABLE_PLAN_BUILDS.get();
+    let rows = super::support::query_rows(&engine, query);
+    let plans = JSON_TABLE_PLAN_BUILDS.get() - before;
+    let expected: Vec<_> = (1..=64)
+        .map(|i| vec![Value::Int(i), Value::String(format!("a{i}"))])
+        .collect();
+    assert_eq!(rows, expected);
+    assert!(plans <= 1, "unexpected per-document planning: {plans}");
+
+    // Exercise the ordinary correlated executor as a result oracle. RAND()
+    // is always less than two but must still be evaluated per input row.
+    let fallback = query.replace("d.payload", "IF(RAND() < 2, d.payload, NULL)");
+    assert_eq!(super::support::query_rows(&engine, &fallback), expected);
+    assert!(JSON_TABLE_PLAN_BUILDS.get() > before + plans);
+}
+
+#[test]
+fn json_table_final_projection_matches_correlated_evaluation() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    engine
+        .execute("CREATE TABLE docs (id INT PRIMARY KEY, payload JSON)")
+        .unwrap();
+    engine
+        .execute(
+            r#"INSERT INTO docs VALUES
+        (1,'[{"s":"你好","n":42},{"n":null},{"s":"long"}]'),
+        (2,'[]'),(3,NULL),(4,'[{"s":"A"},{"s":"a"}]')"#,
+        )
+        .unwrap();
+    let query = r#"SELECT j.s COLLATE utf8mb4_general_ci, d.id, IFNULL(j.n,7), j.s, j.n, d.id
+      FROM docs d JOIN JSON_TABLE(d.payload, '$[*]' COLUMNS(
+        n INT PATH '$.n', s VARCHAR(2) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin PATH '$.s' NULL ON ERROR
+      )) j"#;
+    let rows = super::support::query_rows(&engine, query);
+    assert_eq!(rows.len(), 5);
+    assert!(rows.contains(&vec![
+        Value::String("你好".into()),
+        Value::Int(1),
+        Value::Int(42),
+        Value::String("你好".into()),
+        Value::Int(42),
+        Value::Int(1)
+    ]));
+    assert_eq!(
+        rows.iter()
+            .filter(|row| row[0] == Value::Null && row[2] == Value::Int(7))
+            .count(),
+        2
+    );
+    let oracle = query.replace("d.payload", "IF(RAND()<2,d.payload,NULL)");
+    assert_eq!(rows, super::support::query_rows(&engine, &oracle));
+    let distinct = query.replace(
+        "SELECT j.s COLLATE utf8mb4_general_ci, d.id, IFNULL(j.n,7), j.s, j.n, d.id",
+        "SELECT DISTINCT j.s COLLATE utf8mb4_general_ci",
+    );
+    assert_eq!(super::support::query_rows(&engine, &distinct).len(), 3);
+    let left = format!(
+        "{} ON j.n = 99",
+        query.replace("JOIN JSON_TABLE", "LEFT JOIN JSON_TABLE")
+    );
+    let rows = super::support::query_rows(&engine, &left);
+    assert_eq!(rows.len(), 4);
+    assert!(rows
+        .iter()
+        .all(|r| r[0] == Value::Null && r[2] == Value::Int(7)));
+}
+
+#[test]
+fn json_table_exact_conversion_checks_rounded_precision_and_integer_bounds() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    let row = one_row(
+        &engine,
+        r#"SELECT j.* FROM JSON_TABLE(
+      '[127,128,-128,-129,255,256,-1,18446744073709551615,"-1.235","9.995","1234567890123456789012345678901234567890123.45"]',
+      '$' COLUMNS(
+        a TINYINT PATH '$[0]', b TINYINT PATH '$[1]' DEFAULT '5' ON ERROR,
+        c TINYINT PATH '$[2]', d TINYINT PATH '$[3]',
+        e TINYINT UNSIGNED PATH '$[4]', f TINYINT UNSIGNED PATH '$[5]',
+        g BIGINT UNSIGNED PATH '$[6]', h BIGINT UNSIGNED PATH '$[7]',
+        i BIGINT PATH '$[7]', k DECIMAL(3,2) PATH '$[8]',
+        m DECIMAL(3,2) PATH '$[9]' DEFAULT '4.56' ON ERROR,
+        w DECIMAL(50,2) PATH '$[10]' ERROR ON ERROR
+      )) j"#,
+    );
+    assert_eq!(
+        &row[..9],
+        &[
+            Value::Int(127),
+            Value::Int(5),
+            Value::Int(-128),
+            Value::Null,
+            Value::UInt(255),
+            Value::Null,
+            Value::Null,
+            Value::UInt(u64::MAX),
+            Value::Null
+        ]
+    );
+    assert_eq!(row[9].to_display_string(), "-1.24");
+    assert_eq!(row[10].to_display_string(), "4.56");
+    assert_eq!(
+        row[11].to_display_string(),
+        "1234567890123456789012345678901234567890123.45"
+    );
+}
+
+#[test]
+fn json_table_stream_resumes_inside_document_and_defers_late_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    engine
+        .execute("CREATE TABLE stream_docs (id INT PRIMARY KEY, payload JSON)")
+        .unwrap();
+    let values = (0..513)
+        .map(|n| n.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    engine
+        .execute(&format!(
+            r#"INSERT INTO stream_docs VALUES (1,'[{values},"bad"]')"#
+        ))
+        .unwrap();
+    let branch = "SELECT j.v FROM stream_docs d JOIN JSON_TABLE(d.payload,'$[*]'
+        COLUMNS(v INT PATH '$' ERROR ON ERROR)) j";
+    let QueryResponse::StreamingResultSet(mut stream) =
+        engine.execute_streaming_for_test(branch).unwrap()
+    else {
+        panic!("lateral expansion must return before the invalid final element");
+    };
+    assert_eq!(stream.cursor.next_row().unwrap(), Some(vec![Value::Int(0)]));
+    drop(stream);
+    let sql = format!("SELECT -1 AS v UNION ALL {branch} UNION ALL SELECT 42");
+    let QueryResponse::StreamingResultSet(mut stream) =
+        engine.execute_streaming_for_test(&sql).unwrap()
+    else {
+        panic!("expected union stream");
+    };
+    for i in -1..513 {
+        assert_eq!(stream.cursor.next_row().unwrap(), Some(vec![Value::Int(i)]));
+    }
+    assert_eq!(stream.cursor.next_row().unwrap_err().code(), 3155);
+    drop(stream);
+    assert_eq!(one_row(&engine, "SELECT 7"), vec![Value::Int(7)]);
+}
+
+#[test]
+fn json_table_union_all_stream_keeps_snapshot_and_nested_ordinality() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    engine
+        .execute("CREATE TABLE stream_docs (id INT PRIMARY KEY, payload JSON)")
+        .unwrap();
+    engine
+        .execute(r#"INSERT INTO stream_docs VALUES (1,'[{"xs":[10,11]},{"xs":[]},{"xs":[12]}]')"#)
+        .unwrap();
+    let branch = "SELECT d.id,j.n,j.v FROM stream_docs d JOIN JSON_TABLE(d.payload,'$[*]' COLUMNS(
+        n FOR ORDINALITY, NESTED PATH '$.xs[*]' COLUMNS(v INT PATH '$'))) j";
+    let sql = format!("{branch} UNION ALL {branch}");
+    let QueryResponse::StreamingResultSet(mut result) =
+        engine.execute_streaming_for_test(&sql).unwrap()
+    else {
+        panic!("expected union stream");
+    };
+    let first = result.cursor.next_row().unwrap().unwrap();
+    engine
+        .execute(r#"UPDATE stream_docs SET payload='[{"xs":[99]}]' WHERE id=1"#)
+        .unwrap();
+    // A protocol fetch may run on a different thread after statement dispatch.
+    let rows = std::thread::spawn(move || {
+        let mut rows = vec![first];
+        while let Some(row) = result.cursor.next_row().unwrap() {
+            rows.push(row);
+        }
+        rows
+    })
+    .join()
+    .unwrap();
+    assert_eq!(rows.len(), 8);
+    assert_eq!(rows[..4], rows[4..]);
+    let expected = [(1, Some(10)), (1, Some(11)), (2, None), (3, Some(12))];
+    for (row, (n, v)) in rows.iter().zip(expected) {
+        assert_eq!(row[1].to_display_string(), n.to_string());
+        assert_eq!(row[2], v.map(Value::Int).unwrap_or(Value::Null));
+    }
+    assert_eq!(one_row(&engine, branch)[2], Value::Int(99));
+}
+
+#[test]
+fn json_table_stream_left_join_null_extends_only_after_last_rejection() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    engine
+        .execute("CREATE TABLE stream_docs (id INT PRIMARY KEY, payload JSON)")
+        .unwrap();
+    engine
+        .execute("INSERT INTO stream_docs VALUES (1,'[2,3,4]'),(2,'[8,9]'),(3,NULL),(4,'[]')")
+        .unwrap();
+    let sql = "SELECT d.id,IFNULL(j.v,0) FROM stream_docs d LEFT JOIN
+        JSON_TABLE(d.payload,'$[*]' COLUMNS(v INT PATH '$')) j ON j.v<4";
+    let QueryResponse::StreamingResultSet(mut stream) =
+        engine.execute_streaming_for_test(sql).unwrap()
+    else {
+        panic!("expected lateral stream");
+    };
+    let mut values = Vec::new();
+    while let Some(row) = stream.cursor.next_row().unwrap() {
+        values.push((row[0].to_display_string(), row[1].to_display_string()));
+    }
+    values.sort();
+    assert_eq!(
+        values,
+        [(1, 2), (1, 3), (2, 0), (3, 0), (4, 0)].map(|(i, v)| (i.to_string(), v.to_string()))
+    );
+}
+
+#[test]
+fn json_table_stream_switches_between_row_and_chunk_pulls() {
+    use crate::engine::api::ResultChunk;
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    engine
+        .execute("CREATE TABLE stream_docs (id INT PRIMARY KEY, payload JSON)")
+        .unwrap();
+    let values = (1..=301)
+        .map(|n| n.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    engine
+        .execute(&format!("INSERT INTO stream_docs VALUES (1,'[{values}]')"))
+        .unwrap();
+    let sql = "SELECT j.*,d.id FROM stream_docs d JOIN JSON_TABLE(d.payload,'$[*]'
+        COLUMNS(n FOR ORDINALITY,v INT PATH '$')) j";
+    let QueryResponse::StreamingResultSet(mut stream) =
+        engine.execute_streaming_for_test(sql).unwrap()
+    else {
+        panic!("expected wildcard expansion to stream");
+    };
+    assert!(stream.cursor.flush_first_row());
+    let mut rows = Vec::new();
+    while let Some(row) = stream.cursor.next_row().unwrap() {
+        rows.push(row);
+        match stream.cursor.next_chunk().unwrap() {
+            Some(ResultChunk::Row(row)) => rows.push(row),
+            Some(ResultChunk::Rows(chunk)) => rows.extend(chunk),
+            Some(ResultChunk::Columnar(_)) => panic!("unexpected JSON_TABLE columnar chunk"),
+            None => break,
+        }
+    }
+    assert_eq!(rows.len(), 301);
+    for (index, row) in rows.iter().enumerate() {
+        let n = (index + 1) as u64;
+        assert_eq!(
+            *row,
+            vec![Value::UInt(n), Value::Int(n as i64), Value::Int(1)]
+        );
+    }
+}
