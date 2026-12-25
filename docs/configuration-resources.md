@@ -1197,8 +1197,10 @@ rescan the whole table because of a cache miss. When cache admission fails or pa
 contents cannot be verified, queries fall back conservatively. A per-table
 maintenance failure is recorded in `information_schema.WB_ZONE_MAP_STORAGE.LAST_ERROR`,
 retried after a default 30 seconds from the end of the failure, while other tables
-keep being maintained. A rebuild error is not cleared by later successful sidecar
-writes.
+keep being maintained. A successful retry can finish without a rebuild when
+the failed window is fully checked and needs no changes. It clears the active
+maintenance error and deadline while preserving the handle's error history.
+A successful sidecar write alone cannot clear a rebuild error.
 
 Zone Map shared cache pages, rebuild scratch, and background workers are likewise
 governed by the unified memory governor; when metadata is untrusted or corrupted,
