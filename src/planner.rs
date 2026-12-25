@@ -2,6 +2,7 @@ mod column_validation;
 pub(crate) mod date_filter;
 mod rrf;
 pub(crate) mod shared_alias;
+pub(crate) mod spatial_distance;
 use column_validation::{
     validate_expr_columns, validate_window_frame_columns, validate_window_operand_aliases,
     validate_window_output_aliases,
@@ -1333,6 +1334,28 @@ pub enum PhysicalPlan {
 
 #[derive(Debug, Clone)]
 pub enum SpatialProbe {
+    /// A conservative candidate window. The original comparison stays live.
+    Radius {
+        center: Expr,
+        radius: Box<Expr>,
+        inclusive: bool,
+    },
+    /// Unordered candidate prefix only. The relational TopK still sorts it.
+    Nearest {
+        center: Expr,
+        /// Optional non-null signed integer secondary column and direction.
+        tie_key: Option<(usize, bool)>,
+        k: usize,
+        offset: usize,
+        binding: LimitBinding,
+    },
+    /// Correlated R-tree window. Only the enclosing nested loop binds it,
+    /// once per outer row, and retains the complete ON predicate.
+    OuterColumn {
+        expr: Expr,
+        function: String,
+        column_first: bool,
+    },
     Constant {
         mbr: [f64; 4],
         srid: u32,
@@ -7149,7 +7172,13 @@ fn build_physical_plan_checked(db: &Database, select: &Select) -> Result<Physica
         // index drives a VectorIndexScan (ordered candidates from the graph,
         // re-ranked under MVCC), suppressing the downstream Sort. Falls through
         // to ordinary scan selection when the shape doesn't match.
-        let knn = try_knn_vector_scan(db, &tables[0], select, base_predicates[0].clone());
+        let knn =
+            try_knn_vector_scan(db, &tables[0], select, base_predicates[0].clone()).or_else(|| {
+                if base_predicates[0].is_some() || !residual_predicates.is_empty() {
+                    return None;
+                }
+                spatial_distance::nearest(db, &tables[0], select, &single_table_hints)
+            });
         let scan = match knn {
             Some(plan) => plan,
             None => choose_scan_for_source(
@@ -8572,6 +8601,44 @@ fn finish_plan(
     mut plan: PhysicalPlan,
 ) -> Result<PhysicalPlan, QueryError> {
     use crate::engine::cbo::operator_cost;
+    // Choose a correlated scan only after join order and join algorithms
+    // have been decided. A materialized driving relation may now supply
+    // actual windows for costing, without executing any expressions here.
+    if !select.joins.is_empty() || select.from.len() > 1 {
+        plan.walk_mut(|node| {
+            let PhysicalPlan::NestedLoopJoin {
+                left,
+                right,
+                join_type,
+                condition: Some(condition),
+                estimated_rows,
+                cost,
+            } = node
+            else {
+                return;
+            };
+            if matches!(
+                resolve_join_hint(&select.query_hints, left, right),
+                JoinHintPref::ForceNl
+            ) {
+                return;
+            }
+            if let Some((inner_left, scan, lookup_cost)) = spatial_join_access(
+                db,
+                ctx,
+                left,
+                right,
+                *join_type,
+                condition,
+                &select.query_hints,
+                *estimated_rows,
+            ) {
+                let inner = if inner_left { left } else { right };
+                **inner = scan;
+                *cost = lookup_cost;
+            }
+        });
+    }
     // Walk the assembled plan tree once and flip `covering = true` on
     // every index-access node whose schema columns are a superset of
     // what the query needs. Done here (not inside choose_scan/choose_join)
@@ -10563,6 +10630,9 @@ fn parallelize_seq_scans(
             parallelize_seq_scans(left, degree, mode, order_sensitive);
             parallelize_seq_scans(right, degree, mode, order_sensitive);
         }
+        PhysicalPlan::NestedLoopJoin { left, right, .. } if is_dependent_spatial_scan(left) => {
+            parallelize_seq_scans(right, degree, mode, order_sensitive);
+        }
         PhysicalPlan::NestedLoopJoin { left, .. }
         | PhysicalPlan::IndexNestedLoopJoin { left, .. } => {
             parallelize_seq_scans(left, degree, mode, order_sensitive);
@@ -12497,6 +12567,9 @@ fn find_spatial_index_scan<'a>(
     hints: &ScanHints<'_>,
     storage_ids: Option<&[u64]>,
 ) -> Option<(&'a IndexSchema, SpatialProbe, f64)> {
+    if let Some(probe) = spatial_distance::range(db, table, expr, hints) {
+        return Some(probe);
+    }
     let mut best = None;
     let mut best_fraction = f64::INFINITY;
     let mut sample_budget = 16usize;
@@ -21763,6 +21836,195 @@ pub(crate) fn choose_join_with_hints(
     }
 }
 
+pub(crate) fn is_dependent_spatial_scan(plan: &PhysicalPlan) -> bool {
+    matches!(
+        plan,
+        PhysicalPlan::SpatialScan {
+            query_probe: SpatialProbe::OuterColumn { .. },
+            ..
+        }
+    )
+}
+
+/// Sample only resident, unfiltered windows. Never read a spill, re-run a
+/// subquery or capture a sampled geometry in a reusable plan. An estimate
+/// affects access cost only. All probes still bind the live outer column.
+fn spatial_join_fraction(
+    db: &Database,
+    table: &TableSchema,
+    index: &IndexSchema,
+    outer: &PhysicalPlan,
+    expr: &Expr,
+    function: &str,
+) -> Option<f64> {
+    let PhysicalPlan::CteScan {
+        name,
+        columns,
+        filter: None,
+        ..
+    } = outer
+    else {
+        return None;
+    };
+    if table.is_partitioned() {
+        return None;
+    }
+    let cte = crate::engine::executor::cte::lookup_cte(name)?;
+    let n = cte.store.nrows();
+    if n == 0 || cte.spill.is_some() {
+        return None;
+    }
+    let column = expr_column_name(expr)?;
+    let pos = columns
+        .iter()
+        .position(|c| c.name.eq_ignore_ascii_case(column))?;
+    let samples = n.min(4);
+    let mut total = 0.;
+    for i in 0..samples {
+        let row = cte.store.copy_row(i * n / samples).ok()??;
+        let value = row.get(pos)?;
+        if matches!(value, Value::Null) {
+            continue;
+        }
+        let window = crate::engine::geo::sql::geom_value(value, function)
+            .ok()?
+            .geom
+            .mbr()?;
+        total += db.spatial_estimate_fraction(table.id, &index.name, window)?;
+    }
+    Some(total / samples as f64)
+}
+
+/// Preserve the logical child order for projection and outer joins. Only
+/// change the access method of a plain scan on a non-preserved side.
+fn spatial_join_access(
+    db: &Database,
+    ctx: &crate::engine::cbo::CboContext,
+    left: &PhysicalPlan,
+    right: &PhysicalPlan,
+    join_type: JoinType,
+    condition: &Expr,
+    query_hints: &[QueryHint],
+    output_rows: f64,
+) -> Option<(bool, PhysicalPlan, crate::engine::cbo::Cost)> {
+    use crate::engine::cbo::operator_cost;
+    // Do not bypass an earlier, possibly error-producing conjunct.
+    let mut first = condition;
+    while let Expr::Binary {
+        left,
+        op: BinaryOp::And,
+        ..
+    } = first
+    {
+        first = left;
+    }
+    let Expr::Function { name, args, .. } = first else {
+        return None;
+    };
+    let function = name.to_ascii_uppercase();
+    if args.len() != 2 || !is_spatial_index_predicate(&function) {
+        return None;
+    }
+    let candidate = |inner: &PhysicalPlan, outer: &PhysicalPlan, inner_left: bool| {
+        let PhysicalPlan::SeqScan {
+            table,
+            filter: None,
+            runtime_filters,
+            projected_columns,
+            possible_keys,
+            hint_note,
+            ..
+        } = inner
+        else {
+            return None;
+        };
+        if table.system_time.is_some() || table.sample.is_some() || !runtime_filters.is_empty() {
+            return None;
+        }
+        let hints = ScanHints {
+            index_hints: table.join_index_hints.as_deref().unwrap_or_default(),
+            query_hints,
+            table_name: table.alias.as_deref().unwrap_or(&table.schema.name),
+            ..ScanHints::none()
+        };
+        let pos = (0..2).find(|&i| {
+            expr_can_resolve_in_plan(&args[i], inner)
+                && !expr_can_resolve_in_plan(&args[i], outer)
+                && expr_can_resolve_in_plan(&args[1 - i], outer)
+                && !expr_can_resolve_in_plan(&args[1 - i], inner)
+        })?;
+        let column = expr_column_name(&args[pos])?;
+        let index = find_spatial_index_for_column(&table.schema, column, &hints)?;
+        let DataTypeKind::Geometry {
+            srid: Some(srid), ..
+        } = table.schema.columns[table.schema.column_index(column).ok()?].data_type
+        else {
+            return None;
+        };
+        if index.predicate.is_some()
+            || crate::engine::geo::srs::find(srid).ok()??.kind
+                == crate::engine::geo::srs::SrsKind::Geographic
+        {
+            return None;
+        }
+        let probes = estimated_rows(outer).max(1.);
+        let inner_rows = estimated_rows(inner).max(1.);
+        // Repeated random heap lookups and row-id deduplication lose to
+        // batched evaluation when windows cover much of the indexed input.
+        let fraction =
+            spatial_join_fraction(db, &table.schema, index, outer, &args[1 - pos], &function);
+        if fraction.is_some_and(|f| f >= 0.2) || (probes > inner_rows && inner_rows < 32.) {
+            return None;
+        }
+        let hits = fraction
+            .map_or(output_rows / probes, |f| inner_rows * f)
+            .clamp(1., inner_rows);
+        let mut lookup = operator_cost::index_lookup(
+            ctx,
+            2.,
+            hits,
+            table_heap_pages_for_cost(&table.schema),
+            inner.output_width(),
+        );
+        let residual_cpu = hits * qual_cost_per_row(condition);
+        lookup.total += residual_cpu;
+        lookup.cpu_units += residual_cpu;
+        let cost = operator_cost::index_nested_loop_join(
+            &plan_cost(outer),
+            &lookup,
+            probes,
+            output_rows,
+            inner.output_width() + outer.output_width(),
+        );
+        let scan = PhysicalPlan::SpatialScan {
+            table: table.clone(),
+            index: index.clone(),
+            query_probe: SpatialProbe::OuterColumn {
+                expr: args[1 - pos].clone(),
+                function: function.clone(),
+                column_first: pos == 0,
+            },
+            filter: None,
+            estimated_rows: hits,
+            access_rows: hits,
+            cost: lookup,
+            possible_keys: possible_keys.clone(),
+            hint_note: hint_note.clone(),
+            projected_columns: projected_columns.clone(),
+        };
+        Some((inner_left, scan, cost))
+    };
+    let a = matches!(join_type, JoinType::Inner | JoinType::Right)
+        .then(|| candidate(left, right, true))
+        .flatten();
+    let b = matches!(join_type, JoinType::Inner | JoinType::Left)
+        .then(|| candidate(right, left, false))
+        .flatten();
+    a.into_iter()
+        .chain(b)
+        .min_by(|x, y| x.2.weighted_total().total_cmp(&y.2.weighted_total()))
+}
+
 fn plan_table_stats(plan: &PhysicalPlan) -> Option<&Arc<TableSchema>> {
     match plan {
         PhysicalPlan::SeqScan { table, .. }
@@ -30789,6 +31051,14 @@ fn collect_scan_targets(
         | PhysicalPlan::IndexLookup { table, .. }
         | PhysicalPlan::IndexMultiLookup { table, .. }
         | PhysicalPlan::IndexInLookup { table, .. }
+        // The nearest probe has no residual. Its distance and tie
+        // columns are ordinary ORDER BY references, so unrelated payload
+        // columns can be pruned before we retain the visible winners.
+        | PhysicalPlan::SpatialScan {
+            table,
+            query_probe: SpatialProbe::Nearest { .. },
+            ..
+        }
         | PhysicalPlan::VectorIndexScan { table, .. }
         | PhysicalPlan::FilteredVectorTopK { table, .. }
         | PhysicalPlan::FulltextScan { table, .. } => push_if_new(out, table),

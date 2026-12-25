@@ -7516,3 +7516,37 @@ fn mixed_numeric_cte_frequency_accounts_for_multiple_spellings() {
     let sel = projected_cte_selectivity(&db, &rs.columns, &predicate, &schema, 5.0).unwrap();
     assert!(sel > 0.5 && sel <= 0.6, "{sel}");
 }
+
+#[test]
+fn spatial_knn_prunes_unreferenced_payload_but_keeps_order_inputs() {
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let engine = open_test_engine(dir.path());
+    engine.execute("CREATE TABLE places(id BIGINT PRIMARY KEY, payload TEXT, g POINT NOT NULL SRID 0, rank_key INT NOT NULL, SPATIAL KEY sp(g))").unwrap();
+    engine
+        .execute("INSERT INTO places SELECT n,'x',POINT(n,1),n FROM generate_series(1,1000) s(n)")
+        .unwrap();
+    engine.execute("ANALYZE TABLE places").unwrap();
+    let db = engine.db_for_tests();
+    for (projection, suffix, expected) in [
+        ("id", ",id", Some(vec![0, 2])),
+        ("payload", ",rank_key DESC", Some(vec![1, 2, 3])),
+        ("*", "", None),
+    ] {
+        let sql = format!("SELECT {projection} FROM places FORCE INDEX(sp) ORDER BY ST_Distance(g,POINT(1,1)){suffix} LIMIT 10");
+        let select = normalized_select(db, &sql);
+        let planned = plan_select(db, &select).unwrap();
+        let mut node = &planned.physical;
+        while let Some(child) = visit::plan_children(node).first().copied() {
+            node = child;
+        }
+        let PhysicalPlan::SpatialScan {
+            projected_columns,
+            query_probe: SpatialProbe::Nearest { .. },
+            ..
+        } = node
+        else {
+            panic!("missing nearest scan for {sql}: {node:?}")
+        };
+        assert_eq!(projected_columns.as_deref(), expected.as_ref(), "{sql}");
+    }
+}

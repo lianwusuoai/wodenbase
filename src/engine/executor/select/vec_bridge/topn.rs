@@ -490,6 +490,7 @@ pub(super) struct TopNBatchOperator<'a> {
     pub(super) offset: usize,
     pub(super) output: Option<std::vec::IntoIter<Batch>>,
     pub(super) reservation: Option<mem_budget::ScopedCharge>,
+    pub(super) spatial_knn: Option<(&'a Arc<Database>, TxnView, &'a PhysicalPlan, &'a [OrderBy])>,
     pub(super) exact_rand_index_top_one: Option<ExactRandIndexTopOne<'a>>,
 }
 
@@ -4518,6 +4519,41 @@ impl TopNBatchOperator<'_> {
             return Ok(());
         }
 
+        // Delay the speculative read until first pull. On rejection the
+        // untouched upstream still implements the ordinary SQL sort.
+        if let Some((db, txn, input, order)) = self.spatial_knn.take() {
+            if let Some(rows) = super::super::plan::ranked_rows(db, txn, input, order, self.k)? {
+                let mut rows = rows.as_slices().skip(self.offset);
+                let mut batches = Vec::new();
+                while rows.len() != 0 {
+                    crate::engine::cancel::check_cancelled()?;
+                    let n = rows.len().min(DEFAULT_BATCH_ROWS);
+                    let mut acc: Vec<_> = self
+                        .schema
+                        .fields()
+                        .iter()
+                        .map(|f| ColumnAccumulator::for_field(f, n))
+                        .collect();
+                    for values in rows.by_ref().take(n) {
+                        for (a, v) in acc.iter_mut().zip(values) {
+                            a.push(v);
+                        }
+                    }
+                    let columns = acc
+                        .into_iter()
+                        .map(ColumnAccumulator::finish_validated)
+                        .collect::<Result<Vec<_>, _>>()?;
+                    batches.push(
+                        Batch::with_row_count(self.schema.clone(), columns, n)
+                            .with_memory_charge(mem_budget::ScopedCharge::new(0))?,
+                    );
+                }
+                analyze_stats::add_vector_runtime(input, batches.len() as u64, 0, 1);
+                self.output = Some(batches.into_iter());
+                return Ok(());
+            }
+        }
+
         // Generic heaps reserve their actual growth internally. Keep only the
         // specialized single-row kernel and bounded producer queues here;
         // output reservations are transferred back from the heap on finish.
@@ -5251,6 +5287,15 @@ pub(super) fn try_build_vec_topn_input<'a>(
             output: None,
             reservation: None,
             exact_rand_index_top_one,
+            spatial_knn: (parallel_workers == 1
+                && matches!(
+                    input,
+                    PhysicalPlan::SpatialScan {
+                        query_probe: crate::planner::SpatialProbe::Nearest { .. },
+                        ..
+                    }
+                ))
+            .then_some((db, txn, input, order_by)),
         }),
         template,
     }))

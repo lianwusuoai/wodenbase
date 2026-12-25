@@ -3398,6 +3398,14 @@ pub(super) fn execute_plan_rows_inner(
                 read_plan_table_ids(db, txn, table, ids, filter, projection)
             }
         }
+        PhysicalPlan::NestedLoopJoin { .. } if spatial_join_inputs(plan).is_some() => {
+            let mut stream = open_spatial_join(db, txn, plan)?;
+            let mut rows = Vec::new();
+            while let Some(row) = stream.next()? {
+                push_materialized_plan_row_strict(&mut rows, row)?;
+            }
+            Ok(rows)
+        }
         PhysicalPlan::NestedLoopJoin {
             left,
             right,
@@ -4988,7 +4996,11 @@ fn execute_plan_stream_inner(
                 query_probe,
                 filter,
                 projected_columns.clone(),
+                None,
             )
+        }
+        PhysicalPlan::NestedLoopJoin { .. } if spatial_join_inputs(plan).is_some() => {
+            open_spatial_join(db, txn, plan)
         }
         PhysicalPlan::FulltextScan { .. } => fulltext_stream::open(db, txn, plan, rank),
         PhysicalPlan::GraphTableScan { .. } => Ok(Box::new(graph_source::open(db, txn, plan)?)),
@@ -5307,6 +5319,9 @@ fn execute_plan_stream_limited(
     max_rows: usize,
 ) -> Result<Box<dyn PlanStream>, QueryError> {
     match plan {
+        PhysicalPlan::NestedLoopJoin { .. } if spatial_join_inputs(plan).is_some() => {
+            open_spatial_join(db, txn, plan)
+        }
         PhysicalPlan::NestedLoopJoin {
             left,
             right,
@@ -6654,7 +6669,7 @@ fn record_nlj_outer_parallel_chunks(chunks: u64) {
     }
 }
 #[inline]
-fn record_inlj_per_row_execution() {
+pub(super) fn record_inlj_per_row_execution() {
     INLJ_PER_ROW_EXECUTIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 #[inline]

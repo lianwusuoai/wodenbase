@@ -37,6 +37,7 @@ use crate::storage::{Database, TxnView};
 use crate::types::{ColumnType, QueryError, Value};
 
 mod grace_join;
+mod spatial_join;
 pub(crate) use grace_join::*;
 mod sources;
 pub(super) use sources::*;
@@ -2535,7 +2536,11 @@ impl NativeVecCompiler {
             }
             PhysicalPlan::HashJoin { .. } => try_build_vec_hash_join_input(db, txn, plan)?,
             PhysicalPlan::NestedLoopJoin { .. } => {
-                try_build_vec_nested_loop_join_input(db, txn, plan)?
+                if let Some(inputs) = super::plan::spatial_join_inputs(plan) {
+                    spatial_join::build(db, txn, plan, inputs)?
+                } else {
+                    try_build_vec_nested_loop_join_input(db, txn, plan)?
+                }
             }
             PhysicalPlan::IndexNestedLoopJoin { .. } => try_build_inlj_batch_input(db, txn, plan)?,
             PhysicalPlan::Filter { .. } | PhysicalPlan::Apply { .. } => {
@@ -2570,9 +2575,9 @@ impl NativeVecCompiler {
             PhysicalPlan::GraphTableScan { .. } => try_build_graph_table_batch(db, txn, plan)?,
             PhysicalPlan::SystemScan { .. } => try_build_system_batch(db, plan)?,
             PhysicalPlan::IndexMerge { .. } => try_build_direct_index_merge_batch(db, txn, plan)?,
+            PhysicalPlan::SpatialScan { .. } => spatial_join::build_scan(db, txn, plan)?,
             PhysicalPlan::RrfFusion { .. }
             | PhysicalPlan::FulltextScan { .. }
-            | PhysicalPlan::SpatialScan { .. }
             | PhysicalPlan::VectorIndexScan { .. }
             | PhysicalPlan::FilteredVectorTopK { .. }
             | PhysicalPlan::VectorBruteScan { .. }
@@ -4598,6 +4603,9 @@ pub(super) fn scan_row_goal_pushdown_safe(plan: &PhysicalPlan) -> bool {
         | PhysicalPlan::Filter { input, .. }
         | PhysicalPlan::Exchange { input, .. } => scan_row_goal_pushdown_safe(input),
         PhysicalPlan::Apply { outer, .. } => scan_row_goal_pushdown_safe(outer),
+        PhysicalPlan::NestedLoopJoin { .. } if super::plan::spatial_join_inputs(plan).is_some() => {
+            true
+        }
         PhysicalPlan::IndexNestedLoopJoin { left, .. } => scan_row_goal_pushdown_safe(left),
         _ => false,
     }

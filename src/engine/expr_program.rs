@@ -9097,6 +9097,15 @@ impl FunctionKernel {
             }
             FunctionKernel::Spatial(spec) => {
                 if let [left, right] = args {
+                    if spec.canonical_id == "ST_DISTANCE" {
+                        let left = left.eval_ref(row, scratch)?;
+                        let right = right.eval_ref(row, scratch)?;
+                        return crate::engine::geo::sql::distance_refs(
+                            spec.sql_name,
+                            left.as_value(),
+                            right.as_value(),
+                        );
+                    }
                     if let Some(predicate) = spec.binary_predicate() {
                         let left = left.eval_ref(row, scratch)?;
                         let right = right.eval_ref(row, scratch)?;

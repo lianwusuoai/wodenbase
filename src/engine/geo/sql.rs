@@ -76,6 +76,28 @@ impl SpatialPredicate {
         })
     }
 
+    /// Borrow a geometry lane directly and reuse the validated driving
+    /// geometry. Keep the scalar predicate's argument order and NULL rules.
+    pub(crate) fn matches_candidate(
+        self,
+        name: &str,
+        candidate: &Geometry,
+        outer: &Geometry,
+        column_first: bool,
+    ) -> Result<bool, QueryError> {
+        validate_geometry_srs(candidate, name)?;
+        let (a, b) = if column_first {
+            (candidate, outer)
+        } else {
+            (outer, candidate)
+        };
+        let result = match self {
+            Self::Mbr(op) => mbr_pred_decoded(name, a, b, op),
+            Self::Topology(op) => st_pred_decoded(name, a, b, op),
+        }?;
+        Ok(matches!(result, Value::Int(1)))
+    }
+
     /// Arguments have already been evaluated once, in source order. Borrowing
     /// their immutable bytes avoids copying geometry payloads before decoding.
     pub(crate) fn eval(self, name: &str, left: &Value, right: &Value) -> Result<Value, QueryError> {
@@ -1446,8 +1468,38 @@ fn st_length(name: &str, values: &[Value]) -> Result<Value, QueryError> {
 
 fn st_distance(name: &str, values: &[Value]) -> Result<Value, QueryError> {
     check_range(name, values, 2, 3)?;
-    let a = geom_value(&values[0], name)?;
-    let b = geom_value(&values[1], name)?;
+    distance_impl(name, &values[0], &values[1], values.get(2))
+}
+
+pub(crate) fn distance_refs(name: &str, left: &Value, right: &Value) -> Result<Value, QueryError> {
+    if matches!(left, Value::Null) || matches!(right, Value::Null) {
+        return Ok(Value::Null);
+    }
+    std::panic::catch_unwind(|| distance_impl(name, left, right, None))
+        .map_err(|_| super::invalid_gis_data(name))?
+}
+
+/// Both operands have already been checked against the same fixed planar
+/// SRS. Share the scalar distance algorithm, empty semantics and cancellation.
+pub(crate) fn planar_point_distance(geom: &Geom, point: Coord) -> Result<Option<f64>, QueryError> {
+    std::panic::catch_unwind(|| {
+        algo::distance_checked(
+            geom,
+            &Geom::Point(point),
+            crate::engine::cancel::check_cancelled,
+        )
+    })
+    .map_err(|_| super::invalid_gis_data("ST_DISTANCE"))?
+}
+
+fn distance_impl(
+    name: &str,
+    left: &Value,
+    right: &Value,
+    unit: Option<&Value>,
+) -> Result<Value, QueryError> {
+    let a = geom_value(left, name)?;
+    let b = geom_value(right, name)?;
     if a.srid != b.srid {
         return Err(srid_mismatch(name, a.srid, b.srid));
     }
@@ -1458,7 +1510,7 @@ fn st_distance(name: &str, values: &[Value]) -> Result<Value, QueryError> {
     let Some(distance) = distance else {
         return Ok(Value::Null);
     };
-    let scale = measurement_unit_scale(name, srs, values.get(2))?;
+    let scale = measurement_unit_scale(name, srs, unit)?;
     Ok(Value::Double(distance * scale))
 }
 
@@ -2028,6 +2080,15 @@ fn mbr_pred(name: &str, values: &[Value], op: MbrOp) -> Result<Value, QueryError
 
 fn mbr_pred_refs(name: &str, left: &Value, right: &Value, op: MbrOp) -> Result<Value, QueryError> {
     let (a, b) = (geom_value(left, name)?, geom_value(right, name)?);
+    mbr_pred_decoded(name, &a, &b, op)
+}
+
+fn mbr_pred_decoded(
+    name: &str,
+    a: &Geometry,
+    b: &Geometry,
+    op: MbrOp,
+) -> Result<Value, QueryError> {
     if a.srid != b.srid {
         return Err(srid_mismatch(name, a.srid, b.srid));
     }
@@ -2035,7 +2096,7 @@ fn mbr_pred_refs(name: &str, left: &Value, right: &Value, op: MbrOp) -> Result<V
         return Ok(Value::Null);
     }
     if !matches!(a.geom, Geom::Point(_)) || !matches!(b.geom, Geom::Point(_)) {
-        require_planar(name, &a)?;
+        require_planar(name, a)?;
     }
     Ok(mbr_predicate(op, &a.geom, &b.geom)
         .map(|t| Value::Int(t as i64))
@@ -2088,6 +2149,10 @@ pub(crate) fn check_point_probe(
 
 fn st_pred_refs(name: &str, left: &Value, right: &Value, op: StOp) -> Result<Value, QueryError> {
     let (a, b) = (geom_value(left, name)?, geom_value(right, name)?);
+    st_pred_decoded(name, &a, &b, op)
+}
+
+fn st_pred_decoded(name: &str, a: &Geometry, b: &Geometry, op: StOp) -> Result<Value, QueryError> {
     if a.srid != b.srid {
         return Err(srid_mismatch(name, a.srid, b.srid));
     }
@@ -2099,7 +2164,7 @@ fn st_pred_refs(name: &str, left: &Value, right: &Value, op: StOp) -> Result<Val
     if left_dimension.is_some_and(|dimension| dimension > 0)
         || right_dimension.is_some_and(|dimension| dimension > 0)
     {
-        require_planar(name, &a)?;
+        require_planar(name, a)?;
     }
     let result = std::panic::catch_unwind(|| st_predicate(op, &a.geom, &b.geom))
         .map_err(|_| super::invalid_gis_data(name))?;

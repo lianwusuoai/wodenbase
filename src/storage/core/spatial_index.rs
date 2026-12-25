@@ -239,7 +239,7 @@ impl SpatialCandidates {
         ScopedCharge::for_budget(current_budget().filter(|budget| !budget.tracks_process()))
     }
 
-    pub(super) fn empty() -> Result<Self, QueryError> {
+    pub(crate) fn empty() -> Result<Self, QueryError> {
         use crate::engine::executor::mem_budget::{
             ControlledMemoryCategory, ControlledMemoryCharge,
         };
@@ -320,6 +320,22 @@ impl SpatialCursor {
             other => other,
         }
     }
+    fn read_node(&self, id: u64, level: u16) -> Result<Node, QueryError> {
+        if id == 0 || id >= self.next_page {
+            return Err(corrupt("invalid cursor child id"));
+        }
+        let node = self.pool.with_raw_page(
+            PageKey {
+                file: self.file_key.clone(),
+                page_id: id,
+            },
+            Node::decode,
+        )?;
+        if node.level != level {
+            return Err(corrupt("invalid cursor child level"));
+        }
+        Ok(node)
+    }
     fn next_inner(&mut self) -> Result<Option<RowId>, QueryError> {
         loop {
             if let Some(item) = self.leaf.next() {
@@ -329,19 +345,7 @@ impl SpatialCursor {
             let Some((id, level)) = self.stack.pop() else {
                 return Ok(None);
             };
-            if id == 0 || id >= self.next_page {
-                return Err(corrupt("invalid cursor child id"));
-            }
-            let node = self.pool.with_raw_page(
-                PageKey {
-                    file: self.file_key.clone(),
-                    page_id: id,
-                },
-                Node::decode,
-            )?;
-            if node.level != level {
-                return Err(corrupt("invalid cursor child level"));
-            }
+            let node = self.read_node(id, level)?;
             if level == 0 {
                 self.leaf = node
                     .items
@@ -361,6 +365,9 @@ impl SpatialCursor {
         }
     }
 }
+
+mod knn;
+pub(crate) use knn::SpatialKnnCursor;
 
 #[derive(Debug)]
 struct RowLocation {
@@ -1664,6 +1671,49 @@ fn enlargement(a: Mbr, b: Mbr) -> f64 {
         v
     }
 }
+/// After choosing two seeds, at most CAPACITY - 1 candidates remain.
+/// Scores are aligned with the remaining items in their original order.
+struct SplitGroup {
+    items: Vec<Item>,
+    cover: Mbr,
+    growth: [f64; CAPACITY],
+}
+
+impl SplitGroup {
+    fn new(seed: Item, remaining: &[Item]) -> Self {
+        let mut group = Self {
+            items: vec![seed],
+            cover: seed.mbr,
+            growth: [0.0; CAPACITY],
+        };
+        group.rescore(remaining);
+        group
+    }
+
+    fn rescore(&mut self, remaining: &[Item]) {
+        for (score, item) in self.growth.iter_mut().zip(remaining) {
+            *score = enlargement(self.cover, item.mbr);
+        }
+    }
+
+    fn remove_candidate(&mut self, slot: usize, remaining: &[Item], assigned: Option<Item>) {
+        if let Some(item) = assigned {
+            self.items.push(item);
+            let expanded = self.cover.union(&item.mbr);
+            if !self.cover.equals(&expanded) {
+                self.cover = expanded;
+                self.rescore(remaining);
+                return;
+            }
+        }
+        // The cover did not expand. Preserve the scores and tie order
+        // without recomputing a union for every remaining entry.
+        self.growth.copy_within(slot + 1..remaining.len() + 1, slot);
+    }
+}
+
+/// Keep the split scratch space out of recursive insertion frames.
+#[inline(never)]
 fn split(mut items: Vec<Item>) -> (Vec<Item>, Vec<Item>) {
     if items.iter().all(|item| item.mbr.equals(&items[0].mbr)) {
         items.sort_unstable_by_key(|item| item.pointer);
@@ -1685,42 +1735,34 @@ fn split(mut items: Vec<Item>) -> (Vec<Item>, Vec<Item>) {
     }
     let second = items.remove(seeds.1);
     let first = items.remove(seeds.0);
-    let mut a = vec![first];
-    let mut b = vec![second];
-    let mut ac = first.mbr;
-    let mut bc = second.mbr;
+    let mut a = SplitGroup::new(first, &items);
+    let mut b = SplitGroup::new(second, &items);
     while !items.is_empty() {
-        if a.len() + items.len() == MIN_FILL {
-            a.extend(items);
+        if a.items.len() + items.len() == MIN_FILL {
+            a.items.extend(items);
             break;
         }
-        if b.len() + items.len() == MIN_FILL {
-            b.extend(items);
+        if b.items.len() + items.len() == MIN_FILL {
+            b.items.extend(items);
             break;
         }
-        let i = items
+        let (i, _) = a.growth[..items.len()]
             .iter()
+            .zip(&b.growth)
+            .map(|(x, y)| (x - y).abs())
             .enumerate()
-            .max_by(|(_, x), (_, y)| {
-                let d = |e: &Item| (enlargement(ac, e.mbr) - enlargement(bc, e.mbr)).abs();
-                d(x).total_cmp(&d(y))
-            })
-            .map(|(i, _)| i)
+            .max_by(|(_, x), (_, y)| x.total_cmp(y))
             .unwrap();
         let e = items.remove(i);
-        let order = enlargement(ac, e.mbr)
-            .total_cmp(&enlargement(bc, e.mbr))
-            .then_with(|| ac.area().total_cmp(&bc.area()))
-            .then_with(|| a.len().cmp(&b.len()));
-        if order.is_le() {
-            ac = ac.union(&e.mbr);
-            a.push(e);
-        } else {
-            bc = bc.union(&e.mbr);
-            b.push(e);
-        }
+        let take_left = a.growth[i]
+            .total_cmp(&b.growth[i])
+            .then_with(|| a.cover.area().total_cmp(&b.cover.area()))
+            .then_with(|| a.items.len().cmp(&b.items.len()))
+            .is_le();
+        a.remove_candidate(i, &items, take_left.then_some(e));
+        b.remove_candidate(i, &items, (!take_left).then_some(e));
     }
-    (a, b)
+    (a.items, b.items)
 }
 
 // The inverse is linked into the user's WAL chain BEFORE publishing redo-only
@@ -1959,6 +2001,41 @@ mod tests {
             },
         }
     }
+    #[test]
+    fn spatial_split_growth_matches_recomputation_after_every_assignment() {
+        let mut remaining = (0..=CAPACITY)
+            .map(|i| {
+                let key = entry(i as u32, WalIndexOpKind::Insert).key;
+                Item {
+                    mbr: decode_key(&key).unwrap(),
+                    pointer: i as u64,
+                }
+            })
+            .collect::<Vec<_>>();
+        let mut a = SplitGroup::new(remaining.pop().unwrap(), &remaining);
+        let mut b = SplitGroup::new(remaining.pop().unwrap(), &remaining);
+        while !remaining.is_empty() {
+            let cover = |g: &SplitGroup| {
+                g.items
+                    .iter()
+                    .map(|e| e.mbr)
+                    .reduce(|x, y| x.union(&y))
+                    .unwrap()
+            };
+            let ac = cover(&a);
+            let bc = cover(&b);
+            for (i, e) in remaining.iter().enumerate() {
+                assert_eq!(a.growth[i], enlargement(ac, e.mbr));
+                assert_eq!(b.growth[i], enlargement(bc, e.mbr));
+            }
+            let slot = (a.items.len() * 97 + 53) % remaining.len();
+            let item = remaining.remove(slot);
+            let left = remaining.len().is_multiple_of(2);
+            a.remove_candidate(slot, &remaining, left.then_some(item));
+            b.remove_candidate(slot, &remaining, (!left).then_some(item));
+        }
+    }
+
     #[test]
     fn spatial_regression_failed_locator_scan_does_not_hide_rows() {
         let dir = directory();
