@@ -4119,9 +4119,8 @@ fn infer_expr_type_checked(expr: &Expr, context: &TypeContext<'_>) -> ExprType {
                     fixed_integer_result(IntegerWidth::Big, true, false)
                 }
                 "COUNT" => aggregate_result_type(name, argument, context),
-                "SUM" | "AVG" | "MIN" | "MAX" | "JSON_ARRAYAGG" | "JSON_OBJECTAGG" => {
-                    aggregate_result_type(normalized.as_str(), argument, context)
-                }
+                "SUM" | "AVG" | "MIN" | "MAX" | "JSON_ARRAYAGG" | "JSON_OBJECTAGG"
+                | "ST_COLLECT" => aggregate_result_type(normalized.as_str(), argument, context),
                 "LAG" | "LEAD" | "FIRST_VALUE" | "LAST_VALUE" | "NTH_VALUE" => {
                     let mut result = argument.unwrap_or_else(|| ExprType::new(Unknown, true));
                     if matches!(normalized.as_str(), "LAG" | "LEAD") {

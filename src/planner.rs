@@ -12488,15 +12488,18 @@ fn find_spatial_index_for_column<'a>(
     })
 }
 
-/// Detect a spatial-index-driving predicate in `expr`'s top-level conjuncts:
-/// `pred(col, const)` / `pred(const, col)` where `col` carries a SPATIAL index
-/// and the other operand is a constant geometry. Returns the index and the
-/// constant geometry's MBR (the R-tree search window).
+/// Compare independently valid windows. Intersecting the windows is unsafe:
+/// a single large object may touch two disjoint windows.
 fn find_spatial_index_scan<'a>(
+    db: &Database,
     table: &'a TableSchema,
     expr: &Expr,
     hints: &ScanHints<'_>,
-) -> Option<(&'a IndexSchema, SpatialProbe)> {
+    storage_ids: Option<&[u64]>,
+) -> Option<(&'a IndexSchema, SpatialProbe, f64)> {
+    let mut best = None;
+    let mut best_fraction = f64::INFINITY;
+    let mut sample_budget = 16usize;
     for conj in expr_conjuncts(expr) {
         let Expr::Function { name, args, .. } = conj else {
             continue;
@@ -12529,78 +12532,88 @@ fn find_spatial_index_scan<'a>(
             if expr_has_column_ref(&args[const_i]) {
                 continue;
             }
-            // A prepared parameter must remain an execution-time probe even
-            // when the first execution already has a bound value. Baking that
-            // first value into the cached physical plan makes later COM_STMT
-            // executions probe the wrong MBR and also lets parameter values
-            // change physical-plan state.
-            if expr_has_placeholder(&args[const_i]) || !expr_is_deterministic(&args[const_i]) {
-                return Some((
-                    index,
-                    SpatialProbe::Parameter {
-                        expr: args[const_i].clone(),
-                        function: name.to_ascii_uppercase(),
-                        column_first: col_i == 0,
-                    },
-                ));
+            let operand = &args[const_i];
+            // A per-row volatile expression cannot be used as a scan key.
+            let deterministic = expr_is_deterministic(operand);
+            if !deterministic && !matches!(operand, Expr::UserVariable(_)) {
+                return best;
             }
-            // Fold the constant geometry operand and take its MBR as the
-            // search window. `&[]` is safe — we just confirmed no column ref.
-            let Ok(crate::types::Value::Geometry(bytes)) =
-                crate::engine::expr::eval_expr_legacy(&args[const_i], table, &[])
-            else {
-                return Some((
-                    index,
-                    SpatialProbe::Parameter {
-                        expr: args[const_i].clone(),
-                        function: name.to_ascii_uppercase(),
-                        column_first: col_i == 0,
-                    },
-                ));
+            let function = name.to_ascii_uppercase();
+            let column_first = col_i == 0;
+            // Do not move runtime diagnostics or cache bound values. Only
+            // compare consecutive safe, constant windows before a dynamic one.
+            let dynamic = || SpatialProbe::Parameter {
+                expr: operand.clone(),
+                function: function.clone(),
+                column_first,
             };
-            let geometry = crate::engine::geo::read_geometry(&bytes).ok()?;
-            if geometry
-                .geom
-                .dimension()
-                .is_some_and(|dimension| dimension > 0)
-                && crate::engine::geo::srs::find(geometry.srid)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|srs| srs.kind == crate::engine::geo::srs::SrsKind::Geographic)
-            {
-                // Keep validation at execution even if a planar envelope would
-                // produce no candidates and hide the unsupported-SRS error.
-                return Some((
-                    index,
-                    SpatialProbe::Parameter {
-                        expr: args[const_i].clone(),
-                        function: name.to_ascii_uppercase(),
-                        column_first: col_i == 0,
-                    },
-                ));
+            let constant = || {
+                if expr_has_placeholder(operand) || !deterministic {
+                    return None;
+                }
+                let value = crate::engine::expr::eval_expr_legacy(operand, table, &[]).ok()?;
+                let geometry = crate::engine::geo::sql::geom_value(&value, &function).ok()?;
+                if !matches!(column.data_type,DataTypeKind::Geometry{srid:Some(id),..} if id==geometry.srid)
+                {
+                    return None;
+                }
+                if !matches!(geometry.geom, crate::engine::geo::types::Geom::Point(_))
+                    && crate::engine::geo::srs::find(geometry.srid).ok()??.kind
+                        == crate::engine::geo::srs::SrsKind::Geographic
+                {
+                    return None;
+                }
+                Some((geometry.geom.mbr()?, geometry.srid))
+            };
+            let Some((m, srid)) = constant() else {
+                return best.or_else(|| Some((index, dynamic(), 0.3)));
+            };
+            let ids;
+            let leaves = if let Some(ids) = storage_ids {
+                ids
+            } else if table.is_partitioned() {
+                ids = table.storage_ids();
+                ids.as_slice()
+            } else {
+                std::slice::from_ref(&table.id)
+            };
+            let mut weighted = 0.0;
+            let mut weight = 0.0;
+            let samples = leaves.len().min(4).min(sample_budget);
+            for i in 0..samples {
+                let id = leaves[i * leaves.len() / samples];
+                let rows = table
+                    .stats
+                    .partition_stats
+                    .get(&id)
+                    .map_or(1., |s| s.row_count.max(1) as f64);
+                weighted += rows
+                    * db.spatial_estimate_fraction(id, &index.name, m)
+                        .unwrap_or(0.3);
+                weight += rows;
             }
-            if let Some(m) = geometry.geom.mbr() {
-                return Some((
+            sample_budget -= samples;
+            let fraction = if weight > 0. { weighted / weight } else { 0.3 };
+            if fraction < best_fraction {
+                best_fraction = fraction;
+                best = Some((
                     index,
                     SpatialProbe::Constant {
                         mbr: [m.minx, m.miny, m.maxx, m.maxy],
-                        srid: crate::engine::geo::read_geometry(&bytes).ok()?.srid,
-                        function: name.to_ascii_uppercase(),
-                        column_first: col_i == 0,
+                        srid,
+                        function,
+                        column_first,
                     },
+                    fraction,
                 ));
             }
-            return Some((
-                index,
-                SpatialProbe::Parameter {
-                    expr: args[const_i].clone(),
-                    function: name.to_ascii_uppercase(),
-                    column_first: col_i == 0,
-                },
-            ));
+            if sample_budget == 0 {
+                return best;
+            }
+            break;
         }
     }
-    None
+    best
 }
 
 /// Enumerate every public vector index over `column` whose persisted distance
@@ -14954,19 +14967,18 @@ fn choose_scan_checked(
     // column with a constant query geometry is driven by the R-tree. The
     // residual `filter` is the full WHERE — re-checked per candidate row so
     // the R-tree's MBR superset is filtered down to the exact answer.
-    if let Some((sp_index, query_probe)) =
-        find_spatial_index_scan(&table.schema, expr, hints).filter(|_| !exact_unique_lookup)
+    if let Some((sp_index, query_probe, fraction)) = (!exact_unique_lookup)
+        .then(|| {
+            find_spatial_index_scan(
+                db,
+                &table.schema,
+                expr,
+                hints,
+                static_storage_ids.as_deref(),
+            )
+        })
+        .flatten()
     {
-        let fraction = match &query_probe {
-            SpatialProbe::Constant { mbr, .. } if !table.schema.is_partitioned() => db
-                .spatial_estimate_fraction(
-                    table.schema.id,
-                    &sp_index.name,
-                    crate::engine::geo::Mbr::new(mbr[0], mbr[1], mbr[2], mbr[3]),
-                )
-                .unwrap_or(0.3),
-            _ => 0.3,
-        };
         let candidates = (total_rows * fraction).clamp(1.0, total_rows.max(1.0));
         // R-tree candidates still pay MVCC heap reads and the complete
         // predicate. A LIMIT bounds qualifying output, not candidate visits.
@@ -14976,7 +14988,10 @@ fn choose_scan_checked(
             .row_goal
             .map_or(output_rows, |goal| output_rows.min(goal as f64));
         let mut cost = operator_cost::index_lookup(&ctx, 2.0, access_rows, table_pages, row_width);
-        let residual_cpu = qual_cpu * access_rows;
+        // In addition to heap decode, each hit pays a visibility-set lookup
+        // and conversion from a stored row into the residual evaluator.
+        let residual_cpu =
+            (qual_cpu + crate::engine::cbo::cbo_consts().cpu_tuple_cost()) * access_rows;
         cost.total += residual_cpu;
         cost.cpu_units += residual_cpu;
         // Spatial navigation is serial, whereas a winning heap scan can

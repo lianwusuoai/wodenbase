@@ -19,6 +19,7 @@ fn query_error(error: wodenbase_geo::Error) -> QueryError {
         ErrorKind::InvalidGisData => ER_GIS_INVALID_DATA,
         ErrorKind::InvalidGeoJson => ER_INVALID_GEOJSON_UNSPECIFIED,
         ErrorKind::GeoJsonCrsNotTopLevel => ER_INVALID_GEOJSON_CRS_NOT_TOP_LEVEL,
+        ErrorKind::GeoJsonWrongType => ER_INVALID_GEOJSON_WRONG_TYPE,
         ErrorKind::GeoJsonMissingMember => ER_INVALID_GEOJSON_MISSING_MEMBER,
         ErrorKind::DimensionUnsupported => ER_DIMENSION_UNSUPPORTED,
     };
@@ -118,7 +119,7 @@ pub(super) fn validate_shape(geom: &types::Geom) -> Result<(), QueryError> {
     wodenbase_geo::validate_shape(geom).map_err(query_error)
 }
 
-/// MySQL error 3617: SRID mismatch between two geometry arguments.
+/// MySQL error 3033: SRID mismatch between two geometry arguments.
 pub(crate) fn srid_mismatch(func: &str, a: u32, b: u32) -> QueryError {
     geo_err(
         crate::error::catalog::ER_GIS_DIFFERENT_SRIDS,
@@ -146,12 +147,11 @@ pub(crate) fn normalize_internal(bytes: &[u8]) -> Result<Vec<u8>, QueryError> {
 /// (POINT/POLYGON/…) and `None` for the permissive base GEOMETRY;
 /// `required_srid` is `Some(srid)` when the column declares `SRID n`.
 pub(crate) fn validate_internal_constraints(
-    internal: &[u8],
+    g: &types::Geometry,
     allowed_type_code: Option<u32>,
     required_srid: Option<u32>,
 ) -> Result<(), QueryError> {
-    let g = read_geometry(internal)?;
-    sql::validate_geometry_srs(&g, "geometry column")?;
+    sql::validate_geometry_srs(g, "geometry column")?;
     if let Some(code) = allowed_type_code {
         if g.geom.type_code() != code
             && !(code == types::WKB_GEOMETRYCOLLECTION
@@ -202,10 +202,12 @@ pub(crate) fn to_text(internal: &[u8]) -> String {
     }
 }
 
-/// Minimum bounding rectangle of an internal geometry, `None` if empty or
-/// undecodable. Used by the R-tree spatial index.
-pub(crate) fn mbr_of(internal: &[u8]) -> Option<Mbr> {
-    read_geometry(internal).ok().and_then(|g| g.geom.mbr())
+/// Only a valid empty geometry lacks an extent. A decode failure must
+/// abort maintenance instead of silently installing the empty sentinel.
+pub(crate) fn mbr_of(internal: &[u8]) -> Result<Option<Mbr>, QueryError> {
+    let geometry = read_geometry(internal)?;
+    sql::validate_geometry_srs(&geometry, "spatial index")?;
+    Ok(geometry.geom.mbr())
 }
 
 /// Total ordering for `ORDER BY` / `DISTINCT` / `GROUP BY` on geometry

@@ -36,7 +36,7 @@ Result:
 ## Notes
 
 - See [spatial inputs and diagnostics](README.md#spatial-inputs-and-diagnostics) for encoding, SRID, empty-geometry, and geometry-type rules.
-- Supports Cartesian SRID 0 interpreted as longitude/latitude degrees and geographic SRS axis order; projected SRSs are rejected. The default radius is 6370986 meters for both cases, not an ellipsoidal distance calculation. A nonpositive radius returns 3706.
+- Supports Cartesian SRID 0 interpreted as longitude/latitude degrees and geographic SRS axis order; projected SRSs are rejected. The default radius is 6370986 meters for both cases, not an ellipsoidal distance calculation. A nonpositive radius returns 3706. For SRID 0, longitude outside (−180, 180] raises 3616 and latitude outside [−90, 90] raises 3617.
 
 ## Related Functions
 

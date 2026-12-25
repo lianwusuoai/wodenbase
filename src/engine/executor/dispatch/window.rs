@@ -3836,6 +3836,58 @@ fn evaluate_window_per_partition_inner(
         } else {
             compute_frame_ranges(partition, effective_frame, order_by, columns, rows)?
         };
+        if upper == "ST_COLLECT" {
+            use crate::engine::executor::mem_budget::ScopedCharge;
+            use crate::engine::executor::select::aggregate::{Accumulator, SpatialCollectAcc};
+            let [arg] = args.as_slice() else {
+                return Err(crate::error::catalog::ER_WRONG_ARGUMENTS
+                    .error("ST_Collect requires one argument"));
+            };
+            let mut input_charge = ScopedCharge::new(0);
+            input_charge
+                .add_non_spillable(partition.len().saturating_mul(std::mem::size_of::<Value>()))?;
+            let mut vals = Vec::with_capacity(partition.len());
+            for &i in partition {
+                if vals.len() % 256 == 0 {
+                    crate::engine::cancel::check_cancelled()?;
+                }
+                let value = eval_expr_against_columns(arg, columns, &rows[i])?;
+                input_charge.add_non_spillable(value.allocated_bytes())?;
+                vals.push(value);
+            }
+            let distinct = spec.modifier == Some(crate::parser::WindowModifier::Distinct);
+            let mut previous: Option<(usize, usize, usize)> = None;
+            for (pos, &row_idx) in partition.iter().enumerate() {
+                crate::engine::cancel::check_cancelled()?;
+                let range = frame_ranges[pos];
+                if let Some((start, end, index)) = previous {
+                    if start == range.start && end == range.end {
+                        value_payload_charge.add_non_spillable(result[index].allocated_bytes())?;
+                        result[row_idx] = result[index].clone();
+                        continue;
+                    }
+                }
+                let mut scratch = ScopedCharge::new(0);
+                let mut acc = Box::new(SpatialCollectAcc::new(distinct));
+                for i in range.start..=range.end {
+                    if i % 256 == 0 {
+                        crate::engine::cancel::check_cancelled()?;
+                    }
+                    if !frame_position_excluded(&range, i) {
+                        let before = acc.heap_bytes();
+                        acc.update_ref(&vals[i])?;
+                        scratch.add_non_spillable(acc.heap_bytes().saturating_sub(before))?;
+                    }
+                }
+                let value = acc.finalize()?;
+                value_payload_charge.add_non_spillable(value.allocated_bytes())?;
+                result[row_idx] = value;
+                if matches!(range.exclusion, WindowFrameExclusion::NoOthers) {
+                    previous = Some((range.start, range.end, row_idx));
+                }
+            }
+            continue;
+        }
         if spec.modifier.is_some() || cached {
             let input = PartitionInput {
                 partition,

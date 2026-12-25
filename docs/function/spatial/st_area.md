@@ -18,7 +18,7 @@ ST_AREA(geometry)
 
 ## Return Value
 
-Returns a DOUBLE planar area in squared coordinate units, or SQL NULL for SQL NULL input. Geographic SRS area is unsupported and returns an explicit error.
+Returns a DOUBLE planar area in squared coordinate units, or SQL NULL for SQL NULL input. Other planar geometry types, including collections, raise error 3516. Geographic SRS area is unsupported and returns an explicit error.
 
 ## Examples
 

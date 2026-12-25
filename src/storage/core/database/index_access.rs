@@ -384,22 +384,49 @@ impl Database {
         index: &IndexSchema,
         query: crate::engine::geo::Mbr,
         txn: TxnView,
-    ) -> Result<Vec<RowId>, QueryError> {
+    ) -> Result<SpatialCandidates, QueryError> {
+        let mut rows = SpatialCandidates::empty()?;
+        self.append_spatial_repairs(table, index, query, txn, &mut rows)?;
+        Ok(rows)
+    }
+
+    /// Spatial entries are candidates, not an MVCC result. Keep captured
+    /// rows even if their writer rolls back after the snapshot: the physical
+    /// probe may have missed its restored key. Heap visibility and the exact
+    /// spatial SQL predicate remain authoritative for every returned row.
+    fn append_spatial_repairs(
+        &self,
+        table: &TableSchema,
+        index: &IndexSchema,
+        query: crate::engine::geo::Mbr,
+        txn: TxnView,
+        rows: &mut SpatialCandidates,
+    ) -> Result<(), QueryError> {
+        // The visitors hold registry read guards. Admission may reject
+        // the query here, but may not reenter storage for reclamation.
+        let _admission = crate::engine::executor::mem_budget::StorageLatchAdmissionScope::enter();
+        let previous_len = rows.len();
         let key_matches =
             |key: &IndexKey| decode_mbr_key(key).is_some_and(|mbr| mbr.intersects(&query));
-        let candidates =
-            self.index_repair_state
-                .candidates(table.id, &index.name, None, None, key_matches);
-        let mut rows = Self::spatial_repair_row_ids(candidates);
+        self.index_repair_state
+            .visit_retired_rows(table.id, &index.name, key_matches, |row| {
+                rows.extend_checked([row])
+            })?;
         if txn.historical {
-            rows.extend(
-                self.temporal_history
-                    .history_index_entries(txn, table.id, &index.name, key_matches)
-                    .into_iter()
-                    .map(|(_, row)| row),
-            );
+            self.record_temporal_history_index_hit();
+            self.temporal_history.visit_history_entries(
+                txn,
+                table.id,
+                &index.name,
+                key_matches,
+                |_, row| rows.extend_checked([row]),
+            )?;
         }
-        Ok(rows)
+        if rows.len() != previous_len {
+            rows.sort_unstable();
+            rows.dedup();
+        }
+        Ok(())
     }
 
     /// Merge a post-probe retirement snapshot without pinning directory
@@ -423,7 +450,7 @@ impl Database {
         // A post-probe snapshot captures every retirement that could have
         // hidden an old physical key. Retry if rollback removed a repair in
         // between; purge cannot discard history required by this read view.
-        let (mut ids, candidates) = self.retry_if_rollback_overlapped(table, index, || {
+        self.retry_if_rollback_overlapped(table, index, || {
             #[cfg(test)]
             if let Some(hook) =
                 crate::storage::txn::index_repair_cleanup_test_hook::BEFORE_SPATIAL_PROBE
@@ -431,17 +458,14 @@ impl Database {
             {
                 hook();
             }
-            let ids = self.spatial_search(table.id, &index.name, query)?;
+            let mut ids = self.spatial_search(table.id, &index.name, query)?;
             #[cfg(test)]
             if let Some(hook) = crate::storage::txn::index_repair_cleanup_test_hook::AFTER_SPATIAL_PROBE
                 .with(|hook| hook.borrow_mut().take())
             {
                 hook();
             }
-            let candidates = self.index_repair_state.candidates(
-                table.id, &index.name, None, None,
-                |key| decode_mbr_key(key).is_some_and(|mbr| mbr.intersects(&query)),
-            );
+            self.append_spatial_repairs(table, index, query, txn, &mut ids)?;
             #[cfg(test)]
             if let Some(hook) =
                 crate::storage::txn::index_repair_cleanup_test_hook::AFTER_SPATIAL_SNAPSHOT
@@ -449,26 +473,8 @@ impl Database {
             {
                 hook();
             }
-            Ok((ids, candidates))
-        })?;
-        let previous_len = ids.len();
-        ids.extend_checked(Self::spatial_repair_row_ids(candidates))?;
-        if txn.historical {
-            self.record_temporal_history_index_hit();
-            ids.extend_checked(
-                self.temporal_history
-                    .history_index_entries(txn, table.id, &index.name, |key| {
-                        decode_mbr_key(key).is_some_and(|mbr| mbr.intersects(&query))
-                    })
-                    .into_iter()
-                    .map(|(_, row)| row),
-            )?;
-        }
-        if ids.len() != previous_len {
-            ids.sort_unstable();
-            ids.dedup();
-        }
-        Ok(ids)
+            Ok(ids)
+        })
     }
 
     /// Whether any pending index-visibility-repair entries exist that
@@ -597,25 +603,6 @@ impl Database {
             .txns_read()?
             .slot(writer)
             .map(|slot| (slot.status, slot.commit_scn)))
-    }
-
-    /// Spatial entries are candidates, not an MVCC result. Keep captured
-    /// rows even if their writer rolls back after the snapshot: the physical
-    /// probe may have missed its restored key. Heap visibility and the exact
-    /// spatial SQL predicate remain authoritative for every returned row.
-    fn spatial_repair_row_ids(
-        candidates: Vec<crate::storage::txn::IndexRepairCandidate>,
-    ) -> Vec<RowId> {
-        let mut rows: Vec<_> = candidates
-            .into_iter()
-            .map(|candidate| candidate.row_id)
-            .collect();
-        rows.sort_unstable();
-        rows.dedup();
-        if rows.capacity() > rows.len().saturating_mul(2) {
-            rows.shrink_to_fit();
-        }
-        rows
     }
 
     /// Keep the repair candidates whose retired keys `txn` must still see.

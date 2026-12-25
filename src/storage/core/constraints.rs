@@ -3666,14 +3666,14 @@ fn coerce_value_with_unsigned(
         }
         DataTypeKind::Geometry { subtype, srid } => {
             // Binary SQL literals and prepared parameters carry MySQL's SRID + WKB format.
-            let bytes = match value {
-                Value::Geometry(b) => crate::engine::geo::normalize_internal(&b)?,
+            let geometry = match value {
+                Value::Geometry(b) => crate::engine::geo::read_geometry(&b)?,
                 value @ (Value::String(_) | Value::SmallString(_)) => {
                     let bytes = crate::engine::geo::geometry_input_bytes(&value, "geometry assignment")?;
-                    crate::engine::geo::normalize_internal(&bytes).map_err(|err|
+                    crate::engine::geo::read_geometry(&bytes).map_err(|err|
                         error(crate::error::catalog::ER_CANT_CREATE_GEOMETRY_OBJECT, err.message()))?
                 }
-                Value::Bytes(b) => crate::engine::geo::normalize_internal(&b).map_err(|err| error(crate::error::catalog::ER_CANT_CREATE_GEOMETRY_OBJECT,
+                Value::Bytes(b) => crate::engine::geo::read_geometry(&b).map_err(|err| error(crate::error::catalog::ER_CANT_CREATE_GEOMETRY_OBJECT,
                     format!("Cannot get geometry object from data you send to the GEOMETRY field: {}", err.message())))?,
                 _ => {
                     return Err(error(
@@ -3683,11 +3683,11 @@ fn coerce_value_with_unsigned(
                 }
             };
             crate::engine::geo::validate_internal_constraints(
-                &bytes,
+                &geometry,
                 subtype.wkb_type_code(),
                 *srid,
             )?;
-            Ok(Value::Geometry(bytes))
+            Ok(Value::Geometry(crate::engine::geo::write_geometry(&geometry)?))
         }
         DataTypeKind::Vector { dim, datatype } => Ok(Value::Vector(
             crate::engine::vector::codec::coerce_value(value, *datatype, *dim)?,

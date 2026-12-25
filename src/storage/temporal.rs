@@ -903,10 +903,27 @@ impl TemporalHistory {
         txn: TxnView,
         table_id: u64,
         index_name: &str,
-        mut key_matches: impl FnMut(&IndexKey) -> bool,
+        key_matches: impl FnMut(&IndexKey) -> bool,
     ) -> Vec<(IndexKey, RowId)> {
+        let mut rows = Vec::new();
+        self.visit_history_entries(txn, table_id, index_name, key_matches, |key, row| {
+            rows.push((key.clone(), row));
+            Ok::<_, std::convert::Infallible>(())
+        })
+        .unwrap();
+        rows
+    }
+
+    pub(crate) fn visit_history_entries<E>(
+        &self,
+        txn: TxnView,
+        table_id: u64,
+        index_name: &str,
+        mut key_matches: impl FnMut(&IndexKey) -> bool,
+        mut visit: impl FnMut(&IndexKey, RowId) -> Result<(), E>,
+    ) -> Result<(), E> {
         if self.history_index_degraded() {
-            return Vec::new();
+            return Ok(());
         }
         let index_name = index_name.to_ascii_lowercase();
         let start = IndexRepairKey {
@@ -918,18 +935,20 @@ impl TemporalHistory {
             .history
             .read()
             .unwrap_or_else(|poison| poison.into_inner());
-        history
+        for (key, versions) in history
             .by_key
             .range(start..)
             .take_while(|(key, _)| key.table_id == table_id && key.index_name == index_name)
-            .filter(|(key, _)| key_matches(&key.key))
-            .flat_map(|(key, versions)| {
-                versions.iter().filter_map(|version| {
-                    (version.commit_scn > txn.snapshot_scn)
-                        .then(|| (key.key.clone(), version.row_id))
-                })
-            })
-            .collect()
+        {
+            if key_matches(&key.key) {
+                for v in versions {
+                    if v.commit_scn > txn.snapshot_scn {
+                        visit(&key.key, v.row_id)?;
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Exact-key counterpart of `history_index_entries`. Keep this separate

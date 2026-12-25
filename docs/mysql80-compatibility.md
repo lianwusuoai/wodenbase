@@ -859,7 +859,7 @@ compatibility for every input shape.** Category overview
 | Regex | `REGEXP_*`, linked to MySQL collations |
 | Crypto/hash | AES mode matrix `aes-{128,192,256}-{ecb,cbc,cfb1,cfb8,cfb128,ofb,ctr}`; CTR is a wodenbase extension; SHA, CRC, UUID, INET; [SM2/SM3/SM4 SQL extensions](shangmi-functions.md), including SM4-GCM |
 | Locks | The `GET_LOCK` family |
-| Aggregates | Common numeric/string/bit/JSON aggregates; `ST_COLLECT` as a plain aggregate; eligible aggregates support `OVER()` — see §4 for window limitations |
+| Aggregates | Common numeric/string/bit/JSON aggregates; grouped and windowed `ST_COLLECT`; eligible aggregates support `OVER()` — see §4 for window limitations |
 | Misc | `COERCIBILITY`, multi-locale `FORMAT(N,D,locale)`, MySQL-compatible `RAND(seed)` sequences, `GTID_SUBSET`/`GTID_SUBTRACT`, unary `BINARY`, `DEFAULT(col)`, `CAST AS YEAR\|REAL\|NCHAR`, `ICU_VERSION` |
 
 > **Expression execution**: expressions without compiled support use scalar
@@ -1058,8 +1058,16 @@ export to MySQL.
 
 SRS DDL and its dynamic privileges are unsupported. For `ST_Transform`,
 the supported nonidentity transformation pair is EPSG:4326 and EPSG:3857 in
-either direction. `ST_Collect` is available as a plain aggregate, with no
-window form. Constructor axis-order options and planar operations have
+either direction. [ST_Collect](function/aggregate-window/st_collect.md) supports
+grouped and window aggregation with spatial DISTINCT. WKT/WKB constructors
+and serializers support axis-order options.
+
+For a single geometry, `ST_GeometryN(g,1)` returns the geometry and
+`ST_NumGeometries(g)` returns 1 where MySQL returns NULL. The default
+`ST_Distance_Sphere` radius is 6370986 metres even for geographic inputs.
+`ST_HausdorffDistance` compares sampled vertices. Adding a vertex to an
+otherwise identical line can change the result. Repeated interpolation
+on a nonempty zero-length line returns one point for a fraction in (0, 1]. Planar operations have
 function-specific limits. [Spatial functions](function/spatial/README.md)
 
 **Vector**

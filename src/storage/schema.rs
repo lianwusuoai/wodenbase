@@ -5819,10 +5819,10 @@ impl TableSchema {
         })?;
         let idx = self.column_index(col)?;
         let mbr = match values.get(idx) {
-            Some(Value::Geometry(b)) => crate::engine::geo::mbr_of(b),
-            _ => None,
+            Some(Value::Geometry(b)) => crate::engine::geo::mbr_of(b)?,
+            _ => return Err(crate::engine::geo::invalid_gis_data("spatial index")),
         };
-        // Empty / missing geometry → degenerate box at the origin (spatial
+        // Empty geometry → degenerate box at the origin (spatial
         // columns are NOT NULL; an empty geometry has no extent).
         let (minx, miny, maxx, maxy) = mbr
             .map(|m| (m.minx, m.miny, m.maxx, m.maxy))

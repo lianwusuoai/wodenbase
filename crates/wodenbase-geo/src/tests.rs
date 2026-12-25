@@ -356,3 +356,64 @@ fn geom_metadata() {
     assert!(g("LINESTRING EMPTY").is_empty());
     assert_eq!(g("MULTIPOINT(0 0,1 1,2 2)").num_geometries(), 3);
 }
+
+#[test]
+fn spatial_regression_incidence_and_distance_agree() {
+    for shape in [
+        "POLYGON((0 0,10 1,0 1,0 0))",
+        "POLYGON((0 0,0 1,10 1,0 0))",
+        "MULTIPOLYGON(((0 0,10 1,0 1,0 0)))",
+    ] {
+        let area = parse_wkt(shape).unwrap();
+        for y in [0.1f64, 0.1f64.next_up(), 0.1f64.next_down()] {
+            let p = Geom::Point(Coord { x: 1., y });
+            let inside = y >= 0.1;
+            for op in [StOp::Contains, StOp::Intersects] {
+                assert_eq!(st_predicate(op, &area, &p), Some(inside), "{shape} {y}");
+            }
+            assert_eq!(st_predicate(StOp::Disjoint, &p, &area), Some(!inside));
+            if inside {
+                assert_eq!(distance(&area, &p), Some(0.));
+            }
+        }
+    }
+    let line = parse_wkt("LINESTRING(0 0,10 10)").unwrap();
+    assert_eq!(distance(&line, &parse_wkt("POINT(1 1)").unwrap()), Some(0.));
+}
+
+#[test]
+fn spatial_regression_pairwise_distance_polls_during_traversal() {
+    let a = Geom::MultiPoint(
+        (0..100)
+            .map(|i| Coord {
+                x: i as f64,
+                y: 1.0,
+            })
+            .collect(),
+    );
+    let b = Geom::MultiPoint(
+        (0..100)
+            .map(|i| Coord {
+                x: i as f64,
+                y: 2.0,
+            })
+            .collect(),
+    );
+    for sphere in [false, true] {
+        let mut calls = 0;
+        let check = || {
+            calls += 1;
+            if calls == 2 {
+                Err("cancelled")
+            } else {
+                Ok(())
+            }
+        };
+        let result = if sphere {
+            crate::algo::distance_sphere_checked(&a, &b, DEFAULT_SPHERE_RADIUS, check)
+        } else {
+            crate::algo::distance_checked(&a, &b, check)
+        };
+        assert_eq!(result, Err("cancelled"));
+    }
+}

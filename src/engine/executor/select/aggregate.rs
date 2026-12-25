@@ -4,13 +4,13 @@
 //! Finalized values are indexed by the canonical aggregate key in PlanRow.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::plan::PlanField;
 use crate::engine::executor::sort::{compare_value_for_sort, SortField};
 use crate::engine::expr::{compare_values, numeric, value_to_jsonb_typed, ValueKey};
 use crate::engine::geo::types::{Geom, Geometry, WKB_LINESTRING, WKB_POINT, WKB_POLYGON};
-use crate::engine::geo::{invalid_gis_data, read_geometry, srid_mismatch, write_geometry};
+use crate::engine::geo::{invalid_gis_data, srid_mismatch, write_geometry};
 use crate::parser::{Expr, Literal, GROUP_CONCAT_ORDERED_FN};
 use crate::planner;
 use crate::storage::error;
@@ -884,51 +884,88 @@ fn accumulator_for(
     }
 }
 
-#[derive(Clone)]
-struct SpatialCollectAcc {
+/// MBR equality is necessary but not sufficient for spatial equality.
+/// Chain collisions by index so a distinct point needs no second payload.
+#[derive(Clone, Default)]
+struct SpatialDistinct {
+    heads: HashMap<[u64; 4], usize>,
+    previous: Vec<Option<usize>>,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct SpatialCollectAcc {
     payload_bytes: usize,
-    distinct: bool,
-    seen: HashSet<Vec<u8>>,
-    values: Vec<Vec<u8>>,
+    distinct: Option<SpatialDistinct>,
+    values: Vec<Geom>,
     srid: Option<u32>,
-    merge_srid_mismatch: Option<(u32, u32)>,
+    merge_error: Option<QueryError>,
+}
+
+fn geometry_payload_bytes(g: &Geom) -> usize {
+    use wodenbase_geo::Coord;
+    fn storage<T>(v: &Vec<T>) -> usize {
+        v.capacity() * std::mem::size_of::<T>()
+    }
+    fn lines(v: &Vec<Vec<Coord>>) -> usize {
+        storage(v) + v.iter().map(storage).sum::<usize>()
+    }
+    match g {
+        Geom::Point(_) => 0,
+        Geom::MultiPoint(v) | Geom::LineString(v) => storage(v),
+        Geom::Polygon(v) | Geom::MultiLineString(v) => lines(v),
+        Geom::MultiPolygon(v) => storage(v) + v.iter().map(lines).sum::<usize>(),
+        Geom::GeometryCollection(v) => {
+            storage(v) + v.iter().map(geometry_payload_bytes).sum::<usize>()
+        }
+    }
 }
 
 impl SpatialCollectAcc {
-    // Group admission samples heap_bytes on every row. Maintain bytes in
-    // constant time even when the geometry collection is very large.
-    fn retain(&mut self, bytes: Vec<u8>) {
-        if self.distinct {
-            if !self.seen.insert(bytes.clone()) {
-                return;
-            }
-            self.payload_bytes = self.payload_bytes.saturating_add(bytes.len());
+    pub(crate) fn new(distinct: bool) -> Self {
+        Self {
+            distinct: distinct.then(SpatialDistinct::default),
+            ..Self::default()
         }
-        self.payload_bytes = self.payload_bytes.saturating_add(bytes.capacity());
-        self.values.push(bytes);
     }
 
-    fn new(distinct: bool) -> Self {
-        Self {
-            distinct,
-            seen: HashSet::new(),
-            values: Vec::new(),
-            payload_bytes: 0,
-            srid: None,
-            merge_srid_mismatch: None,
+    fn retain(&mut self, geom: Geom) -> Result<(), QueryError> {
+        if let Some(seen) = &mut self.distinct {
+            use wodenbase_geo::relate::{st_predicate, StOp};
+            let key = geom.mbr().map_or([u64::MAX; 4], |m| {
+                [m.minx, m.miny, m.maxx, m.maxy].map(|v| if v == 0.0 { 0 } else { v.to_bits() })
+            });
+            let mut index = seen.heads.get(&key).copied();
+            while let Some(i) = index {
+                crate::engine::cancel::check_cancelled()?;
+                let other = &self.values[i];
+                let equal = std::panic::catch_unwind(|| st_predicate(StOp::Equals, other, &geom))
+                    .map_err(|_| invalid_gis_data("ST_Collect"))?;
+                if equal == Some(true) {
+                    return Ok(());
+                }
+                index = seen.previous[i];
+            }
+            seen.previous
+                .push(seen.heads.insert(key, self.values.len()));
         }
+        self.payload_bytes = self
+            .payload_bytes
+            .saturating_add(geometry_payload_bytes(&geom));
+        self.values.push(geom);
+        Ok(())
     }
 }
 
 impl Accumulator for SpatialCollectAcc {
     fn update(&mut self, value: Value) -> Result<(), QueryError> {
-        let Value::Geometry(bytes) = value else {
-            if matches!(value, Value::Null) {
-                return Ok(());
-            }
-            return Err(invalid_gis_data("ST_Collect"));
-        };
-        let geometry = read_geometry(&bytes)?;
+        self.update_ref(&value)
+    }
+
+    fn update_ref(&mut self, value: &Value) -> Result<(), QueryError> {
+        if matches!(value, Value::Null) {
+            return Ok(());
+        }
+        let geometry = crate::engine::geo::sql::geom_value(value, "ST_Collect")?;
         if let Some(srid) = self.srid {
             if geometry.srid != srid {
                 return Err(srid_mismatch("ST_Collect", srid, geometry.srid));
@@ -936,27 +973,31 @@ impl Accumulator for SpatialCollectAcc {
         } else {
             self.srid = Some(geometry.srid);
         }
-        self.retain(bytes);
-        Ok(())
+        self.retain(geometry.geom)
     }
 
     fn finalize(self: Box<Self>) -> Result<Value, QueryError> {
-        if let Some((left, right)) = self.merge_srid_mismatch {
-            return Err(srid_mismatch("ST_Collect", left, right));
+        if let Some(error) = self.merge_error {
+            return Err(error);
         }
         let Some(srid) = self.srid else {
             return Ok(Value::Null);
         };
-        let mut geometries = Vec::with_capacity(self.values.len());
-        for bytes in self.values {
-            geometries.push(read_geometry(&bytes)?.geom);
-        }
+        let geometries = self.values;
+        drop(self.distinct);
+        // Cover the narrowed component vector and the growing WKB buffer
+        // while the caller still owns the aggregate state charge.
+        let mut scratch = crate::engine::executor::mem_budget::ScopedCharge::new(0);
+        let bytes = self
+            .payload_bytes
+            .saturating_add(std::mem::size_of_val(geometries.as_slice()));
+        scratch.add_non_spillable(68usize.saturating_add(bytes.saturating_mul(3)))?;
         let simple_type = geometries.first().map(Geom::type_code);
         let same_simple_type = simple_type.is_some_and(|kind| {
             matches!(kind, WKB_POINT | WKB_LINESTRING | WKB_POLYGON)
                 && geometries
                     .iter()
-                    .all(|geometry| geometry.type_code() == kind)
+                    .all(|geometry| geometry.type_code() == kind && !geometry.is_empty())
         });
         let geom = match (simple_type, same_simple_type) {
             (Some(WKB_POINT), true) => Geom::MultiPoint(
@@ -992,15 +1033,12 @@ impl Accumulator for SpatialCollectAcc {
     }
 
     fn heap_bytes(&self) -> usize {
-        self.values
-            .capacity()
-            .saturating_mul(std::mem::size_of::<Vec<u8>>())
-            .saturating_add(self.payload_bytes)
-            .saturating_add(
-                self.seen
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<Vec<u8>>()),
-            )
+        self.values.capacity() * std::mem::size_of::<Geom>()
+            + self.payload_bytes
+            + self.distinct.as_ref().map_or(0, |d| {
+                d.heads.capacity() * (std::mem::size_of::<([u64; 4], usize)>() + 1)
+                    + d.previous.capacity() * std::mem::size_of::<Option<usize>>()
+            })
     }
 
     fn into_any(self: Box<Self>) -> Box<dyn std::any::Any + Send> {
@@ -1011,18 +1049,28 @@ impl Accumulator for SpatialCollectAcc {
         let other = *other
             .downcast::<Self>()
             .expect("SpatialCollectAcc type mismatch");
+        // The merge interface is infallible. Propagate earlier failures
+        // through every intermediate merge to the final consumer.
+        if self.merge_error.is_some() {
+            return;
+        }
+        self.merge_error = other.merge_error;
+        if self.merge_error.is_some() {
+            return;
+        }
         if let (Some(left), Some(right)) = (self.srid, other.srid) {
             if left != right {
-                // The merge trait is infallible; defer the MySQL-compatible
-                // error until finalize instead of silently combining SRIDs.
-                self.merge_srid_mismatch = Some((left, right));
+                self.merge_error = Some(srid_mismatch("ST_Collect", left, right));
                 return;
             }
         } else if self.srid.is_none() {
             self.srid = other.srid;
         }
-        for bytes in other.values {
-            self.retain(bytes);
+        for geom in other.values {
+            if let Err(error) = self.retain(geom) {
+                self.merge_error = Some(error);
+                break;
+            }
         }
     }
 

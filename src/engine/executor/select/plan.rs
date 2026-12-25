@@ -3204,10 +3204,19 @@ pub(super) fn execute_plan_rows_inner(
             index,
             query_probe,
             filter,
+            projected_columns,
             ..
         } => {
             let txn = crate::engine::executor::temporal::txn_for_table(txn, table);
-            execute_spatial_scan(db, txn, table, index, query_probe, filter)
+            execute_spatial_scan(
+                db,
+                txn,
+                table,
+                index,
+                query_probe,
+                filter,
+                projected_columns.clone(),
+            )
         }
         PhysicalPlan::FilteredVectorTopK { .. } => {
             filtered_vector::execute_filtered_vector_topk(db, txn, plan)
@@ -4967,8 +4976,20 @@ fn execute_plan_stream_inner(
             index,
             query_probe,
             filter,
+            projected_columns,
             ..
-        } => open_spatial_scan(db, txn, table, index, query_probe, filter),
+        } => {
+            let txn = crate::engine::executor::temporal::txn_for_table(txn, table);
+            open_spatial_scan(
+                db,
+                txn,
+                table,
+                index,
+                query_probe,
+                filter,
+                projected_columns.clone(),
+            )
+        }
         PhysicalPlan::FulltextScan { .. } => fulltext_stream::open(db, txn, plan, rank),
         PhysicalPlan::GraphTableScan { .. } => Ok(Box::new(graph_source::open(db, txn, plan)?)),
         PhysicalPlan::RrfFusion { .. } => super::hybrid::open_plan(db, txn, plan),

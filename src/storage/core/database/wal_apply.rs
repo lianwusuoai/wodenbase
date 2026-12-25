@@ -1887,7 +1887,8 @@ impl Database {
         bytes: &[u8],
         lsn: u64,
     ) -> Result<(), QueryError> {
-        if let Some((txn_id, key, row_id)) = spatial_index::deleted_key(bytes)? {
+        let batch = spatial_index::batch_pages(bytes)?;
+        if let Some((txn_id, key, row_id)) = spatial_index::deleted_key(&batch)? {
             if let Some((storage_id, name)) = self.parse_index_table_and_name(path) {
                 let head = self
                     .txns
@@ -1915,7 +1916,9 @@ impl Database {
             }
         }
         let abs = self.data_dir.join(path);
-        let cache = self.index_cache.write();
+        // Serialize replay and pin the cache entry (or its absence)
+        // through frame invalidation. Unrelated cached reads may proceed.
+        let cache = self.index_cache.upgradable_read();
         let handle = cache.values().find(|h| h.read().path == abs).cloned();
         if let Some(handle) = handle {
             let index = handle.read();
@@ -1929,9 +1932,9 @@ impl Database {
                         "invalid spatial replay target",
                     )
                 })?
-                .replay(&self.data_dir, bytes, lsn)?;
+                .replay(&self.data_dir, &batch, lsn)?;
         } else {
-            spatial_index::redo(&self.data_dir, path, bytes, lsn)?;
+            spatial_index::redo_batch(&self.data_dir, path, &batch, lsn)?;
             self.buffer_pool.discard_pages_for_path(&abs)?;
         }
         Ok(())

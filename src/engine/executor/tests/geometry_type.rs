@@ -1374,3 +1374,394 @@ fn spatial_audit_20261109_geographic_nonpoint_probe_cannot_hide_errors() {
         }
     }
 }
+
+#[test]
+fn spatial_regression_probe_validation_and_geographic_dimensions() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open_test_engine(dir.path());
+    e.execute("CREATE TABLE g(id INT PRIMARY KEY,p POINT NOT NULL SRID 4326,SPATIAL INDEX sp(p))")
+        .unwrap();
+    e.execute("INSERT INTO g VALUES(1,ST_GeomFromText('POINT(0 0)',4326))")
+        .unwrap();
+    let line = "ST_GeomFromText('LINESTRING(0 0,2 2)',4326)";
+    let mp = "ST_GeomFromText('MULTIPOINT(0 179,0 -179)',4326)";
+    for hint in ["IGNORE INDEX(sp)", "FORCE INDEX(sp)"] {
+        for args in ["p,{}", "{},p"] {
+            for (v, code) in [
+                ("E6100000010100000000000000000000000000000000005940", 3732),
+                ("E6100000010100000000000000000069400000000000000000", 3731),
+            ] {
+                let probe = args.replace("{}", &format!("UNHEX('{v}')"));
+                for pred in ["ST_Intersects", "MBRIntersects"] {
+                    let err = e
+                        .execute(&format!("SELECT id FROM g {hint} WHERE {pred}({probe})"))
+                        .unwrap_err();
+                    assert_eq!(err.code(), code);
+                    assert_eq!(
+                        err.sql_state(),
+                        if code == 3732 { "22S03" } else { "22S02" }
+                    );
+                }
+            }
+        }
+        for pred in [
+            format!("ST_Overlaps(p,{line})"),
+            format!("ST_Crosses({line},p)"),
+            format!("ST_Intersects(p,{mp})"),
+        ] {
+            assert!(rows(&e, &format!("SELECT id FROM g {hint} WHERE {pred}")).is_empty());
+        }
+        for window in [
+            mp,
+            "ST_GeomFromText('GEOMETRYCOLLECTION(POINT(0 179),POINT(0 -179))',4326)",
+        ] {
+            assert_eq!(
+                e.execute(&format!(
+                    "SELECT id FROM g {hint} WHERE MBRIntersects(p,{window})"
+                ))
+                .unwrap_err()
+                .code(),
+                3618
+            );
+        }
+    }
+}
+
+#[test]
+fn spatial_regression_geometry_producers_round_trip() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open_test_engine(dir.path());
+    for expr in ["LineString(Point(1,1))","Polygon(LineString(Point(1,1),Point(1,2),Point(2,2),Point(2,3)))","MultiLineString(ST_GeomFromText('LINESTRING EMPTY'))",
+        "ST_GeomFromText(CONCAT(REPEAT('GEOMETRYCOLLECTION(',32),'MULTIPOINT(1 2)',REPEAT(')',32)))"] {
+        assert_eq!(e.execute(&format!("SELECT HEX({expr})")).unwrap_err().code(),3037,"{expr}");
+    }
+    for shape in ["LINESTRING EMPTY", "POLYGON EMPTY"] {
+        let g = format!("ST_Collect(DISTINCT ST_GeomFromText('{shape}'))");
+        for roundtrip in [
+            format!("ST_GeomFromText(ST_AsText({g}))"),
+            format!("ST_GeomFromWKB(ST_AsWKB({g}))"),
+        ] {
+            assert_eq!(
+                cell(
+                    &e,
+                    &format!("SELECT ST_AsText(ST_GeometryN({roundtrip},1))")
+                ),
+                shape
+            );
+        }
+    }
+}
+
+#[test]
+fn spatial_regression_mixed_dimension_overlay() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open_test_engine(dir.path());
+    let gc = "ST_GeomFromText('GEOMETRYCOLLECTION(POINT(1 1),LINESTRING(2 2,3 3))')";
+    for f in ["ST_Difference", "ST_SymDifference"] {
+        assert_eq!(
+            cell(
+                &e,
+                &format!(
+                    "SELECT ST_Equals({f}({gc},POINT(1,1)),ST_GeomFromText('LINESTRING(2 2,3 3)'))"
+                )
+            ),
+            "1"
+        );
+    }
+    let b = "ST_GeomFromText('POLYGON((1 1,4 1,4 3,1 3,1 1))')";
+    for (wkt, y) in [
+        ("MULTILINESTRING((0 2,3 2),(4 1,5 0))", "1"),
+        (
+            "MULTIPOLYGON(((0 0,2 0,2 2,0 2,0 0)),((4 0,6 0,6 2,4 2,4 0)))",
+            "1.5",
+        ),
+    ] {
+        let a = format!("ST_GeomFromText('{wkt}')");
+        for args in [format!("{a},{b}"), format!("{b},{a}")] {
+            for p in [format!("4,{y}"), "1.5,2".to_string()] {
+                assert_eq!(
+                    cell(
+                        &e,
+                        &format!("SELECT ST_Intersects(ST_Intersection({args}),POINT({p}))")
+                    ),
+                    "1"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn spatial_regression_geojson_and_degenerate_interpolation() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open_test_engine(dir.path());
+    for option in 2..=4 {
+        for extra in ["null", "{}", "\"test\""] {
+            let sql = format!(
+                r#"SELECT ST_GeomFromGeoJSON('{{"type":"Point","coordinates":[1,2,3,{extra}]}}',{option})"#
+            );
+            assert_eq!(e.execute(&sql).unwrap_err().code(), 3071);
+        }
+        assert_eq!(
+            cell(
+                &e,
+                &format!(
+                    r#"SELECT ST_AsText(ST_GeomFromGeoJSON('{{"type":"Point","coordinates":[1,2,3]}}',{option}))"#
+                )
+            ),
+            "POINT(2 1)"
+        );
+    }
+    let line = "ST_GeomFromText('LINESTRING(1 1,1 1)')";
+    for (f, n) in [
+        ("ST_LineInterpolatePoint", "-1"),
+        ("ST_LineInterpolatePoints", "-1"),
+        ("ST_LineInterpolatePoints", "0"),
+        ("ST_LineInterpolatePoints", "-0.0"),
+        ("ST_LineInterpolatePoints", "1.01"),
+        ("ST_PointAtDistance", "1"),
+    ] {
+        assert_eq!(
+            e.execute(&format!("SELECT {f}({line},{n})"))
+                .unwrap_err()
+                .code(),
+            1690
+        );
+    }
+    for fraction in ["0.5", "1"] {
+        assert_eq!(
+            cell(
+                &e,
+                &format!("SELECT ST_AsText(ST_LineInterpolatePoints({line},{fraction}))")
+            ),
+            "MULTIPOINT(1 1)"
+        );
+    }
+    assert_eq!(
+        cell(
+            &e,
+            &format!("SELECT ST_AsText(ST_PointAtDistance({line},-0.0))")
+        ),
+        "POINT(1 1)"
+    );
+    assert_eq!(
+        cell(
+            &e,
+            &format!("SELECT ST_AsText(ST_LineInterpolatePoint({line},0.5))")
+        ),
+        "POINT(1 1)"
+    );
+}
+
+#[test]
+fn spatial_regression_conjunct_costing_and_empty_probe() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open_test_engine(dir.path());
+    e.execute("CREATE TABLE grid(id INT PRIMARY KEY,p POINT NOT NULL SRID 0,SPATIAL INDEX sp(p))")
+        .unwrap();
+    e.execute(
+        "INSERT INTO grid SELECT n,POINT(MOD(n,64),FLOOR(n/64)) FROM generate_series(0,4095) s(n)",
+    )
+    .unwrap();
+    e.execute("ANALYZE TABLE grid").unwrap();
+    let broad = "MBRIntersects(p,ST_MakeEnvelope(POINT(-1,-1),POINT(64,64)))";
+    let selective = "ST_Equals(p,POINT(7,0))";
+    for predicate in [
+        format!("{broad} AND {selective}"),
+        format!("{selective} AND {broad}"),
+    ] {
+        let query = format!("SELECT id FROM grid WHERE {predicate}");
+        let plan = cell(&e, &format!("EXPLAIN FORMAT=TREE {query}"));
+        assert!(
+            plan.contains("Spatial index scan") && plan.contains("window: (7.000000"),
+            "{plan}"
+        );
+        assert_eq!(cell(&e, &query), "7");
+    }
+    assert_eq!(
+        cell(
+            &e,
+            "SELECT COUNT(*) FROM grid FORCE INDEX(sp) WHERE ST_Equals(p,GeometryCollection())"
+        ),
+        "0"
+    );
+    e.execute("CREATE TABLE shapes(g GEOMETRY NOT NULL SRID 0, SPATIAL KEY sp(g))")
+        .unwrap();
+    e.execute("INSERT INTO shapes VALUES(GeometryCollection()),(ST_GeomFromText('LINESTRING EMPTY')),(POINT(0,0)),(ST_GeomFromText('LINESTRING(0 0,10 10)'))").unwrap();
+    assert_eq!(
+        cell(
+            &e,
+            "SELECT COUNT(*) FROM shapes FORCE INDEX(sp) WHERE ST_Equals(g,GeometryCollection())"
+        ),
+        "2"
+    );
+    assert_eq!(cell(&e,"SELECT COUNT(*) FROM shapes FORCE INDEX(sp) WHERE ST_Intersects(g,POINT(0,0)) AND ST_Intersects(g,POINT(10,10))"),"1");
+}
+
+#[test]
+fn spatial_regression_collect_frames_distinct_and_binary() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open_test_engine(dir.path());
+    e.execute("CREATE TABLE c(id INT PRIMARY KEY,g GEOMETRY)")
+        .unwrap();
+    e.execute("INSERT INTO c VALUES(1,NULL),(2,ST_GeomFromText('LINESTRING(0 0,1 1)')),(3,ST_GeomFromText('LINESTRING(1 1,0 0)')),(4,ST_GeomFromText('LINESTRING(0 1,1 0)'))").unwrap();
+    assert_eq!(
+        cell(&e, "SELECT ST_NumGeometries(ST_Collect(DISTINCT g)) FROM c"),
+        "2"
+    );
+    assert_eq!(cell(&e,"SELECT ST_AsText(ST_Collect(UNHEX('000000000101000000000000000000F03F0000000000000040')))"),"MULTIPOINT(1 2)");
+    assert_eq!(
+        column_types(&e, "SELECT ST_Collect(g) OVER () FROM c"),
+        vec![ColumnType::Geometry]
+    );
+    let result=rows(&e,"SELECT ST_NumGeometries(ST_Collect(g) OVER ()),ST_NumGeometries(ST_Collect(DISTINCT g) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)) FROM c ORDER BY id");
+    assert_eq!(
+        result,
+        vec![
+            vec![Value::Int(3), Value::Null],
+            vec![Value::Int(3), Value::Int(1)],
+            vec![Value::Int(3), Value::Int(1)],
+            vec![Value::Int(3), Value::Int(2)]
+        ]
+    );
+    e.execute("INSERT INTO c VALUES(5,ST_GeomFromText('POINT(1 2)',4326))")
+        .unwrap();
+    for sql in [
+        "SELECT ST_Collect(g) FROM c",
+        "SELECT ST_Collect(g) OVER() FROM c",
+    ] {
+        assert_eq!(e.execute(sql).unwrap_err().code(), 3033);
+    }
+}
+
+#[test]
+fn spatial_regression_measurement_and_option_diagnostics() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open_test_engine(dir.path());
+    for (expr, code, state) in [
+        ("ST_Area(POINT(0,0))", 3516, "22S01"),
+        ("ST_Area(GeometryCollection())", 3516, "22S01"),
+        (
+            "ST_Distance_Sphere(POINT(-180,0),POINT(0,0))",
+            3616,
+            "22S02",
+        ),
+        ("ST_Distance_Sphere(POINT(1,91),POINT(0,0))", 3617, "22S03"),
+        ("ST_LongFromGeoHash('')", 1411, "HY000"),
+        ("ST_AsText(POINT(0,0),'wrong=arg')", 3558, "22023"),
+        ("ST_AsWKT(POINT(0,0),'axis-order=xx')", 3559, "22023"),
+        ("ST_AsBinary(POINT(0,0),'a')", 3560, "22023"),
+        (
+            "ST_AsWKB(POINT(0,0),'axis-order=srid-defined,axis-order=lat-long')",
+            3564,
+            "22023",
+        ),
+    ] {
+        let error = e.execute(&format!("SELECT {expr}")).unwrap_err();
+        assert_eq!(error.code(), code, "{expr}: {error}");
+        assert_eq!(error.sql_state(), state);
+    }
+    assert_eq!(
+        rows(
+            &e,
+            "SELECT ST_Area(NULL),ST_Length(GeometryCollection(LineString(Point(0,0),Point(1,1))))"
+        ),
+        vec![vec![Value::Null, Value::Null]]
+    );
+    assert_eq!(cell(&e,"SELECT ST_SRID(ST_MakeEnvelope(ST_GeomFromText('POINT(0 0)',3857),ST_GeomFromText('POINT(1 2)',3857)))"),"0");
+    assert_eq!(
+        cell(
+            &e,
+            "SELECT ST_AsText(ST_GeomFromText('POINT(1 2)',4326),'AXIS-ORDER = long-lat')"
+        ),
+        "POINT(2 1)"
+    );
+}
+
+#[test]
+fn spatial_regression_empty_tables_and_typed_empty_multipolygon() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open_test_engine(dir.path());
+    e.execute(
+        "CREATE TABLE diag(id INT PRIMARY KEY,p POINT NOT NULL SRID 4326, SPATIAL KEY sp(p))",
+    )
+    .unwrap();
+    for hint in ["FORCE INDEX(sp)", "IGNORE INDEX(sp)"] {
+        for value in [
+            "POINT(1,2)",
+            "UNHEX('E6100000010100000000000000000000000000000000005940')",
+        ] {
+            assert!(rows(
+                &e,
+                &format!("SELECT id FROM diag {hint} WHERE MBRIntersects(p,{value})")
+            )
+            .is_empty());
+        }
+    }
+    e.execute("INSERT INTO diag VALUES (1,ST_GeomFromText('POINT(30 30)',4326))")
+        .unwrap();
+    for hint in ["FORCE INDEX(sp)", "IGNORE INDEX(sp)"] {
+        assert!(rows(
+            &e,
+            &format!("SELECT id FROM diag {hint} WHERE id=5 AND MBRIntersects(p,POINT(1,2))")
+        )
+        .is_empty());
+    }
+    for g in [
+        "MultiPolygon(ST_GeomFromText('POLYGON EMPTY'))",
+        "ST_GeomFromText('MULTIPOLYGON(())')",
+    ] {
+        assert_eq!(
+            cell(
+                &e,
+                &format!("SELECT ST_AsText(ST_GeomFromText(ST_AsText({g})))")
+            ),
+            "MULTIPOLYGON(EMPTY)"
+        );
+    }
+}
+
+#[test]
+fn spatial_regression_skew_and_partition_projection() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open_test_engine(dir.path());
+    e.execute("CREATE TABLE skew(id INT PRIMARY KEY,g POINT NOT NULL SRID 0)")
+        .unwrap();
+    e.execute("INSERT INTO skew SELECT n,IF(MOD(n,4)=0,POINT(MOD(n,100),MOD(n*23,101)),POINT(50,50)) FROM generate_series(0,4095) s(n)").unwrap();
+    e.execute("CREATE SPATIAL INDEX sg ON skew(g)").unwrap();
+    e.execute("ANALYZE TABLE skew").unwrap();
+    for (y, expected, spatial) in [(50, 3072, false), (51, 0, true)] {
+        let sql = format!("SELECT id FROM skew WHERE MBRIntersects(g,POINT(50,{y}))");
+        let plan = cell(&e, &format!("EXPLAIN FORMAT=TREE {sql}"));
+        assert_eq!(plan.contains("Spatial index scan"), spatial, "{plan}");
+        assert_eq!(rows(&e, &sql).len(), expected);
+    }
+    e.execute("CREATE TABLE features(id INT PRIMARY KEY,unused TEXT, p POINT NOT NULL SRID 0, tag INT,SPATIAL INDEX sg(p)) PARTITION BY RANGE(id) (PARTITION a VALUES LESS THAN(5), PARTITION b VALUES LESS THAN MAXVALUE)").unwrap();
+    e.execute("INSERT INTO features VALUES (1,REPEAT('a',10000),POINT(1,2),5),(9,REPEAT('b',10000),POINT(1,2),7),(10,NULL,POINT(1,3),8)").unwrap();
+    let query =
+        "SELECT tag,id FROM features FORCE INDEX(sg) WHERE ST_Equals(p,POINT(1,2)) ORDER BY id";
+    assert_eq!(
+        rows(&e, query),
+        vec![
+            vec![Value::Int(5), Value::Int(1)],
+            vec![Value::Int(7), Value::Int(9)]
+        ]
+    );
+}
+
+#[test]
+fn spatial_regression_frechet_preserves_endpoints_and_axis_symmetry() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open_test_engine(dir.path());
+    for (left, right, expected) in [
+        ("0 0,1 0,2 0", "0 0,2 0", "1"),
+        ("0 0,3 4", "3 4,0 0", "5"),
+        ("0 0,1 1,1 1,2 0", "0 0,1 1,2 0", "0"),
+        ("0 0,1 0,2 0", "0 0,1 3,2 0", "3"),
+    ] {
+        for (a, b) in [(left, right), (right, left)] {
+            let sql = format!("SELECT ST_FrechetDistance(ST_GeomFromText('LINESTRING({a})'),ST_GeomFromText('LINESTRING({b})'))");
+            assert_eq!(cell(&e, &sql), expected, "{sql}");
+        }
+    }
+}

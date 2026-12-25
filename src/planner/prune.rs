@@ -1595,6 +1595,11 @@ impl ColumnPruningRefs {
                 table,
                 projected_columns,
                 ..
+            }
+            | PhysicalPlan::SpatialScan {
+                table,
+                projected_columns,
+                ..
             } => assign_table_proj(projected_columns, table),
             PhysicalPlan::CteScan {
                 name,

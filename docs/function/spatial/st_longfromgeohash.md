@@ -34,6 +34,7 @@ Result:
 
 ## Notes
 
+- Empty strings and characters outside the GeoHash alphabet raise error 1411.
 - See [spatial inputs and diagnostics](README.md#spatial-inputs-and-diagnostics) for encoding, SRID, empty-geometry, and geometry-type rules.
 
 ## Related Functions

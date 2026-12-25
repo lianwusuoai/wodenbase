@@ -62,63 +62,63 @@ pub fn segments_intersect(a: Coord, b: Coord, c: Coord, d: Coord) -> bool {
         || on_segment(d, a, b)
 }
 
-/// Crossing-number test; boundary handled separately by the caller. The ring
-/// is treated as implicitly closed.
-fn point_strictly_in_ring(pt: Coord, ring: &[Coord]) -> bool {
-    let n = ring.len();
-    if n < 3 {
-        return false;
-    }
-    let mut inside = false;
-    let mut j = n - 1;
-    for i in 0..n {
-        let pi = ring[i];
-        let pj = ring[j];
-        if (pi.y > pt.y) != (pj.y > pt.y) {
-            let x_int = (pj.x - pi.x) * (pt.y - pi.y) / (pj.y - pi.y) + pi.x;
-            if pt.x < x_int {
-                inside = !inside;
-            }
-        }
-        j = i;
-    }
-    inside
-}
-
-fn point_on_ring_boundary(pt: Coord, ring: &[Coord]) -> bool {
-    let n = ring.len();
-    if n < 2 {
-        return n == 1 && pt == ring[0];
-    }
-    for i in 0..n {
-        let a = ring[i];
-        let b = ring[(i + 1) % n];
-        if on_segment(pt, a, b) {
-            return true;
-        }
-    }
-    false
-}
-
-/// Locate `pt` against a polygon given as `[exterior, hole, hole, ...]`.
-pub fn point_in_polygon(pt: Coord, rings: &[Vec<Coord>]) -> Containment {
-    if rings.is_empty() {
+pub fn point_in_polygon(point: Coord, rings: &[Vec<Coord>]) -> Containment {
+    let Some(exterior) = rings.first() else {
         return Containment::Outside;
-    }
-    for ring in rings {
-        if point_on_ring_boundary(pt, ring) {
-            return Containment::Boundary;
-        }
-    }
-    if !point_strictly_in_ring(pt, &rings[0]) {
-        return Containment::Outside;
+    };
+    let position = ring_point_position(exterior, point);
+    if position != Containment::Inside {
+        return position;
     }
     for hole in &rings[1..] {
-        if point_strictly_in_ring(pt, hole) {
-            return Containment::Outside;
+        match ring_point_position(hole, point) {
+            Containment::Inside => return Containment::Outside,
+            Containment::Boundary => return Containment::Boundary,
+            Containment::Outside => {}
         }
     }
     Containment::Inside
+}
+
+/// Robust winding-number classification without ray-intersection division.
+/// Half-open crossings count shared vertices once; collinear edges retain
+/// exact boundary semantics at every coordinate scale and ring orientation.
+fn ring_point_position(ring: &[Coord], point: Coord) -> Containment {
+    let mut winding = 0i64;
+    for (&a, &b) in ring
+        .iter()
+        .zip(ring.iter().cycle().skip(1))
+        .take(ring.len())
+    {
+        if a.y <= point.y {
+            if b.y >= point.y {
+                let orientation = orientation(a, b, point);
+                if orientation == Orientation::CounterClockwise && b.y != point.y {
+                    winding += 1;
+                } else if orientation == Orientation::Collinear
+                    && point.x >= a.x.min(b.x)
+                    && point.x <= a.x.max(b.x)
+                {
+                    return Containment::Boundary;
+                }
+            }
+        } else if b.y <= point.y {
+            let orientation = orientation(a, b, point);
+            if orientation == Orientation::Clockwise {
+                winding -= 1;
+            } else if orientation == Orientation::Collinear
+                && point.x >= a.x.min(b.x)
+                && point.x <= a.x.max(b.x)
+            {
+                return Containment::Boundary;
+            }
+        }
+    }
+    if winding == 0 {
+        Containment::Outside
+    } else {
+        Containment::Inside
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -223,6 +223,9 @@ fn push_ring_prims(ring: &[Coord], out: &mut Vec<Prim>) {
 }
 
 fn point_seg_dist(p: Coord, a: Coord, b: Coord) -> f64 {
+    if on_segment(p, a, b) {
+        return 0.0;
+    }
     let length = coord_dist(a, b);
     if length == 0.0 {
         return coord_dist(p, a);
@@ -308,22 +311,35 @@ fn covers_component_start(area: &Geom, geometry: &Geom) -> bool {
 /// MySQL `ST_Distance`: minimum planar distance, `None` if either geometry is
 /// empty.
 pub fn distance(a: &Geom, b: &Geom) -> Option<f64> {
+    distance_checked(a, b, || Ok::<_, std::convert::Infallible>(())).unwrap()
+}
+
+pub fn distance_checked<E>(
+    a: &Geom,
+    b: &Geom,
+    mut check: impl FnMut() -> Result<(), E>,
+) -> Result<Option<f64>, E> {
     let mut pa = Vec::new();
     let mut pb = Vec::new();
     collect_prims(a, &mut pa);
     collect_prims(b, &mut pb);
     if pa.is_empty() || pb.is_empty() {
-        return None;
+        return Ok(None);
     }
     let mut best = f64::INFINITY;
+    let mut work = 0usize;
     for x in &pa {
         for y in &pb {
+            if work % 4096 == 0 {
+                check()?;
+            }
+            work += 1;
             let d = prim_dist(x, y);
             if d < best {
                 best = d;
             }
             if best == 0.0 {
-                return Some(0.0);
+                return Ok(Some(0.0));
             }
         }
     }
@@ -331,9 +347,9 @@ pub fn distance(a: &Geom, b: &Geom) -> Option<f64> {
     // Every disconnected component can lie inside an areal component.
     // Boundaries are disjoint, so one point per connected component suffices.
     if covers_component_start(b, a) || covers_component_start(a, b) {
-        return Some(0.0);
+        return Ok(Some(0.0));
     }
-    Some(best)
+    Ok(Some(best))
 }
 
 /// Earth radius MySQL uses by default for `ST_Distance_Sphere` (metres).
@@ -366,21 +382,35 @@ fn sphere_points(geom: &Geom, out: &mut Vec<Coord>) -> bool {
 /// MySQL `ST_Distance_Sphere`: great-circle distance between (multi)points in
 /// degrees lon/lat. `None` for unsupported geometry types or empty input.
 pub fn distance_sphere(a: &Geom, b: &Geom, radius: f64) -> Option<f64> {
+    distance_sphere_checked(a, b, radius, || Ok::<_, std::convert::Infallible>(())).unwrap()
+}
+
+pub fn distance_sphere_checked<E>(
+    a: &Geom,
+    b: &Geom,
+    radius: f64,
+    mut check: impl FnMut() -> Result<(), E>,
+) -> Result<Option<f64>, E> {
     let mut pa = Vec::new();
     let mut pb = Vec::new();
     if !sphere_points(a, &mut pa) || !sphere_points(b, &mut pb) {
-        return None;
+        return Ok(None);
     }
     if pa.is_empty() || pb.is_empty() {
-        return None;
+        return Ok(None);
     }
     let mut best = f64::INFINITY;
+    let mut work = 0usize;
     for p in &pa {
         for q in &pb {
+            if work % 4096 == 0 {
+                check()?;
+            }
+            work += 1;
             best = best.min(haversine(*p, *q, radius));
         }
     }
-    Some(best)
+    Ok(Some(best))
 }
 
 // ---------------------------------------------------------------------------

@@ -3316,6 +3316,39 @@ fn spatial_index_search_over_persistent_pages() {
     // must still find the pre-delete version through the visibility repair.
     let table = db.table("test.places").unwrap();
     let spatial = table.indexes.iter().find(|i| i.name == "sp").unwrap();
+    // A damaged row must fail maintenance, even if a legitimate empty
+    // geometry in the same column would use the origin sentinel.
+    for invalid in [
+        vec![],
+        vec![Value::Int(1), Value::Null],
+        vec![Value::Int(1), Value::Geometry(vec![0; 4])],
+    ] {
+        assert_eq!(
+            table
+                .spatial_index_key(spatial, &invalid)
+                .unwrap_err()
+                .code(),
+            3037
+        );
+    }
+    let mut unknown = crate::engine::geo::parse_wkt_internal("POINT(1 1)", 0).unwrap();
+    unknown[..4].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(table
+        .spatial_index_key(spatial, &[Value::Int(1), Value::Geometry(unknown)])
+        .unwrap_err()
+        .is(crate::error::catalog::ER_SRS_NOT_FOUND));
+    let key_for = |wkt| {
+        table
+            .spatial_index_key(
+                spatial,
+                &[
+                    Value::Int(1),
+                    Value::Geometry(crate::engine::geo::parse_wkt_internal(wkt, 0).unwrap()),
+                ],
+            )
+            .unwrap()
+    };
+    assert_eq!(key_for("POINT(0 0)"), key_for("GEOMETRYCOLLECTION EMPTY"));
     let old_window = crate::engine::geo::Mbr::new(8.0, 8.0, 8.0, 8.0);
     let reader = db.begin_txn().unwrap();
     let mut cursor = db
@@ -3335,9 +3368,23 @@ fn spatial_index_search_over_persistent_pages() {
         cursor_rows.push(row);
     }
     drop(cursor);
+    // Reject the first allocation, release both guards and allow a
+    // retry on the same snapshot without disturbing the retirement.
+    {
+        use crate::engine::executor::mem_budget::{
+            with_query_budget, with_test_ordinary_storage_pressure, MemBudget,
+        };
+        let budget = std::sync::Arc::new(MemBudget::new(8));
+        let repairs = || db.spatial_visibility_repairs(&table, spatial, old_window, reader);
+        assert!(with_query_budget(budget.clone(), repairs).is_err());
+        assert_eq!(budget.used(), 0);
+        assert!(with_test_ordinary_storage_pressure(repairs).is_err());
+    }
     cursor_rows.extend(
         db.spatial_visibility_repairs(&table, spatial, old_window, reader)
-            .unwrap(),
+            .unwrap()
+            .iter()
+            .copied(),
     );
     assert!(
         cursor_rows.contains(&row_id),
