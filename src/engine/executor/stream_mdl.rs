@@ -114,6 +114,11 @@ impl Drop for Cursor {
     }
 }
 impl ResultCursor for Cursor {
+    fn flush_first_row(&self) -> bool {
+        self.inner
+            .as_ref()
+            .is_some_and(|inner| inner.flush_first_row())
+    }
     fn external_io(&self) -> bool {
         self.inner.as_ref().is_some_and(|inner| inner.external_io())
     }

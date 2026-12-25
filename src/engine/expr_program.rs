@@ -10130,7 +10130,33 @@ fn eval_json_extract(
         ));
     }
     let mut values = smallvec::SmallVec::<[ValueRef<'_>; 4]>::with_capacity(args.len());
-    for arg in args {
+    // Keep the original eager argument order. Evaluate the child exactly
+    // once, even when its value requires the ordinary text round trip.
+    let document = match &args[0] {
+        ExprNode::Function {
+            kernel: FunctionKernel::JsonUnquote,
+            args: inner,
+            collation_id,
+            suppress_string_truncation: false,
+            result_coercion: None,
+        } if inner.len() == 1 => {
+            let value = crate::engine::expr::with_compare_collation(*collation_id, || {
+                inner[0].eval_ref(row, scratch)
+            })?;
+            match value.as_value() {
+                Value::Json(bytes)
+                    if crate::engine::json::JsonbRef::new(bytes)
+                        .is_ok_and(|node| node.survives_unquote_and_parse()) =>
+                {
+                    value
+                }
+                other => ValueRef::Owned(crate::engine::expr::json_unquote_value(other)?),
+            }
+        }
+        other => other.eval_ref(row, scratch)?,
+    };
+    values.push(document);
+    for arg in &args[1..] {
         values.push(arg.eval_ref(row, scratch)?);
     }
     let paths = values[1..]
@@ -13366,6 +13392,47 @@ mod legacy_escape_tests {
             name: name.into(),
             args,
             distinct: false,
+        }
+    }
+
+    #[test]
+    fn json_extract_after_unquote_preserves_text_parse_semantics() {
+        use crate::engine::json;
+        let mut docs = vec![Value::Null, Value::Bytes(vec![0xff])];
+        for text in [
+            r#"[{"a":-0.0,"b":10.25,"v":"\u4e2d"},null,true,4294967296]"#,
+            "[]",
+            "{}",
+            "null",
+            r#""[1,2]""#,
+            r#""bad""#,
+            r#"{"items":[]}"#,
+        ] {
+            docs.push(Value::Json(json::parse_text(text, 1, "test").unwrap()));
+        }
+        for scalar in [
+            Value::Int(i64::MAX),
+            Value::UInt(1),
+            Value::UInt(u64::MAX),
+            Value::DecimalCompact(125, 2),
+            Value::Time(1234567),
+            Value::Double(0.1),
+        ] {
+            docs.push(Value::Json(json::build_array(&[json::scalar_from_value(
+                &scalar,
+            )])));
+        }
+        for path in ["$", "$[*]", "$[0]", "$.items", "$.bad["] {
+            let expr = func(
+                "JSON_EXTRACT",
+                vec![
+                    func("JSON_UNQUOTE", vec![Expr::Identifier("doc".into())]),
+                    Expr::Literal(Literal::String(path.into())),
+                ],
+            );
+            for doc in &docs {
+                assert_parity(&expr, &[("doc", ColumnType::Json)], vec![doc.clone()]);
+            }
         }
     }
 

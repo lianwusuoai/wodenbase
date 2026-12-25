@@ -1,4 +1,5 @@
 use super::*;
+use crate::platform::fs::FixtureSyncBatch;
 
 fn rows(e: &StorageQueryEngine, sql: &str) -> Vec<Vec<Value>> {
     let QueryResponse::ResultSet(r) = e.execute(sql).unwrap().materialize().unwrap() else {
@@ -118,9 +119,11 @@ fn partition_fulltext_recovery_process_child() {
         return;
     };
     let e = open_strict_test_engine(std::path::Path::new(&path));
+    let setup = FixtureSyncBatch::new(e.database().data_dir()).unwrap();
     e.execute("CREATE TABLE t(id INT PRIMARY KEY,body TEXT,FULLTEXT f(body),FULLTEXT ng(body) WITH PARSER ngram) PARTITION BY HASH(id) PARTITIONS 2").unwrap();
     e.execute("INSERT INTO t VALUES(1,'quartz 数据库'),(2,'ruby 数据'),(3,'quartz 检索')")
         .unwrap();
+    setup.finish().unwrap();
     e.execute("ALTER TABLE t REBUILD PARTITION ALL,LOCK=NONE")
         .unwrap();
     panic!("crash injection missed");
@@ -131,7 +134,7 @@ fn partition_fulltext_rebuild_recovers_before_and_after_publication() {
     std::fs::create_dir_all("/tmp/mydb").unwrap();
     for point in ["abort_before_swap", "abort_after_swap"] {
         let dir = tempfile::tempdir_in("/tmp/mydb").unwrap();
-        let log = std::fs::File::create(dir.path().join("child.log")).unwrap();
+        let (log, log_path) = crash_child_log();
         let status=std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact","engine::executor::tests::ddl_fulltext_online::partition_fulltext_recovery_process_child","--nocapture"])
             .env("WB_FT_DDL_CHILD_DIR",dir.path()).env("WB_PARTITION_REORG_CRASH_POINT",point)
@@ -140,7 +143,7 @@ fn partition_fulltext_rebuild_recovers_before_and_after_publication() {
             status.code(),
             Some(86),
             "{}",
-            std::fs::read_to_string(dir.path().join("child.log")).unwrap()
+            std::fs::read_to_string(log_path).unwrap()
         );
         let e = open_strict_test_engine(dir.path());
         assert_corpus(&e);
@@ -259,6 +262,7 @@ fn fulltext_exchange_crash_process_child() {
         return;
     };
     let e = open_strict_test_engine(std::path::Path::new(&path));
+    let setup = FixtureSyncBatch::new(e.database().data_dir()).unwrap();
     let def = "(id INT PRIMARY KEY,body TEXT,FULLTEXT f(body),FULLTEXT ng(body) WITH PARSER ngram)";
     e.execute(&format!("CREATE TABLE t{def} PARTITION BY RANGE(id)(PARTITION p0 VALUES LESS THAN(10),PARTITION p1 VALUES LESS THAN MAXVALUE)")).unwrap();
     e.execute(&format!("CREATE TABLE o{def}")).unwrap();
@@ -266,6 +270,7 @@ fn fulltext_exchange_crash_process_child() {
         .unwrap();
     e.execute("INSERT INTO o VALUES(3,'quartz 检索'),(4,NULL)")
         .unwrap();
+    setup.finish().unwrap();
     e.execute("ALTER TABLE t EXCHANGE PARTITION p0 WITH TABLE o,LOCK=NONE")
         .unwrap();
     panic!("crash point missed");
@@ -275,7 +280,7 @@ fn fulltext_exchange_crash_process_child() {
 fn fulltext_exchange_corpora_share_the_catalog_recovery_decision() {
     for phase in 1..=3 {
         let dir = tempfile::tempdir_in("/tmp/mydb").unwrap();
-        let log = std::fs::File::create(dir.path().join("child.log")).unwrap();
+        let (log, log_path) = crash_child_log();
         let status=std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact","engine::executor::tests::ddl_fulltext_online::fulltext_exchange_crash_process_child","--nocapture"])
             .env("WB_FT_EXCHANGE_CHILD_DIR",dir.path()).env("WB_EXCHANGE_CRASH_STAGE",phase.to_string())
@@ -284,7 +289,7 @@ fn fulltext_exchange_corpora_share_the_catalog_recovery_decision() {
             status.code(),
             Some(86),
             "{}",
-            std::fs::read_to_string(dir.path().join("child.log")).unwrap()
+            std::fs::read_to_string(log_path).unwrap()
         );
         let e = open_strict_test_engine(dir.path());
         assert_corpus(&e);

@@ -101,9 +101,16 @@ priority = 90
 filter = 'test(engine::executor::tests::differential_corpus::tpcds_1) | test(compressed_native_scan_matches_reconstruction_oracle_and_snapshot) | test(lazy_collation_comparison_matches_materialized_keys) | test(prime_pp1_expands_without_exhausting_redundant_starts)'
 priority = 90
 
-# Exhaustive distance checks should not become a serial tail.
+# Run the repeated online DDL and recovery matrices alongside other durable
+# work, before thousands of short SQL fixtures start creating temporary trees.
 [[profile.default.overrides]]
-filter = 'test(engine::vector::centroids::tests::assignment_matches_exact_nearest_within_rounding)'
+filter = 'test(/engine::executor::tests::(copy_file_publication|ddl_copy_special|ddl_exchange_online|ddl_fulltext_online|ddl_lock_remaining|ddl_publish_lock|ddl_remaining|fulltext_retirement|online_drop_column|vector_index_contract)::/)'
+priority = 30
+
+# Overlap CPU-only comparison matrices with the durable fixtures. In default
+# name order the long substring and padding checks start near the end.
+[[profile.default.overrides]]
+filter = 'test(engine::vector::centroids::tests::assignment_matches_exact_nearest_within_rounding) | test(cached_search_agrees_with_scalar_search_on_boundaries_and_long_misses) | test(variable_space_runs_and_weight_extremes_match_finite_padding) | test(lazy_unicode_weights_match_writer_for_all_scalars)'
 priority = 20
 
 [[profile.default.overrides]]
@@ -129,6 +136,12 @@ test-group = 'persistence'
 # Start bounded durable work early so short tests fill the remaining slots
 # instead of leaving an I/O-only tail after all other categories finish.
 priority = 10
+
+# Independent workspace libraries otherwise start after the main binary,
+# leaving CPU work running alone once the storage queue drains.
+[[profile.default.overrides]]
+filter = 'not package(wodenbase)'
+priority = 1
 
 # Inherit the bounded default concurrency, setup, resource groups, priorities
 # and exclusive timing tests. Stop stalled CI tests and retain their results.

@@ -1228,6 +1228,8 @@ fn recyclebin_crash_matrix_recovers_atomic_ownership() {
         let name;
         {
             let engine = open_strict_test_engine(dir.path());
+            let setup =
+                crate::platform::fs::FixtureSyncBatch::new(engine.database().data_dir()).unwrap();
             engine
                 .execute("CREATE TABLE t(id INT PRIMARY KEY, v LONGTEXT)")
                 .unwrap();
@@ -1245,6 +1247,7 @@ fn recyclebin_crash_matrix_recovers_atomic_ownership() {
                 .map(|e| e.name())
                 .unwrap_or_default();
             engine.shutdown().unwrap();
+            setup.finish().unwrap();
         }
         let status = std::process::Command::new(std::env::current_exe().unwrap())
             .args([

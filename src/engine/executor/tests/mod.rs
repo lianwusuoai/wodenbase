@@ -199,6 +199,14 @@ fn explain_analyze_tree(engine: &StorageQueryEngine, sql: &str) -> String {
         .expect("EXPLAIN ANALYZE should return a plan")
 }
 
+/// Keep diagnostics outside the new database. Even an empty log in the
+/// database directory would prevent cloning the clean nextest seed.
+fn crash_child_log() -> (std::fs::File, tempfile::TempPath) {
+    tempfile::NamedTempFile::new_in(crate::util::file::test_temp_dir())
+        .unwrap()
+        .into_parts()
+}
+
 fn open_strict_test_engine(dir: &std::path::Path) -> StorageQueryEngine {
     let engine = StorageQueryEngine::open_with_storage_config_without_background_workers(
         dir,

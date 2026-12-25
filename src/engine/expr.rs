@@ -19830,6 +19830,15 @@ fn json_extract_binary<P: AsRef<str>>(doc_bytes: &[u8], paths: &[P]) -> Result<V
         None
     };
     if let Some(path) = &single {
+        // A single array wildcard would reassemble exactly these nodes.
+        // An empty array has no matches, which is SQL NULL, not JSON [].
+        if path.array_wildcard() && root.is_array() && root.validate().is_ok() {
+            if root.container_len() == Some(0) {
+                return Ok(Value::Null);
+            }
+            let _memory = string_allocation(doc_bytes.len())?;
+            return Ok(Value::Json(doc_bytes.to_vec()));
+        }
         if !path.has_wildcard {
             return Ok(path
                 .eval_one(root)

@@ -6257,7 +6257,10 @@ fn select_output_column_names(
     Ok(columns)
 }
 
-fn json_table_column_names(columns: &[crate::parser::JsonTableColumnDef], out: &mut Vec<String>) {
+pub(crate) fn json_table_column_names(
+    columns: &[crate::parser::JsonTableColumnDef],
+    out: &mut Vec<String>,
+) {
     for column in columns {
         match column {
             crate::parser::JsonTableColumnDef::Ordinality { name }
@@ -6782,6 +6785,13 @@ fn build_physical_plan(db: &Database, select: &Select) -> Result<PhysicalPlan, Q
     )?
 }
 
+// The compiled-operator counter excludes standalone table-function plans.
+// Track those builds on the test thread without affecting production scans.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static JSON_TABLE_PLAN_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn build_physical_plan_checked(db: &Database, select: &Select) -> Result<PhysicalPlan, QueryError> {
     let _rowid_scope = crate::storage::rowid::PlanningScope::enter(select);
     let cbo_ctx = crate::engine::cbo::CboContext::from_db(db);
@@ -6846,18 +6856,9 @@ fn build_physical_plan_checked(db: &Database, select: &Select) -> Result<Physica
         return finish_plan(db, &cbo_ctx, select, scan);
     }
     if let Some(source) = &select.json_table {
-        crate::engine::executor::select::validate_json_table_paths(&source.path, &source.columns)?;
-        let columns = crate::engine::executor::select::json_table_columns(source);
-        let mut seen = std::collections::HashSet::new();
-        if let Some(duplicate) = columns
-            .iter()
-            .find(|column| !seen.insert(column.name.to_ascii_lowercase()))
-        {
-            return Err(error(
-                crate::error::catalog::ER_DUP_FIELDNAME,
-                format!("Duplicate column name '{}'", duplicate.name),
-            ));
-        }
+        #[cfg(test)]
+        JSON_TABLE_PLAN_BUILDS.set(JSON_TABLE_PLAN_BUILDS.get() + 1);
+        let columns = crate::engine::executor::select::json_table_columns(source)?;
         let scan = PhysicalPlan::JsonTableScan {
             source: source.clone(),
             relation: select

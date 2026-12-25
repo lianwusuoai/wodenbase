@@ -348,6 +348,41 @@ impl<'a> JsonbRef<'a> {
         self.bytes.as_ptr() as usize
     }
 
+    /// Can JSON_EXTRACT consume this document directly after JSON_UNQUOTE?
+    /// Unquoting a string exposes a new document. Even inside a container,
+    /// SQL-specific scalars and integer signedness can change on a text parse.
+    pub(crate) fn survives_unquote_and_parse(self) -> bool {
+        fn stable(node: JsonbRef<'_>) -> bool {
+            match node.tag() {
+                T_NULL | T_TRUE | T_FALSE | T_STRING => true,
+                T_I64 => node.as_i64().is_some_and(|n| n <= i64::from(u32::MAX)),
+                T_U64 => node.as_u64().is_some_and(|n| n > u64::from(u32::MAX)),
+                // The formatter and the JSON parser need not round to the
+                // same IEEE value. Check the actual text, including -0.0.
+                T_F64 => node
+                    .number_text()
+                    .and_then(|text| serde_json::from_str::<serde_json::Number>(&text).ok())
+                    .filter(serde_json::Number::is_f64)
+                    .and_then(|n| n.as_f64())
+                    .is_some_and(|n| Some(n.to_bits()) == node.as_f64().map(f64::to_bits)),
+                T_ARRAY => node.array_iter().all(stable),
+                T_OBJECT => {
+                    let mut previous = None;
+                    node.object_iter().all(|(key, value)| {
+                        // Parsing via a DOM would collapse duplicate keys.
+                        // Reserve serde_json's special map keys for that parser.
+                        let ordered =
+                            previous.is_none_or(|prev| key_order(prev, key.as_bytes()).is_lt());
+                        previous = Some(key.as_bytes());
+                        ordered && !key.starts_with("$serde_json::") && stable(value)
+                    })
+                }
+                _ => false,
+            }
+        }
+        (self.is_array() || self.is_object()) && self.validate().is_ok() && stable(self)
+    }
+
     /// Wrap a full jsonb document, validating its outer node boundary.
     pub(crate) fn new(bytes: &'a [u8]) -> Result<Self, QueryError> {
         let len = Self::node_len(bytes)?;

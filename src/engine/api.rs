@@ -1476,6 +1476,12 @@ impl std::fmt::Debug for ResultBatch {
 }
 
 pub trait ResultCursor: Send + std::fmt::Debug {
+    /// The next pull can start a different operator or a costly new input.
+    /// Publish the first row before asking for more, then resume batching.
+    fn flush_first_row(&self) -> bool {
+        false
+    }
+
     /// Preserved across EXECUTE/FETCH without retaining an active permit.
     fn workload_ticket(&self) -> Option<Arc<crate::util::workload::Ticket>> {
         None
@@ -1555,6 +1561,10 @@ struct TimestampLocalizingCursor {
 }
 
 impl ResultCursor for TimestampLocalizingCursor {
+    fn flush_first_row(&self) -> bool {
+        self.inner.flush_first_row()
+    }
+
     fn workload_ticket(&self) -> Option<Arc<crate::util::workload::Ticket>> {
         self.inner.workload_ticket()
     }
@@ -1696,6 +1706,10 @@ impl ChainedCursor {
 }
 
 impl ResultCursor for ChainedCursor {
+    fn flush_first_row(&self) -> bool {
+        true
+    }
+
     fn external_io(&self) -> bool {
         self.current
             .iter()
@@ -1710,9 +1724,15 @@ impl ResultCursor for ChainedCursor {
     }
     fn next_row(&mut self) -> Result<Option<Vec<Value>>, QueryError> {
         while let Some(cursor) = self.current.as_mut() {
-            match cursor.next_row()? {
-                Some(row) => return Ok(Some(row)),
-                None => {
+            match cursor.next_row() {
+                Ok(Some(row)) => return Ok(Some(row)),
+                Err(error) => {
+                    self.warnings.append(&mut cursor.take_warnings());
+                    self.current = None;
+                    self.remaining.clear();
+                    return Err(error);
+                }
+                Ok(None) => {
                     self.warnings.append(&mut cursor.take_warnings());
                     self.current = self.remaining.pop_front();
                 }

@@ -9,6 +9,7 @@ use std::sync::mpsc;
 
 static ACTIVE_STREAM_WORKERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 thread_local! {
+    static DEFER_PRODUCER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Nesting depth on an OS thread currently producing a channel-backed
     /// query result. A physical child SELECT consumed by that producer must
     /// stay synchronous: putting another producer onto the same bounded pool
@@ -16,6 +17,20 @@ thread_local! {
     static ACTIVE_STREAM_WORKER_DEPTH: std::cell::Cell<u32> = const {
         std::cell::Cell::new(0)
     };
+}
+
+/// A later UNION ALL branch must bind its schema now, but its result worker
+/// need not occupy the pool or buffer unconsumed batches yet. Any synchronous
+/// consumer inside the branch starts its own producer on the first pull.
+pub(in crate::engine::executor) fn with_deferred_producer<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            DEFER_PRODUCER.set(self.0);
+        }
+    }
+    let _restore = Restore(DEFER_PRODUCER.replace(true));
+    f()
 }
 
 pub(in crate::engine::executor) struct ActiveStreamWorker;
@@ -121,7 +136,7 @@ pub(in crate::engine::executor) fn join_stream_thread(
     })
 }
 
-const STREAM_BATCH_BYTES: usize = 2 * 1024 * 1024;
+pub(super) const STREAM_BATCH_BYTES: usize = 2 * 1024 * 1024;
 
 type ScanMemory = crate::engine::executor::mem_budget::ScopedCharge;
 type ScanBatch = (Vec<PlanRow>, ScanMemory);
@@ -434,6 +449,7 @@ impl PendingRows {
 }
 
 pub(super) struct PlanStreamCursor {
+    pending: Option<Box<dyn FnOnce() + Send>>,
     /// Channel carries *batches* of rows (`Vec<Vec<Value>>`) instead of
     /// individual rows. With the default settings (64 rows / batch,
     /// 4 in-flight batches) the worker thread touches the mpsc mutex
@@ -652,7 +668,7 @@ impl PlanStreamCursor {
         // thread affinity, the bounded producer/consumer channel, and the
         // synchronous Drop join while amortizing worker creation across
         // statements.
-        let worker = crate::util::blocking_pool::spawn_joinable(move || {
+        let produce = move || {
             let _snapshot_guard = snapshot_guard;
             let _active_worker = ActiveStreamWorker::enter();
             // `RAND(N)` state is thread-local because scalar expression
@@ -941,10 +957,21 @@ impl PlanStreamCursor {
                 let err = execution_context.terminal_error(err);
                 let _ = crate::util::workload::send(&tx, Err(err));
             }
-        });
+        };
+        // Snapshot guard, execution context and channel are already owned by
+        // the closure. Dropping a dormant branch releases them without I/O.
+        let (worker, pending) = if DEFER_PRODUCER.get() {
+            (None, Some(Box::new(produce) as Box<dyn FnOnce() + Send>))
+        } else {
+            (
+                Some(crate::util::blocking_pool::spawn_joinable(produce)),
+                None,
+            )
+        };
         Self {
             rx: Some(rx),
-            worker: Some(worker),
+            worker,
+            pending,
             cancellation,
             budget: query_budget,
             current: Vec::new().into_iter(),
@@ -1009,6 +1036,9 @@ impl crate::engine::api::ResultCursor for PlanStreamCursor {
                 );
                 return Ok(Some(ResultChunk::Columnar(owned)));
             }
+        }
+        if let Some(produce) = self.pending.take() {
+            self.worker = Some(crate::util::blocking_pool::spawn_joinable(produce));
         }
         match crate::engine::cancel::recv_cursor_command(
             self.rx.as_ref().expect("stream receiver present"),
@@ -1698,6 +1728,7 @@ mod cursor_terminal_error_tests {
         .unwrap();
         drop(tx);
         let mut cursor = PlanStreamCursor {
+            pending: None,
             rx: Some(rx),
             worker: None,
             cancellation: crate::engine::cancel::CancellationSnapshot::capture(),
@@ -1759,6 +1790,7 @@ mod cursor_terminal_error_tests {
             let code = thread::spawn(move || {
                 assert!(crate::engine::executor::mem_budget::current_budget().is_none());
                 let mut cursor = PlanStreamCursor {
+                    pending: None,
                     rx: Some(rx),
                     worker: None,
                     cancellation,
@@ -1814,6 +1846,7 @@ mod cursor_terminal_error_tests {
                 }
             });
             let mut cursor = PlanStreamCursor {
+                pending: None,
                 rx: Some(rx),
                 worker: Some(worker),
                 cancellation: crate::engine::cancel::CancellationSnapshot::capture(),

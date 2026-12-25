@@ -220,6 +220,7 @@ fn ddl_publication_crash_child() {
     };
     let directory = std::env::var("WB_DDL_PUBLICATION_CRASH_DIR").unwrap();
     let engine = Arc::new(open_strict_test_engine(std::path::Path::new(&directory)));
+    let setup = crate::platform::fs::FixtureSyncBatch::new(engine.database().data_dir()).unwrap();
     engine
         .database()
         .set_recyclebin_variable("wb_recyclebin", 0)
@@ -231,6 +232,7 @@ fn ddl_publication_crash_child() {
         .execute("INSERT INTO t VALUES(1,'quartz amber'),(2,'silver quartz')")
         .unwrap();
     engine.checkpoint().unwrap();
+    setup.finish().unwrap();
     if phase.starts_with("fulltext") {
         let hook = if phase == "fulltext_before_publish" {
             engine.database().install_online_copy_publish_test_hook()
