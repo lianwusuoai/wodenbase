@@ -7845,6 +7845,9 @@ fn innodb_ft_config_rows(db: &Database) -> Result<Vec<Vec<Value>>, QueryError> {
                 }),
             ],
         ]);
+        if let Some(mode) = meta.jieba_query_mode() {
+            rows.push(vec![s("query_mode"), s(mode)]);
+        }
     }
     Ok(rows)
 }

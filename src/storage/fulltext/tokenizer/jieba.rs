@@ -9,10 +9,12 @@ use crate::error::catalog::{ER_GET_ERRNO, ER_OUTOFMEMORY};
 
 // Bump on any change to dictionary, HMM, token ordering, filtering or segmentation.
 pub(crate) const JIEBA_VERSION: u32 = 1;
+// Same Search postings as v1, but primary words for natural and plain boolean queries.
+pub(crate) const JIEBA_PRIMARY_VERSION: u32 = 2;
 const DICT_GZ: &[u8] = include_bytes!("../../../../assets/jieba_dict.txt.gz");
 const DICT_SHA256: &str = "94f0781f24cee3b85cb256684c29654991e0a822db128dcf9dade2b7c3c8606a";
 const MAX_RUN: usize = 65_536;
-const LOAD_BYTES: usize = 128 << 20;
+const LOAD_BYTES: usize = 96 << 20;
 const RESIDENT_BYTES: usize = 80 << 20;
 const SCRATCH_PER_CHAR: usize = 320;
 
@@ -33,16 +35,46 @@ fn jieba_instance() -> Result<&'static jieba_rs::Jieba, QueryError> {
     if let Some(dict) = DICT.get() {
         return Ok(&dict.engine);
     }
-    // Loading builds a dynamic trie and a temporary list of parsed entries.
+    // Build privately, then publish only after EOF and successful gzip validation.
     let mut lease =
         ControlledMemoryCharge::try_new(ControlledMemoryCategory::SystemMetadata, LOAD_BYTES)?;
     use sha2::{Digest, Sha256};
     if format!("{:x}", Sha256::digest(DICT_GZ)) != DICT_SHA256 {
         return Err(ER_GET_ERRNO.error("Jieba v1 dictionary fingerprint mismatch"));
     }
-    let mut reader = std::io::BufReader::new(flate2::read::GzDecoder::new(DICT_GZ));
-    let engine = jieba_rs::Jieba::with_dict(&mut reader)
-        .map_err(|e| ER_GET_ERRNO.error(format!("Cannot load embedded Jieba dictionary: {e}")))?;
+    // with_dict stages two boxed strings per entry before building the trie.
+    // The pinned dictionary always has exactly three fields. Stream it in file
+    // order with explicit frequencies, preserving duplicate-word semantics.
+    use std::io::BufRead;
+    let mut reader =
+        std::io::BufReader::with_capacity(65536, flate2::read::GzDecoder::new(DICT_GZ));
+    let mut engine = jieba_rs::Jieba::empty();
+    let mut line = String::new();
+    let mut count = 0usize;
+    loop {
+        line.clear();
+        if reader.read_line(&mut line).map_err(|e| {
+            ER_GET_ERRNO.error(format!("Cannot load embedded Jieba dictionary: {e}"))
+        })? == 0
+        {
+            break;
+        }
+        if count & 4095 == 0 {
+            check_cancelled()?;
+        }
+        let mut fields = line.split_ascii_whitespace();
+        let (Some(word), Some(freq), Some(tag), None) = (
+            fields.next(),
+            fields.next().and_then(|v| v.parse::<usize>().ok()),
+            fields.next(),
+            fields.next(),
+        ) else {
+            return Err(ER_GET_ERRNO.error("Invalid embedded Jieba entry"));
+        };
+        engine.add_word(word, Some(freq), Some(tag));
+        count += 1;
+    }
+    check_cancelled()?;
     lease.shrink(LOAD_BYTES - RESIDENT_BYTES);
     Ok(&DICT
         .get_or_init(|| Dictionary {
@@ -195,7 +227,8 @@ pub(super) fn scan_jieba_spans(
         } else {
             None
         };
-        let flow = if mode != ScanMode::Index || reason.is_none() {
+        let flow = if !matches!(mode, ScanMode::Index | ScanMode::PrimaryQuery) || reason.is_none()
+        {
             visit(word, pos, word_start, end_at, reason)?
         } else {
             ControlFlow::Continue(())
@@ -221,14 +254,18 @@ pub(super) fn scan_jieba_spans(
         scratch.add_non_spillable(required.saturating_sub(scratch.charged()))?;
         let engine = jieba_instance()?;
         check_cancelled()?;
-        let segmentation = if mode == ScanMode::Primary {
+        let segmentation = if matches!(mode, ScanMode::Primary | ScanMode::PrimaryQuery) {
             jieba_rs::TokenizeMode::Default
         } else {
             jieba_rs::TokenizeMode::Search
         };
         let mut tokens = engine.tokenize(cjk_run, segmentation, true);
         check_cancelled()?;
-        tokens.sort_unstable_by_key(|t| (t.start, t.end));
+        if segmentation == jieba_rs::TokenizeMode::Search
+            && !tokens.is_sorted_by_key(|t| (t.start, t.end))
+        {
+            tokens.sort_unstable_by_key(|t| (t.start, t.end));
+        }
         check_cancelled()?;
         let mut flow = ControlFlow::Continue(());
         for (i, tok) in tokens.into_iter().enumerate() {
@@ -239,22 +276,20 @@ pub(super) fn scan_jieba_spans(
             if tok_len == 0 {
                 continue;
             }
-            let normalized: std::borrow::Cow<'_, str> = if cfg.preserve_case {
-                std::borrow::Cow::Borrowed(tok.word)
-            } else {
-                std::borrow::Cow::Owned(tok.word.chars().flat_map(char::to_lowercase).collect())
-            };
+            // All scalars accepted by cjk() are uncased. This is a slice of
+            // the current run, valid until the callback returns.
+            let normalized = tok.word;
             let pos = next_token_offset(extent)?;
             let reason = if tok_len > cfg.max_token_size {
                 Some("long_word")
-            } else if is_stopword(cfg, &normalized) {
+            } else if is_stopword(cfg, normalized) {
                 Some("stopword")
             } else {
                 None
             };
-            if mode != ScanMode::Index || reason.is_none() {
+            if !matches!(mode, ScanMode::Index | ScanMode::PrimaryQuery) || reason.is_none() {
                 flow = visit(
-                    &normalized,
+                    normalized,
                     pos,
                     cjk_start + tok.start,
                     cjk_start + tok.end,
@@ -499,5 +534,83 @@ mod tests {
             assert_eq!(err.code(), 1317);
             assert_eq!(seen, if during_emission { 1024 } else { 0 });
         }
+    }
+}
+
+#[cfg(test)]
+mod compatibility {
+    use super::*;
+
+    #[test]
+    fn jieba_streamed_dictionary_matches_v1_loader() {
+        use std::io::{BufRead, BufReader};
+        let open = || BufReader::new(flate2::read::GzDecoder::new(DICT_GZ));
+        let old = jieba_rs::Jieba::with_dict(&mut open()).unwrap();
+        let new = jieba_instance().unwrap();
+        // Compare word boundaries, subgrams and byte/scalar offsets, including
+        // combinations not separated by dictionary entry boundaries.
+        let mut samples = vec![
+            "伺服电机驱动轴".to_owned(),
+            "中华人民共和国北京大学".to_owned(),
+            "南京市长江大桥".to_owned(),
+            "龘龖𠀀かな한글".to_owned(),
+        ];
+        let mut combined = String::new();
+        for line in open().lines().step_by(137) {
+            let line = line.unwrap();
+            combined.push_str(line.split_whitespace().next().unwrap());
+            if combined.len() >= 96 {
+                samples.push(std::mem::take(&mut combined));
+            }
+        }
+        samples.push(combined);
+        for sample in samples {
+            for mode in [
+                jieba_rs::TokenizeMode::Default,
+                jieba_rs::TokenizeMode::Search,
+            ] {
+                assert_eq!(
+                    old.tokenize(&sample, mode, true),
+                    new.tokenize(&sample, mode, true),
+                    "{sample}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn jieba_primary_query_preserves_filtered_gaps_and_index_subwords() {
+        let mut meta = crate::storage::FulltextMeta {
+            parser: "jieba".into(),
+            tokenizer_version: Some(JIEBA_PRIMARY_VERSION),
+            max_token_size: Some(4),
+            ..Default::default()
+        };
+        let t = build_tokenizer_from_meta(&meta);
+        assert_eq!(
+            t.query_tokens("北京大学 the ABCDEF B123 粤").unwrap(),
+            ["北京大学", "b123", "粤"]
+        );
+        assert_eq!(
+            t.tokenize("北京大学").unwrap(),
+            ["北京", "北京大学", "大学"]
+        );
+        let mut slots = Vec::new();
+        t.visit_query_tokens("北京大学 the ABCDEF B123 粤", &mut |_, pos| {
+            slots.push(pos);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(slots, [0, 3, 4]);
+        meta.max_token_size = Some(3);
+        let t = build_tokenizer_from_meta(&meta);
+        assert!(t.query_tokens("北京大学").unwrap().is_empty());
+        assert_eq!(t.tokenize("北京大学").unwrap(), ["北京", "大学"]);
+        assert_eq!(
+            t.query_tokens(&"中".repeat(MAX_RUN + 1))
+                .unwrap_err()
+                .code(),
+            1406
+        );
     }
 }

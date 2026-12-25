@@ -226,7 +226,7 @@ pub fn parse_boolean_query(
             }
             continue;
         }
-        let tokens = tokenizer.tokenize(&word)?;
+        let tokens = tokenizer.query_tokens(&word)?;
         if !tokens.is_empty() || occur == Occur::Must {
             clauses.push(BoolClause {
                 occur,

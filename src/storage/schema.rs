@@ -2563,7 +2563,8 @@ pub struct FulltextMeta {
     #[serde(default)]
     pub parser: String,
     /// Jieba freezes the embedded dictionary, HMM and search-token semantics
-    /// together. Older parsers have no version field in the catalog.
+    /// together with the query policy. Earlier builds must reject policies
+    /// they cannot honor even when the posting layout is identical.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tokenizer_version: Option<u32>,
     /// ngram window size (only meaningful when `parser == "ngram"`). `None` uses the global default (legacy-index compat).
@@ -2590,6 +2591,17 @@ pub struct FulltextMeta {
 }
 
 impl FulltextMeta {
+    pub(crate) fn jieba_query_mode(&self) -> Option<&'static str> {
+        (self.parser == "jieba").then_some(
+            if self.tokenizer_version
+                == Some(crate::storage::fulltext::tokenizer::JIEBA_PRIMARY_VERSION)
+            {
+                "primary"
+            } else {
+                "search"
+            },
+        )
+    }
     pub(crate) fn from_parser(parser: &crate::parser::FulltextParser) -> Self {
         let mut meta = Self {
             parser: parser.name.clone(),
@@ -2599,6 +2611,10 @@ impl FulltextMeta {
             meta.min_token_size = options.min_token_size;
             meta.max_token_size = options.max_token_size;
             meta.ngram_size = options.ngram_size;
+            if options.jieba_primary_query == Some(true) {
+                meta.tokenizer_version =
+                    Some(crate::storage::fulltext::tokenizer::JIEBA_PRIMARY_VERSION);
+            }
             meta.use_stopwords = options.use_stopwords;
             meta.stopword_list.clone_from(&options.stopword_list);
             meta.positions = options.positions;

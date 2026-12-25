@@ -2499,7 +2499,10 @@ fn reconstruct_index(
                     ("" | "ngram" | "mixed", None)
                         | (
                             "jieba",
-                            Some(crate::storage::fulltext::tokenizer::JIEBA_VERSION)
+                            Some(
+                                crate::storage::fulltext::tokenizer::JIEBA_VERSION
+                                    | crate::storage::fulltext::tokenizer::JIEBA_PRIMARY_VERSION
+                            )
                         )
                 )
                 || meta.min_token_size.unwrap_or(0) == 0
@@ -3067,7 +3070,7 @@ mod tests {
                 .tokenizer_version,
             Some(1)
         );
-        for (parser, version) in [("jieba", None), ("jieba", Some(2)), ("mixed", Some(1))] {
+        for (parser, version) in [("jieba", None), ("jieba", Some(3)), ("mixed", Some(1))] {
             let table = std::sync::Arc::make_mut(catalog.tables.get_mut("test.t").unwrap());
             let meta = table.indexes[1].fulltext.as_mut().unwrap();
             meta.parser = parser.into();

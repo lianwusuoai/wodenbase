@@ -251,7 +251,7 @@ fn natural_terms(
 ) -> Result<(Vec<String>, HashMap<String, usize>), QueryError> {
     let mut terms = Vec::new();
     let mut ids = HashMap::new();
-    tokenizer.visit_positioned_tokens(query, &mut |term, pos| {
+    tokenizer.visit_query_tokens(query, &mut |term, pos| {
         if pos & 4095 == 0 {
             crate::engine::cancel::check_cancelled()?;
         }

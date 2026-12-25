@@ -73,7 +73,7 @@ pub(super) fn feedback_terms(
         candidates
     };
     selected.sort_unstable_by(order);
-    let original: AhHashSet<_> = tokenizer.tokenize(query)?.into_iter().collect();
+    let original: AhHashSet<_> = tokenizer.query_tokens(query)?.into_iter().collect();
     let columns = index
         .columns
         .iter()
@@ -173,7 +173,7 @@ impl<'a> FtSearchSource<'a> {
         let mut prefixes = Vec::new();
         match mode {
             crate::parser::FtMode::NaturalLanguage | crate::parser::FtMode::QueryExpansion => {
-                tokens.extend(tokenizer.tokenize(query)?);
+                tokens.extend(tokenizer.query_tokens(query)?);
                 tokens.extend(extra.iter().cloned());
             }
             crate::parser::FtMode::Boolean => {

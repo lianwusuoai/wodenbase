@@ -3279,3 +3279,157 @@ fn fulltext_jieba_prepared_partition_phrases_and_prefixes() {
         assert_eq!(first_col(result), expected, "query={query}");
     }
 }
+
+#[test]
+fn fulltext_jieba_primary_reduces_expansions_without_changing_postings() {
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let e = open_strict_ft_engine(dir.path());
+    for (name, parser) in [
+        ("bad_default", "WITH (query_mode='primary')"),
+        ("bad_mixed", "WITH PARSER mixed WITH (query_mode='primary')"),
+        ("bad_gram", "WITH PARSER ngram WITH (query_mode='search')"),
+        ("bad_name", "WITH PARSER jieba WITH (query_mode='exact')"),
+        ("bad_type", "WITH PARSER jieba WITH (query_mode=1)"),
+        (
+            "bad_dup",
+            "WITH PARSER jieba WITH (query_mode='primary', query_mode='search')",
+        ),
+    ] {
+        assert!(
+            e.execute(&format!(
+                "CREATE TABLE {name}(b TEXT,FULLTEXT ft(b) {parser})"
+            ))
+            .is_err(),
+            "{parser}"
+        );
+    }
+    e.execute("CREATE TABLE legacy_j(id INT PRIMARY KEY,b TEXT,FULLTEXT ft(b) WITH PARSER jieba WITH (query_mode='search'))").unwrap();
+    e.execute("CREATE TABLE precise_j(id INT PRIMARY KEY,b TEXT)")
+        .unwrap();
+    e.execute(
+        "CREATE FULLTEXT INDEX ft ON precise_j(b) WITH PARSER jieba WITH (query_mode='PRIMARY')",
+    )
+    .unwrap();
+    let ddl = rows_to_strings(exec_set(&e, "SHOW CREATE TABLE precise_j"))[0][1].clone();
+    assert!(ddl.contains("query_mode='primary'"), "{ddl}");
+    e.execute(&ddl.replacen("`precise_j`", "`replay_j`", 1))
+        .unwrap();
+    for name in ["legacy_j", "precise_j", "replay_j"] {
+        e.execute(&format!("INSERT INTO {name} VALUES(1,'变速箱'),(2,'变速器'),(3,'变速'),(4,'北京大学'),(5,'北京 大学'),(6,'其他'),(7,'北京')")).unwrap();
+        e.execute(&format!("ANALYZE TABLE {name}")).unwrap();
+    }
+    drop(e);
+    let e = open_strict_ft_engine(dir.path());
+    let tokens = |name: &str| {
+        first_col(exec_set(
+            &e,
+            &format!("SELECT FT_TOKENS(b) FROM {name} ORDER BY id"),
+        ))
+    };
+    let query = |name: &str, term: &str| {
+        first_col(exec_set(
+            &e,
+            &format!("SELECT id FROM {name} WHERE MATCH(b) AGAINST({term}) ORDER BY id"),
+        ))
+    };
+    assert_eq!(query("legacy_j", "'变速箱'"), ["1", "2", "3"]);
+    for name in ["precise_j", "replay_j"] {
+        assert_eq!(tokens(name), tokens("legacy_j"));
+        assert_eq!(query(name, "'变速箱'"), ["1"]);
+        assert_eq!(query(name, "'变速'"), ["1", "2", "3"]);
+        assert_eq!(query(name, "'变速箱 北京大学'"), ["1", "4"]);
+        assert_eq!(query(name, "'北京大学'"), ["4"]);
+        assert_eq!(query(name, "'\"北京 大学\"' IN BOOLEAN MODE"), ["4", "5"]);
+        assert_eq!(query(name, "'北京大学' IN BOOLEAN MODE"), ["4"]);
+        assert_eq!(query(name, "'北京*' IN BOOLEAN MODE"), ["4", "5", "7"]);
+        let highlight = first_col(exec_set(
+            &e,
+            &format!("SELECT FT_HIGHLIGHT(b,'变速箱') FROM {name} WHERE id<=2 ORDER BY id"),
+        ));
+        assert_eq!(highlight, ["<mark>变速箱</mark>", "变速器"]);
+        let result=exec_set(&e,&format!("SELECT id,FT_EXPLAIN(b,'变速箱'),MATCH(b) AGAINST('变速箱') FROM {name} ORDER BY id"));
+        for row in result.rows {
+            let explanation: serde_json::Value =
+                serde_json::from_str(&row[1].to_display_string()).unwrap();
+            let score = row[2].to_display_string().parse::<f64>().unwrap();
+            assert_eq!(explanation["terms"].as_array().unwrap().len(), 1);
+            assert!((explanation["score"].as_f64().unwrap() - score).abs() < 1e-9);
+            assert_eq!(score > 0., row[0].to_display_string() == "1");
+        }
+        e.execute(&format!("UPDATE {name} SET b='变速箱 北京大学' WHERE id=2"))
+            .unwrap();
+        e.execute(&format!("DELETE FROM {name} WHERE id=1"))
+            .unwrap();
+        assert_eq!(query(name, "'变速箱'"), ["2"]);
+        assert_eq!(
+            rows_to_strings(exec_set(&e, &format!("CHECK TABLE {name} EXTENDED")))[0][3],
+            "OK"
+        );
+    }
+}
+
+#[test]
+fn fulltext_jieba_primary_heap_prepared_and_collation() {
+    use crate::engine::api::QueryEngine;
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let e = open_strict_ft_engine(dir.path());
+    e.execute("CREATE TABLE qj(id INT PRIMARY KEY,b TEXT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_as_cs,active INT)").unwrap();
+    e.execute("INSERT INTO qj VALUES(1,'北京大学 SKF',0),(2,'北京 skf',1),(3,'上海市',1),(4,'上海',1),(5,'粤B12345',1)").unwrap();
+    e.execute("ALTER TABLE qj ADD FULLTEXT ft(b) WITH PARSER jieba WITH (query_mode='primary',positions=0,stopword_list='上海市') WHERE active=1").unwrap();
+    let mut session = SessionContext::default();
+    let sql = "SELECT id FROM qj WHERE MATCH(b) AGAINST(?) ORDER BY id LIMIT 5";
+    let planned = e.prepare_cached(&mut session, sql, 1).unwrap();
+    for (query, expected) in [
+        ("北京大学", vec!["1"]),
+        ("北京", vec!["1", "2"]),
+        ("上海市", vec![]),
+        ("SKF", vec!["1"]),
+        ("skf", vec!["2"]),
+        ("粤", vec!["5"]),
+        ("AI", vec![]),
+        ("北京大学", vec!["1"]),
+    ] {
+        let result = crate::engine::params::with_params(vec![Value::String(query.into())], || {
+            e.execute_prepared_statement(&mut session, sql, (*planned).clone())
+                .unwrap()
+        })
+        .unwrap();
+        let QueryResponse::ResultSet(set) = result.materialize().unwrap() else {
+            panic!("expected result")
+        };
+        assert_eq!(first_col(set), expected, "{query}");
+    }
+    assert!(first_col(exec_set(
+        &e,
+        "SELECT id FROM qj WHERE active=1 AND MATCH(b) AGAINST('北京大学') LIMIT 1"
+    ))
+    .is_empty());
+    assert!(first_col(exec_set(
+        &e,
+        "SELECT id FROM qj WHERE MATCH(b) AGAINST('上海市' WITH QUERY EXPANSION)"
+    ))
+    .is_empty());
+}
+
+#[test]
+fn fulltext_jieba_primary_bm25f_and_disabled_positions() {
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let e = open_strict_ft_engine(dir.path());
+    e.execute("CREATE TABLE primary_fields(id INT PRIMARY KEY,t TEXT,b TEXT,FULLTEXT ft(t,b) WITH PARSER jieba WITH (query_mode='primary',positions=0))").unwrap();
+    e.execute("INSERT INTO primary_fields VALUES(1,'北京大学','招生'),(2,'北京','大学'),(3,'其他','北京大学'),(4,'大学','文档')").unwrap();
+    let scores=exec_set(&e,"SELECT id,BM25F('北京大学',t,2,b,1),MATCH(t,b) AGAINST('北京大学') FROM primary_fields ORDER BY id");
+    for row in scores.rows {
+        let positive = matches!(row[0], Value::Int(1 | 3));
+        for score in &row[1..] {
+            assert_eq!(
+                score.to_display_string().parse::<f64>().unwrap() > 0.0,
+                positive,
+                "{row:?}"
+            );
+        }
+    }
+    for query in [r#""北京 大学""#, r#""北京 大学"@2"#] {
+        let sql=format!("SELECT id FROM primary_fields WHERE MATCH(t,b) AGAINST('{query}' IN BOOLEAN MODE) ORDER BY id");
+        assert_eq!(first_col(exec_set(&e, &sql)), ["1", "3"]);
+    }
+}

@@ -5321,7 +5321,7 @@ pub(super) fn fulltext_natural_language_candidates(
     let mut row_ids: Vec<RowId> = Vec::new();
     let mut terms: Vec<FtScoringTerm> = Vec::new();
     for token in tokenizer
-        .tokenize(query)?
+        .query_tokens(query)?
         .into_iter()
         .chain(extra.iter().cloned())
     {

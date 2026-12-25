@@ -480,6 +480,15 @@ pub(super) fn strip_fulltext_parsers(
                         "min_token_size" => settings.min_token_size = Some(number()?),
                         "max_token_size" => settings.max_token_size = Some(number()?),
                         "ngram_size" => settings.ngram_size = Some(number()?),
+                        "query_mode" if value.kind == SqlTokenKind::String => {
+                            let raw = cursor.decoded_quoted_text(value).ok_or_else(invalid)?;
+                            settings.jieba_primary_query =
+                                Some(match raw.to_ascii_lowercase().as_str() {
+                                    "primary" => true,
+                                    "search" => false,
+                                    _ => return Err(invalid()),
+                                });
+                        }
                         "positions" => settings.positions = Some(flag()?),
                         "position_gap" => settings.position_gap = Some(number()?),
                         "stopwords" => settings.use_stopwords = Some(flag()?),
@@ -581,6 +590,7 @@ pub(super) fn strip_fulltext_parsers(
                 .max_token_size
                 .map_or(defaults.max_token_size, |n| n as usize);
             if min > max
+                || (opts.jieba_primary_query.is_some() && index_options.parser.name != "jieba")
                 || (ngram && (opts.min_token_size.is_some() || opts.max_token_size.is_some()))
                 || (matches!(index_options.parser.name.as_str(), "" | "jieba")
                     && opts.ngram_size.is_some())

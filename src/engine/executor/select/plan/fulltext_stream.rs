@@ -269,7 +269,7 @@ fn open_leaf(
                 None
             }
             crate::parser::FtMode::NaturalLanguage => {
-                match tokenizer.tokenize(&query)?.as_slice() {
+                match tokenizer.query_tokens(&query)?.as_slice() {
                     [term] => Some((term.clone(), true)),
                     _ => None,
                 }

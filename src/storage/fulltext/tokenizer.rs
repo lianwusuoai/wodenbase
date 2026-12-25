@@ -9,7 +9,9 @@
 //! share the same fallible streaming interface for DDL, DML and queries.
 
 mod jieba;
-pub(crate) use jieba::{jieba_words, visit_jieba_spans, JiebaSpan, JIEBA_VERSION};
+pub(crate) use jieba::{
+    jieba_words, visit_jieba_spans, JiebaSpan, JIEBA_PRIMARY_VERSION, JIEBA_VERSION,
+};
 use jieba::{scan_jieba_spans, JiebaTokenizer};
 
 use crate::util::env::process_bool as parse_env_bool;
@@ -50,6 +52,7 @@ pub struct TokenizerConfig {
     pub preserve_case: bool,
     stopword_weights: Option<(u16, std::sync::Arc<HashSet<Vec<u8>>>)>,
     custom_stopwords: bool,
+    primary_query: bool,
 }
 
 impl TokenizerConfig {
@@ -63,6 +66,7 @@ impl TokenizerConfig {
             preserve_case: false,
             stopword_weights: None,
             custom_stopwords: false,
+            primary_query: false,
         }
     }
 }
@@ -132,18 +136,51 @@ pub trait Tokenizer: Send + Sync {
             .all(|(value, part)| value.starts_with(part))
     }
 
+    /// Query terms may be a subset of the indexed Search terms. All document
+    /// paths (including DML, statistics and feedback) use the original stream.
+    fn visit_query_tokens<'a>(
+        &self,
+        text: &'a str,
+        visit: &mut dyn FnMut(std::borrow::Cow<'a, str>, u64) -> Result<(), QueryError>,
+    ) -> Result<u64, QueryError> {
+        let Some(cfg) = self.jieba_config().filter(|cfg| cfg.primary_query) else {
+            return self.visit_positioned_tokens(text, visit);
+        };
+        Ok(scan_jieba_spans(
+            cfg,
+            &mut |sink| sink(text.as_bytes()),
+            ScanMode::PrimaryQuery,
+            |word, pos, _, _, _| {
+                visit(std::borrow::Cow::Owned(self.normalize_word(word)), pos)?;
+                Ok(ControlFlow::Continue(()))
+            },
+        )?
+        .0)
+    }
+
+    fn query_tokens(&self, text: &str) -> Result<Vec<String>, QueryError> {
+        self.collect_tokens(text, true)
+    }
     fn tokenize(&self, text: &str) -> Result<Vec<String>, QueryError> {
+        self.collect_tokens(text, false)
+    }
+    fn collect_tokens(&self, text: &str, query: bool) -> Result<Vec<String>, QueryError> {
         let mut tokens = Vec::new();
         let mut retained = self
             .jieba_config()
             .map(|_| crate::engine::executor::mem_budget::ScopedCharge::tracked());
-        self.visit_positioned_tokens(text, &mut |term, _| {
+        let mut collect = |term: std::borrow::Cow<'_, str>, _| {
             if let Some(charge) = &mut retained {
                 charge.add_non_spillable(48 + term.len())?;
             }
             tokens.push(term.into_owned());
             Ok(())
-        })?;
+        };
+        if query {
+            self.visit_query_tokens(text, &mut collect)?;
+        } else {
+            self.visit_positioned_tokens(text, &mut collect)?;
+        }
         Ok(tokens)
     }
     /// Unfiltered words for exact phrase verification.
@@ -312,6 +349,7 @@ fn config_for_meta(meta: &crate::storage::schema::FulltextMeta) -> TokenizerConf
             .unwrap_or(global.ngram_size),
         use_stopwords: meta.use_stopwords.unwrap_or(global.use_stopwords),
         custom_stopwords: meta.stopword_list.is_some(),
+        primary_query: meta.jieba_query_mode() == Some("primary"),
         stopword_weights: meta.collation_id.and_then(|id| {
             if let Some(words) = &meta.stopword_list {
                 let weights = words
@@ -712,6 +750,15 @@ impl Tokenizer for CollatedTokenizer {
         text: &'a str,
         visit: &mut dyn FnMut(std::borrow::Cow<'a, str>, u64) -> Result<(), QueryError>,
     ) -> Result<u64, QueryError> {
+        if self.jieba_config().is_some() {
+            // Normalize borrowed Jieba slices before allocating owned keys.
+            return self.tokenizer.visit_indexed_chunks(
+                &mut |push| push(text.as_bytes()),
+                &mut |token, position| {
+                    visit(std::borrow::Cow::Owned(self.normalize(token)), position)
+                },
+            );
+        }
         self.tokenizer
             .visit_positioned_tokens(text, &mut |token, position| {
                 visit(std::borrow::Cow::Owned(self.normalize(&token)), position)
@@ -738,6 +785,7 @@ enum ScanMode {
     Index,
     Raw,
     Primary,
+    PrimaryQuery,
     Trace,
 }
 
@@ -1195,6 +1243,7 @@ mod tests {
                 preserve_case: false,
                 stopword_weights: None,
                 custom_stopwords: false,
+                primary_query: false,
             },
         }
     }
@@ -1210,6 +1259,7 @@ mod tests {
                 preserve_case: false,
                 stopword_weights: None,
                 custom_stopwords: false,
+                primary_query: false,
             },
         }
     }

@@ -266,7 +266,7 @@ pub(super) fn try_open(
     let tokenizer = fulltext::build_tokenizer_from_meta(meta);
     let mut terms = Vec::new();
     let mut unique = ah_hash_set();
-    tokenizer.visit_positioned_tokens(query, &mut |term, _| {
+    tokenizer.visit_query_tokens(query, &mut |term, _| {
         if !unique.contains(term.as_ref()) {
             charge.add_non_spillable(256 + 4 * term.len())?;
             unique.insert(term.to_string());

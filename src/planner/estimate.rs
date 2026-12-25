@@ -61,7 +61,7 @@ pub(super) fn estimate_fulltext_access_rows(
             let default_meta = crate::storage::schema::FulltextMeta::default();
             let meta = spec.index.fulltext.as_ref().unwrap_or(&default_meta);
             let tokenizer = crate::storage::fulltext::build_tokenizer_from_meta(meta);
-            let Ok(tokens) = tokenizer.tokenize(&spec.query) else {
+            let Ok(tokens) = tokenizer.query_tokens(&spec.query) else {
                 // Costing is advisory. Execution propagates admission errors.
                 return total_rows;
             };
