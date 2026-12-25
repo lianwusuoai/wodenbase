@@ -61,10 +61,11 @@ pub(super) fn estimate_fulltext_access_rows(
             let default_meta = crate::storage::schema::FulltextMeta::default();
             let meta = spec.index.fulltext.as_ref().unwrap_or(&default_meta);
             let tokenizer = crate::storage::fulltext::build_tokenizer_from_meta(meta);
-            let tokens = tokenizer
-                .tokenize(&spec.query)
-                .into_iter()
-                .collect::<std::collections::HashSet<_>>();
+            let Ok(tokens) = tokenizer.query_tokens(&spec.query) else {
+                // Costing is advisory. Execution propagates admission errors.
+                return total_rows;
+            };
+            let tokens = tokens.into_iter().collect::<std::collections::HashSet<_>>();
             // Short boolean prefixes bypass the default minimum word length.
             let token_count = if spec.mode == crate::parser::FtMode::Boolean {
                 crate::storage::fulltext::boolean::parse_boolean_query(
@@ -129,6 +130,7 @@ pub(super) fn estimate_fulltext_access_rows(
                                 })
                                 .map(|c| match &c.matcher {
                                     Matcher::Term(tokens)
+                                    | Matcher::JiebaPhrase { terms: tokens, .. }
                                     | Matcher::Phrase(tokens)
                                     | Matcher::FilteredPhrase { terms: tokens, .. } => {
                                         tokens.iter().map(|t| df(t)).min().unwrap_or(0)
@@ -137,7 +139,9 @@ pub(super) fn estimate_fulltext_access_rows(
                                         let known = stats
                                             .token_df_top
                                             .iter()
-                                            .filter(|entry| entry.token.starts_with(prefix))
+                                            .filter(|entry| {
+                                                tokenizer.matches_prefix(&entry.token, prefix)
+                                            })
                                             .fold(0u64, |sum, entry| {
                                                 sum.saturating_add(entry.document_count)
                                             });

@@ -5283,7 +5283,7 @@ pub(super) fn fulltext_row_contains_phrase(
             } else {
                 ControlFlow::Continue(())
             }
-        });
+        })?;
         cancellation?;
         if result.is_break() {
             return Ok(true);
@@ -5321,7 +5321,7 @@ pub(super) fn fulltext_natural_language_candidates(
     let mut row_ids: Vec<RowId> = Vec::new();
     let mut terms: Vec<FtScoringTerm> = Vec::new();
     for token in tokenizer
-        .tokenize(query)
+        .query_tokens(query)?
         .into_iter()
         .chain(extra.iter().cloned())
     {
@@ -5414,7 +5414,7 @@ pub(super) fn fulltext_boolean_candidates(
         }
         let positive = need_scoring && clause.occur != Occur::MustNot;
         let rowset = match &clause.matcher {
-            Matcher::Term(tokens) => {
+            Matcher::Term(tokens) | Matcher::JiebaPhrase { terms: tokens, .. } => {
                 let mut set: Option<HashSet<RowId>> = None;
                 for tok in tokens {
                     let want_pos = phrase_tokens.contains(tok.as_str());
@@ -5437,7 +5437,35 @@ pub(super) fn fulltext_boolean_candidates(
                         positive_tokens.push(tok.clone());
                     }
                 }
-                set.unwrap_or_default()
+                let mut rows = set.unwrap_or_default();
+                if let Matcher::JiebaPhrase { words, prefix, .. } = &clause.matcher {
+                    if let Some(prefix) = prefix {
+                        let mut expanded = ah_hash_set();
+                        for (token, batch) in source.scan_prefix(tokenizer, prefix)? {
+                            expanded.extend(batch.postings.iter().map(|p| p.row_id));
+                            if positive && positive_seen.insert(token.clone()) {
+                                positive_tokens.push(token.clone());
+                            }
+                            cache.entry(token).or_insert(batch);
+                        }
+                        rows.retain(|id| expanded.contains(id));
+                    }
+                    let mut verified = ah_hash_set();
+                    for id in rows {
+                        if source.contains_jieba_phrase(
+                            id,
+                            tokenizer,
+                            columns,
+                            words,
+                            prefix.as_deref(),
+                        )? {
+                            verified.insert(id);
+                        }
+                    }
+                    verified
+                } else {
+                    rows
+                }
             }
             Matcher::Prefix(prefix) => {
                 // Expand `word*` into the concrete tokens it matches and
@@ -5445,7 +5473,7 @@ pub(super) fn fulltext_boolean_candidates(
                 // clauses also promote those tokens into `positive_tokens`
                 // so BM25 scores wildcard hits with their real tf/df — MySQL
                 // parity, and the fix for previously-zero prefix scores.
-                let groups = source.scan_prefix(prefix)?;
+                let groups = source.scan_prefix(tokenizer, prefix)?;
                 let mut rowset: HashSet<RowId> = ah_hash_set();
                 for (token, batch) in groups {
                     for p in &batch.postings {
@@ -5849,7 +5877,7 @@ pub(super) fn execute_fulltext_like_prefilter(
         let mut seen = AhHashSet::default();
         let mut tokens = Vec::new();
         for segment in segments {
-            for token in tokenizer.tokenize(&segment) {
+            for token in tokenizer.tokenize(&segment)? {
                 if crate::planner::ngram_token_is_like_safe(column, &token)
                     && seen.insert(token.clone())
                 {

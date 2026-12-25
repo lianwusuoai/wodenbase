@@ -63,7 +63,7 @@ matching Git tag. Before upgrading an existing instance, review
 | --- | --- |
 | [Vector Search Guide](vector-search.md) | Vector storage, similarity queries, index selection, and recall validation |
 | [Vector Index Reference](vector-indexes.md) | HNSW/IVF options, quantization, training, and diagnostics |
-| [Full-Text Search](fulltext-search.md) | BM25/BM25F, boolean search, query expansion, mixed tokenization, highlighting and diagnostics |
+| [Full-Text Search](fulltext-search.md) | BM25/BM25F, boolean search, query expansion, mixed and Jieba tokenization, highlighting and diagnostics |
 | [Hybrid Search](hybrid-search.md) | Reciprocal rank fusion, branch windows, and relational semantics |
 | [Property Graphs and GraphRAG](graph-rag.md) | GQL, GRAPH_TABLE, online graph indexes/projections, transactions, and offline import |
 | [Property graph queries and operations](graph-queries.md) | SQL seeds, weighted paths, MERGE, composite keys, edge ranges, statistics and logical archives |
@@ -104,6 +104,8 @@ matching Git tag. Before upgrading an existing instance, review
 | [SHOW STATUS](show-status.md) | Counters, scope, reset behavior, and compatibility |
 | [Error Codes](error-codes.md) | Error catalog and diagnostic details |
 | [Performance Comparison](performance-comparison.md) | Published measurements, test conditions, and interpretation |
+| [Jieba Dictionary Benchmark](jieba-dictionary-benchmark.md) | Industrial and user words, frequency changes, online index replacement and concurrent writes |
+| [Chinese FULLTEXT Search Benchmark](chinese-search-benchmark.md) | Compare Jieba, mixed and ngram on relevance, ranked-query latency and index cost |
 | [Zone Map No-Index Lookup Benchmark](zone-map-no-index-benchmark.md) | Historical wodenbase 1.0.3 vs. MySQL lookup measurements, layout, and selectivity boundaries |
 | [Sysbench: 100M Rows, 300 Clients](sysbench-100m-300clients-2026-11-16.md) | Four five-minute OLTP measurements over a private network, November 16, 2026 |
 | [Cohere 1M HNSW vs. pgvector, November 24](vector-cohere-1m-hnsw-benchmark-2026-11-24.md) | Query-candidate memoization disabled; 32 GiB and 2 GiB throughput, build time, recall, and latency |

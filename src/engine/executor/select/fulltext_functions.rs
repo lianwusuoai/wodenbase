@@ -251,7 +251,7 @@ fn natural_terms(
 ) -> Result<(Vec<String>, HashMap<String, usize>), QueryError> {
     let mut terms = Vec::new();
     let mut ids = HashMap::new();
-    tokenizer.visit_positioned_tokens(query, &mut |term, pos| {
+    tokenizer.visit_query_tokens(query, &mut |term, pos| {
         if pos & 4095 == 0 {
             crate::engine::cancel::check_cancelled()?;
         }
@@ -473,11 +473,11 @@ fn preview(
     source: &str,
     trace: bool,
 ) -> Result<Value, QueryError> {
-    // Both boundaries are monotone, including overlapping ngrams. Two
-    // streaming cursors avoid a document-sized character-offset array.
+    // Start offsets are monotone (including nested jieba search sub-words whose
+    // end offsets can step backwards). Advance one streaming start cursor and
+    // slice `end - start` Unicode scalars from it to avoid a full offset array.
     let mut start_chars = source.chars();
-    let mut end_chars = source.chars();
-    let (mut left, mut right) = (0usize, 0usize);
+    let mut left = 0usize;
     let mut result = Vec::new();
     let mut budget = ScopedCharge::new(0);
     tokenizer::visit_token_spans(meta, source, trace, |key, pos, start, end, reason| {
@@ -488,12 +488,12 @@ fn preview(
             start_chars.next();
             left += 1;
         }
-        while right < end {
-            end_chars.next();
-            right += 1;
-        }
-        let raw = &source
-            [source.len() - start_chars.as_str().len()..source.len() - end_chars.as_str().len()];
+        let tail = start_chars.as_str();
+        let span_bytes = tail
+            .char_indices()
+            .nth(end - start)
+            .map_or(tail.len(), |(idx, _)| idx);
+        let raw = &tail[..span_bytes];
         budget.add_non_spillable(1792 + 4 * (raw.len() + key.len()))?;
         let mut entry = json!({
             "text": raw, "key": key, "position": pos, "start": start, "end": end,
@@ -610,6 +610,7 @@ pub(crate) fn evaluate(name: &str, args: &[Expr], values: &[Value]) -> Result<Va
                 "default" => String::new(),
                 "mixed" => "mixed".into(),
                 "ngram" => "ngram".into(),
+                "jieba" => "jieba".into(),
                 _ => return Err(invalid("Unknown FT_TOKENS parser")),
             };
         }
@@ -618,7 +619,7 @@ pub(crate) fn evaluate(name: &str, args: &[Expr], values: &[Value]) -> Result<Va
                 n.to_display_string()
                     .parse::<u32>()
                     .ok()
-                    .filter(|n| *n != 0 && !meta.parser.is_empty())
+                    .filter(|n| *n != 0 && matches!(meta.parser.as_str(), "ngram" | "mixed"))
                     .ok_or_else(|| invalid("Invalid FT_TOKENS ngram size"))?,
             );
         }

@@ -343,7 +343,7 @@ Combined with JSONB, full-text, and structured queries, this supports semantic s
 ### Hybrid retrieval: graph, full-text, vector, and scalar search
 
 wodenbase combines [BM25 and BM25F full-text search](docs/fulltext-search.md),
-boolean search, query expansion, and word, `ngram` and mixed tokenization with
+boolean search, query expansion, and word, `ngram`, `mixed`, and `jieba` Chinese tokenization with
 native vector retrieval. Token inspection, score explanations and highlighting
 help tune keyword relevance. The SQL `RRF` expression
 fuses two to eight independently ranked lists using reciprocal rank fusion,

@@ -12352,7 +12352,7 @@ fn find_like_ngram_prefilter(
         let mut tokens = Vec::new();
         let mut seen = std::collections::HashSet::new();
         for segment in &segments {
-            for token in tokenizer.tokenize(segment) {
+            for token in tokenizer.tokenize(segment).ok()? {
                 if ngram_token_is_like_safe(column, &token) && seen.insert(token.clone()) {
                     tokens.push(token);
                     if tokens.len() >= 64 {

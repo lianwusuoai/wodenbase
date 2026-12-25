@@ -16,7 +16,7 @@ FT_TOKEN_TRACE(column [, sample])
 | Parameter | Required | Accepted Types | Description |
 | --- | --- | --- | --- |
 | `text` | Yes in standalone form | String | Text to analyze using the server defaults |
-| `parser` | No | String | `default`, `ngram` or `mixed` |
+| `parser` | No | String | `default`, `ngram`, `mixed` or `jieba` |
 | `n` | No | Positive integer | Character width for `ngram` or `mixed` |
 | `column` | Yes in indexed form | Text column | A field of a public FULLTEXT index |
 | `sample` | No | String | Replacement text to analyze using the index settings |
@@ -40,6 +40,11 @@ short_ngram
 ## Notes
 
 The `reason` field is `indexed`, `stopword`, `short_word`, `long_word` or `short_ngram`. Rejected candidates have JSON null for the key and position. Use a bare column to select its single-column index or the first public FULLTEXT index containing it. Literal input bypasses index collation. The examples assume the default token settings.
+
+[Jieba](../../fulltext-search.md#jieba-chinese-segmentation) can emit
+overlapping words. Use `start` and `end` to locate each source span.
+Consecutive `position` values alone do not establish phrase adjacency.
+A continuous CJK run longer than 65,536 Unicode characters returns error 1406.
 
 ## Related Functions
 

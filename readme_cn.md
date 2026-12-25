@@ -293,7 +293,7 @@ SESSION RESET GRAPH;
 
 ### 混合检索：图、全文、向量与标量检索
 
-wodenbase 将 [BM25 与 BM25F 全文检索](docs/fulltext-search.md)、布尔检索、查询扩展，以及词语、`ngram` 和混合分词，与原生向量检索结合。分词检查、评分解释和高亮帮助应用调优关键词相关性。
+wodenbase 将 [BM25 与 BM25F 全文检索](docs/fulltext-search.md)、布尔检索、查询扩展，以及词语、`ngram`、混合分词和 `jieba` 中文词典分词，与原生向量检索结合。分词检查、评分解释和高亮帮助应用调优关键词相关性。
 SQL `RRF` 表达式通过倒数排名融合，将两到八个独立排序列表合并，可在同一条 SQL 中融合通过 `GRAPH_TABLE` 执行的图检索、全文检索、向量相似性检索和标量排名，支持配置权重和可选的分支得分解释。
 详见[图检索分支指南](docs/hybrid-search.md#fuse-a-live-graph-branch)和[完整四路融合 SQL 示例](examples/graph-rag/fused.sql)。
 其结果可以继续用于普通连接、CTE、聚合和窗口函数。

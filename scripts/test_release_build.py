@@ -32,7 +32,8 @@ class SourceFingerprintTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         for name in ('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'build.rs',
-                     'src/lib.rs', 'assets/mysql80/fixture.json', 'tests/r/core.result',
+                     'assets/jieba_dict.txt.gz', 'src/lib.rs',
+                     'assets/mysql80/fixture.json', 'tests/r/core.result',
                      '.config/nextest.toml'):
             self.write(name, 'original')
 
@@ -55,6 +56,9 @@ class SourceFingerprintTests(unittest.TestCase):
         self.assertNotEqual(source_hash(self.root), original)
         self.write('tests/r/core.result', 'original')
         self.write('src/lib.rs', 'different implementation')
+        self.assertNotEqual(source_hash(self.root), original)
+        self.write('src/lib.rs', 'original')
+        self.write('assets/jieba_dict.txt.gz', 'updated dictionary')
         self.assertNotEqual(source_hash(self.root), original)
 
     def test_appledouble_source_is_rejected(self):

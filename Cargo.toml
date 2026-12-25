@@ -88,6 +88,7 @@ smallvec = { version = "1", features = ["serde"] }
 memchr = "2"
 simdutf8 = "0.1"
 num-bigint = { version = "0.4", features = ["serde"] }
+jieba-rs = { version = "=0.12.1", default-features = false }
 num-traits = "0.2"
 wodenbase-prime = { path = "crates/wodenbase-prime" }
 wodenbase-object-store = { path = "crates/wodenbase-object-store" }

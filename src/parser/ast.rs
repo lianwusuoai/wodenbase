@@ -1752,6 +1752,11 @@ pub enum AlterAction {
         charset: String,
         collation: Option<String>,
     },
+    /// Replace one Jieba index using a new or previously published dictionary.
+    RebuildJiebaIndex {
+        name: String,
+        change: Option<crate::storage::JiebaChange>,
+    },
     /// Rebuild one physical vector object without rewriting the table.
     RebuildVectorIndex {
         name: String,
@@ -1981,6 +1986,11 @@ pub struct FulltextSettings {
     pub min_token_size: Option<u32>,
     pub max_token_size: Option<u32>,
     pub ngram_size: Option<u32>,
+    /// None leaves the existing search-mode behavior unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jieba_primary_query: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jieba_dictionary: Option<std::sync::Arc<crate::storage::JiebaRevision>>,
     pub use_stopwords: Option<bool>,
     pub stopword_list: Option<Vec<String>>,
     pub positions: Option<bool>,

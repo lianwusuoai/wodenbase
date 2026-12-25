@@ -615,7 +615,7 @@ mod fulltext_build_tests {
     fn fulltext_encoded_tokens_match_canonical_keys_for_metadata_and_column_gaps() {
         let (_dir, engine) = fixture();
         let table = engine.database().table("ft_fixture").unwrap();
-        for parser in ["", "ngram", "mixed"] {
+        for parser in ["", "ngram", "mixed", "jieba"] {
             for stored_positions in [false, true] {
                 let mut index = table
                     .indexes

@@ -1451,9 +1451,7 @@ impl TableSchema {
                     continue;
                 }
                 let meta = index.fulltext.get_or_insert_with(Default::default);
-                let mut config = meta.clone();
-                config.corpus_id = 0;
-                config.snapshot_origin_txn_id = 0;
+                let config = meta.corpus_config();
                 let mut columns = index
                     .columns
                     .iter()
@@ -2562,6 +2560,13 @@ pub struct FulltextMeta {
     /// MySQL `WITH PARSER` name: empty = default whitespace/punctuation tokenizer, `"ngram"` = the ngram tokenizer.
     #[serde(default)]
     pub parser: String,
+    /// Jieba freezes the embedded dictionary, HMM and search-token semantics
+    /// together with the query policy. Earlier builds must reject policies
+    /// they cannot honor even when the posting layout is identical.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokenizer_version: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jieba_dictionary: Option<Arc<crate::storage::JiebaDictionary>>,
     /// ngram window size (only meaningful when `parser == "ngram"`). `None` uses the global default (legacy-index compat).
     #[serde(default)]
     pub ngram_size: Option<u32>,
@@ -2585,7 +2590,73 @@ pub struct FulltextMeta {
     pub position_gap: Option<u32>,
 }
 
+use super::fulltext::tokenizer::{
+    JIEBA_DICTIONARY_VERSION, JIEBA_PRIMARY_DICTIONARY_VERSION, JIEBA_PRIMARY_VERSION,
+    JIEBA_VERSION,
+};
+
 impl FulltextMeta {
+    pub(crate) fn dictionary_revision(&self) -> &Arc<crate::storage::JiebaRevision> {
+        match &self.jieba_dictionary {
+            Some(d) => &d.current,
+            None => crate::storage::JiebaRevision::base(),
+        }
+    }
+
+    // Keep historical overlays out of hot-path keys. Preserve the original
+    // serialization for v1/v2 and bind v3/v4 to the active digest only.
+    pub(crate) fn corpus_config(&self) -> (Self, Option<&str>) {
+        let mut meta = self.clone();
+        meta.corpus_id = 0;
+        meta.snapshot_origin_txn_id = 0;
+        meta.jieba_dictionary = None;
+        (
+            meta,
+            self.jieba_dictionary
+                .as_ref()
+                .map(|d| d.current.version.as_str()),
+        )
+    }
+
+    pub(crate) fn set_dictionary(&mut self, dictionary: Arc<crate::storage::JiebaDictionary>) {
+        let primary = self.jieba_query_mode() == Some("primary");
+        self.tokenizer_version = Some(if primary {
+            JIEBA_PRIMARY_DICTIONARY_VERSION
+        } else {
+            JIEBA_DICTIONARY_VERSION
+        });
+        self.jieba_dictionary = Some(dictionary);
+    }
+
+    pub(crate) fn valid_tokenizer(&self) -> bool {
+        match (
+            self.parser.as_str(),
+            self.tokenizer_version,
+            &self.jieba_dictionary,
+        ) {
+            ("" | "mixed" | "ngram", None, None)
+            | ("jieba", Some(JIEBA_VERSION | JIEBA_PRIMARY_VERSION), None) => true,
+            (
+                "jieba",
+                Some(JIEBA_DICTIONARY_VERSION | JIEBA_PRIMARY_DICTIONARY_VERSION),
+                Some(d),
+            ) => d.valid(),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn jieba_query_mode(&self) -> Option<&'static str> {
+        (self.parser == "jieba").then_some(
+            if matches!(
+                self.tokenizer_version,
+                Some(JIEBA_PRIMARY_VERSION | JIEBA_PRIMARY_DICTIONARY_VERSION)
+            ) {
+                "primary"
+            } else {
+                "search"
+            },
+        )
+    }
     pub(crate) fn from_parser(parser: &crate::parser::FulltextParser) -> Self {
         let mut meta = Self {
             parser: parser.name.clone(),
@@ -2595,6 +2666,13 @@ impl FulltextMeta {
             meta.min_token_size = options.min_token_size;
             meta.max_token_size = options.max_token_size;
             meta.ngram_size = options.ngram_size;
+            if options.jieba_primary_query == Some(true) {
+                meta.tokenizer_version =
+                    Some(crate::storage::fulltext::tokenizer::JIEBA_PRIMARY_VERSION);
+            }
+            if let Some(revision) = &options.jieba_dictionary {
+                meta.set_dictionary(crate::storage::JiebaDictionary::initial(revision.clone()));
+            }
             meta.use_stopwords = options.use_stopwords;
             meta.stopword_list.clone_from(&options.stopword_list);
             meta.positions = options.positions;
@@ -2611,6 +2689,8 @@ impl PartialEq for FulltextMeta {
         (
             self.collation_id,
             &self.parser,
+            self.tokenizer_version,
+            self.jieba_dictionary.as_ref().map(|d| &d.current.version),
             self.ngram_size,
             self.min_token_size,
             self.max_token_size,
@@ -2621,6 +2701,8 @@ impl PartialEq for FulltextMeta {
         ) == (
             other.collation_id,
             &other.parser,
+            other.tokenizer_version,
+            other.jieba_dictionary.as_ref().map(|d| &d.current.version),
             other.ngram_size,
             other.min_token_size,
             other.max_token_size,

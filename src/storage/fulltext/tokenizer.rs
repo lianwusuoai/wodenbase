@@ -5,13 +5,15 @@
 //! **The indexing side and the query side must use the same tokenizer and the same normalization
 //! rules**, otherwise matches are missed (false negatives). Normalization follows the persisted column collation.
 //!
-//! Two tokenizers, matching MySQL 8.0:
-//! - [`DefaultTokenizer`]: splits on Unicode non-alphanumeric boundaries, subject to min/max token size
-//!   and stopword filtering. Suited to whitespace-delimited languages such as English. CJK text here
-//!   falls into one overlong "token" (Chinese characters satisfy `is_alphanumeric()`), usually filtered
-//!   out by max_token_size, so Chinese must use ngram.
-//! - [`NgramTokenizer`]: `WITH PARSER ngram`, takes fixed-length n-grams (default 2) by sliding a window over `char`s,
-//!   targeting CJK. Token length is always n, **not subject to min/max token size**.
+//! Default words, ngrams, mixed-script windows and Jieba dictionary segmentation
+//! share the same fallible streaming interface for DDL, DML and queries.
+
+mod jieba;
+pub(crate) use jieba::{
+    jieba_words, prepare_jieba_rebuild, visit_jieba_spans, JiebaSpan, JIEBA_DICTIONARY_VERSION,
+    JIEBA_PRIMARY_DICTIONARY_VERSION, JIEBA_PRIMARY_VERSION, JIEBA_VERSION,
+};
+use jieba::{scan_jieba_spans, JiebaTokenizer};
 
 use crate::util::env::process_bool as parse_env_bool;
 use std::collections::HashSet;
@@ -51,6 +53,8 @@ pub struct TokenizerConfig {
     pub preserve_case: bool,
     stopword_weights: Option<(u16, std::sync::Arc<HashSet<Vec<u8>>>)>,
     custom_stopwords: bool,
+    primary_query: bool,
+    dictionary: Option<std::sync::Arc<crate::storage::JiebaRevision>>,
 }
 
 impl TokenizerConfig {
@@ -64,6 +68,8 @@ impl TokenizerConfig {
             preserve_case: false,
             stopword_weights: None,
             custom_stopwords: false,
+            primary_query: false,
+            dictionary: None,
         }
     }
 }
@@ -117,49 +123,98 @@ pub trait Tokenizer: Send + Sync {
     fn normalize_word(&self, word: &str) -> String {
         word.chars().flat_map(char::to_lowercase).collect()
     }
-    /// Split a piece of text into normalized tokens (duplicates included, order preserved).
-    fn tokenize(&self, text: &str) -> Vec<String>;
-    /// Unfiltered words for exact phrase verification. Ngram tokenizers retain
-    /// their established token adjacency semantics.
-    fn raw_tokens(&self, text: &str) -> Vec<String> {
+    fn jieba_config(&self) -> Option<&TokenizerConfig> {
+        None
+    }
+
+    /// A range on the first level supplies candidates. Multi-level
+    /// collations must also check every remaining level before scoring.
+    fn prefix_levels<'a>(&self, key: &'a str) -> [&'a str; 3] {
+        [key, "", ""]
+    }
+    fn matches_prefix(&self, token: &str, prefix: &str) -> bool {
+        self.prefix_levels(token)
+            .into_iter()
+            .zip(self.prefix_levels(prefix))
+            .all(|(value, part)| value.starts_with(part))
+    }
+
+    /// Query terms may be a subset of the indexed Search terms. All document
+    /// paths (including DML, statistics and feedback) use the original stream.
+    fn visit_query_tokens<'a>(
+        &self,
+        text: &'a str,
+        visit: &mut dyn FnMut(std::borrow::Cow<'a, str>, u64) -> Result<(), QueryError>,
+    ) -> Result<u64, QueryError> {
+        let Some(cfg) = self.jieba_config().filter(|cfg| cfg.primary_query) else {
+            return self.visit_positioned_tokens(text, visit);
+        };
+        Ok(scan_jieba_spans(
+            cfg,
+            &mut |sink| sink(text.as_bytes()),
+            ScanMode::PrimaryQuery,
+            |word, pos, _, _, _| {
+                visit(std::borrow::Cow::Owned(self.normalize_word(word)), pos)?;
+                Ok(ControlFlow::Continue(()))
+            },
+        )?
+        .0)
+    }
+
+    fn query_tokens(&self, text: &str) -> Result<Vec<String>, QueryError> {
+        self.collect_tokens(text, true)
+    }
+    fn tokenize(&self, text: &str) -> Result<Vec<String>, QueryError> {
+        self.collect_tokens(text, false)
+    }
+    fn collect_tokens(&self, text: &str, query: bool) -> Result<Vec<String>, QueryError> {
+        let mut tokens = Vec::new();
+        let mut retained = self
+            .jieba_config()
+            .map(|_| crate::engine::executor::mem_budget::ScopedCharge::tracked());
+        let mut collect = |term: std::borrow::Cow<'_, str>, _| {
+            if let Some(charge) = &mut retained {
+                charge.add_non_spillable(48 + term.len())?;
+            }
+            tokens.push(term.into_owned());
+            Ok(())
+        };
+        if query {
+            self.visit_query_tokens(text, &mut collect)?;
+        } else {
+            self.visit_positioned_tokens(text, &mut collect)?;
+        }
+        Ok(tokens)
+    }
+    /// Unfiltered words for exact phrase verification.
+    fn raw_tokens(&self, text: &str) -> Result<Vec<String>, QueryError> {
         let mut tokens = Vec::new();
         let _ = self.visit_raw_tokens(text, &mut |token| {
             tokens.push(token.to_owned());
             ControlFlow::Continue(())
-        });
-        tokens
+        })?;
+        Ok(tokens)
     }
     fn visit_raw_tokens(
         &self,
         text: &str,
         visit: &mut dyn FnMut(&str) -> ControlFlow<()>,
-    ) -> ControlFlow<()>;
-    /// Raw word offsets must survive stopword and length filtering.
-    fn positioned_tokens(&self, text: &str) -> (Vec<(String, u64)>, u64) {
-        let tokens = self.tokenize(text);
-        let extent = tokens.len() as u64;
-        (
-            tokens
-                .into_iter()
-                .enumerate()
-                .map(|(i, t)| (t, i as u64))
-                .collect(),
-            extent,
-        )
+    ) -> Result<ControlFlow<()>, QueryError>;
+
+    /// Offsets include filtered words, preserving gaps between indexed terms.
+    fn positioned_tokens(&self, text: &str) -> Result<(Vec<(String, u64)>, u64), QueryError> {
+        let mut tokens = Vec::new();
+        let extent = self.visit_positioned_tokens(text, &mut |term, pos| {
+            tokens.push((term.into_owned(), pos));
+            Ok(())
+        })?;
+        Ok((tokens, extent))
     }
-    /// Visit indexed terms with their original word offsets. The returned
-    /// extent includes filtered words and keeps multi-column offsets stable.
     fn visit_positioned_tokens<'a>(
         &self,
         text: &'a str,
         visit: &mut dyn FnMut(std::borrow::Cow<'a, str>, u64) -> Result<(), QueryError>,
-    ) -> Result<u64, QueryError> {
-        let (tokens, extent) = self.positioned_tokens(text);
-        for (token, position) in tokens {
-            visit(std::borrow::Cow::Owned(token), position)?;
-        }
-        Ok(extent)
-    }
+    ) -> Result<u64, QueryError>;
     fn visit_indexed_chunks(
         &self,
         input: &mut ChunkSource<'_>,
@@ -236,6 +291,7 @@ fn next_token_offset(offset: &mut u64) -> Result<u64, QueryError> {
 pub fn build_tokenizer(parser_name: &str, ngram_size: Option<usize>) -> Box<dyn Tokenizer> {
     let cfg = global_config().clone();
     match parser_name {
+        "jieba" => Box::new(JiebaTokenizer { cfg }),
         "mixed" => {
             let n = ngram_size.unwrap_or(cfg.ngram_size).max(1);
             Box::new(MixedTokenizer {
@@ -261,6 +317,7 @@ pub fn build_tokenizer_from_meta(
 ) -> Box<dyn Tokenizer> {
     let cfg = config_for_meta(meta);
     let tokenizer: Box<dyn Tokenizer> = match meta.parser.as_str() {
+        "jieba" => Box::new(JiebaTokenizer { cfg }),
         "mixed" => Box::new(MixedTokenizer { cfg }),
         "ngram" => Box::new(NgramTokenizer {
             n: cfg.ngram_size,
@@ -295,6 +352,8 @@ fn config_for_meta(meta: &crate::storage::schema::FulltextMeta) -> TokenizerConf
             .unwrap_or(global.ngram_size),
         use_stopwords: meta.use_stopwords.unwrap_or(global.use_stopwords),
         custom_stopwords: meta.stopword_list.is_some(),
+        primary_query: meta.jieba_query_mode() == Some("primary"),
+        dictionary: meta.jieba_dictionary.as_ref().map(|d| d.current.clone()),
         stopword_weights: meta.collation_id.and_then(|id| {
             if let Some(words) = &meta.stopword_list {
                 let weights = words
@@ -324,6 +383,9 @@ fn config_for_meta(meta: &crate::storage::schema::FulltextMeta) -> TokenizerConf
 /// process defaults change. Explicit index settings and `parser` are preserved.
 pub fn snapshot_tokenizer_config_into(meta: &mut crate::storage::schema::FulltextMeta) {
     let g = global_config();
+    if meta.parser == "jieba" && meta.tokenizer_version.is_none() {
+        meta.tokenizer_version = Some(JIEBA_VERSION);
+    }
     if meta.ngram_size.is_none() {
         meta.ngram_size = Some(u32::try_from(g.ngram_size).expect("validated FULLTEXT size"));
     }
@@ -446,39 +508,25 @@ impl Tokenizer for DefaultTokenizer {
             word.chars().flat_map(char::to_lowercase).collect()
         }
     }
-    fn tokenize(&self, text: &str) -> Vec<String> {
-        self.positioned_tokens(text)
-            .0
-            .into_iter()
-            .map(|(token, _)| token)
-            .collect()
-    }
 
     fn visit_raw_tokens(
         &self,
         text: &str,
         visit: &mut dyn FnMut(&str) -> ControlFlow<()>,
-    ) -> ControlFlow<()> {
+    ) -> Result<ControlFlow<()>, QueryError> {
         for word in default_words(text) {
-            if self.cfg.preserve_case {
-                visit(word)?;
+            let flow = if self.cfg.preserve_case {
+                visit(word)
             } else {
-                visit(&self.normalize_word(word))?;
+                visit(&self.normalize_word(word))
+            };
+            if flow.is_break() {
+                return Ok(flow);
             }
         }
-        ControlFlow::Continue(())
+        Ok(ControlFlow::Continue(()))
     }
 
-    fn positioned_tokens(&self, text: &str) -> (Vec<(String, u64)>, u64) {
-        let mut tokens = Vec::new();
-        let extent = self
-            .visit_positioned_tokens(text, &mut |token, position| {
-                tokens.push((token.into_owned(), position));
-                Ok(())
-            })
-            .expect("collecting tokens is infallible");
-        (tokens, extent)
-    }
     fn visit_positioned_tokens<'a>(
         &self,
         text: &'a str,
@@ -659,42 +707,62 @@ impl Tokenizer for CollatedTokenizer {
                 visit(&self.normalize(term), offset)
             })
     }
+    fn prefix_levels<'a>(&self, key: &'a str) -> [&'a str; 3] {
+        if self.collation_id != crate::charset::UTF8MB4_0900_AS_CS_ID
+            || self.jieba_config().is_none()
+        {
+            return [key, "", ""];
+        }
+        // 0900_as_cs keys contain three big-endian u16 weight sequences.
+        // normalize_key maps each byte to one private-use scalar for this
+        // collation. Split at zero *weights*, never at an unaligned byte pair.
+        let mut levels = ["", "", ""];
+        let mut rest = key;
+        for level in &mut levels[..2] {
+            let Some((offset, _)) = rest
+                .char_indices()
+                .step_by(2)
+                .find(|(at, _)| rest[*at..].starts_with("\u{e000}\u{e000}"))
+            else {
+                return [key, "", ""];
+            };
+            *level = &rest[..offset];
+            rest = &rest[offset + "\u{e000}\u{e000}".len()..];
+        }
+        levels[2] = rest;
+        levels
+    }
+    fn jieba_config(&self) -> Option<&TokenizerConfig> {
+        self.tokenizer.jieba_config()
+    }
     fn ngram_size(&self) -> Option<usize> {
         self.tokenizer.ngram_size()
     }
     fn normalize_word(&self, word: &str) -> String {
         self.normalize(&self.tokenizer.normalize_word(word))
     }
-    fn tokenize(&self, text: &str) -> Vec<String> {
-        self.tokenizer
-            .tokenize(text)
-            .into_iter()
-            .map(|token| self.normalize(&token))
-            .collect()
-    }
     fn visit_raw_tokens(
         &self,
         text: &str,
         visit: &mut dyn FnMut(&str) -> ControlFlow<()>,
-    ) -> ControlFlow<()> {
+    ) -> Result<ControlFlow<()>, QueryError> {
         self.tokenizer
             .visit_raw_tokens(text, &mut |token| visit(&self.normalize(token)))
-    }
-    fn positioned_tokens(&self, text: &str) -> (Vec<(String, u64)>, u64) {
-        let (tokens, extent) = self.tokenizer.positioned_tokens(text);
-        (
-            tokens
-                .into_iter()
-                .map(|(token, pos)| (self.normalize(&token), pos))
-                .collect(),
-            extent,
-        )
     }
     fn visit_positioned_tokens<'a>(
         &self,
         text: &'a str,
         visit: &mut dyn FnMut(std::borrow::Cow<'a, str>, u64) -> Result<(), QueryError>,
     ) -> Result<u64, QueryError> {
+        if self.jieba_config().is_some() {
+            // Normalize borrowed Jieba slices before allocating owned keys.
+            return self.tokenizer.visit_indexed_chunks(
+                &mut |push| push(text.as_bytes()),
+                &mut |token, position| {
+                    visit(std::borrow::Cow::Owned(self.normalize(token)), position)
+                },
+            );
+        }
         self.tokenizer
             .visit_positioned_tokens(text, &mut |token, position| {
                 visit(std::borrow::Cow::Owned(self.normalize(&token)), position)
@@ -720,6 +788,8 @@ struct MixedTokenizer {
 enum ScanMode {
     Index,
     Raw,
+    Primary,
+    PrimaryQuery,
     Trace,
 }
 
@@ -851,26 +921,32 @@ pub(crate) fn visit_token_spans(
 ) -> Result<(), QueryError> {
     let cfg = config_for_meta(meta);
     let collator = meta.collation_id.map(|id| (id, ascii_weight_alphabet(id)));
-    let _ = scan_spans(
-        &cfg,
-        &meta.parser,
-        &mut |sink| sink(text.as_bytes()),
-        if trace {
-            ScanMode::Trace
+    let scan_mode = if trace {
+        ScanMode::Trace
+    } else {
+        ScanMode::Index
+    };
+    let emit = |word: &str, pos: u64, start: usize, end: usize, reason: Option<&'static str>| {
+        if reason.is_some() {
+            visit("", pos, start, end, reason)?;
+        } else if let Some((id, alphabet)) = &collator {
+            visit(&normalize_key(word, *id, alphabet), pos, start, end, None)?;
         } else {
-            ScanMode::Index
-        },
-        |word, pos, start, end, reason| {
-            if reason.is_some() {
-                visit("", pos, start, end, reason)?;
-            } else if let Some((id, alphabet)) = &collator {
-                visit(&normalize_key(word, *id, alphabet), pos, start, end, None)?;
-            } else {
-                visit(word, pos, start, end, None)?;
-            }
-            Ok(ControlFlow::Continue(()))
-        },
-    )?;
+            visit(word, pos, start, end, None)?;
+        }
+        Ok(ControlFlow::Continue(()))
+    };
+    if meta.parser == "jieba" {
+        let _ = scan_jieba_spans(&cfg, &mut |sink| sink(text.as_bytes()), scan_mode, emit)?;
+    } else {
+        let _ = scan_spans(
+            &cfg,
+            &meta.parser,
+            &mut |sink| sink(text.as_bytes()),
+            scan_mode,
+            emit,
+        )?;
+    }
     Ok(())
 }
 
@@ -885,28 +961,11 @@ impl Tokenizer for MixedTokenizer {
             word.chars().flat_map(char::to_lowercase).collect()
         }
     }
-    fn tokenize(&self, text: &str) -> Vec<String> {
-        self.positioned_tokens(text)
-            .0
-            .into_iter()
-            .map(|x| x.0)
-            .collect()
-    }
-    fn positioned_tokens(&self, text: &str) -> (Vec<(String, u64)>, u64) {
-        let mut words = Vec::new();
-        let n = self
-            .visit_indexed_chunks(&mut |sink| sink(text.as_bytes()), &mut |word, pos| {
-                words.push((word.to_owned(), pos));
-                Ok(())
-            })
-            .expect("valid UTF-8");
-        (words, n)
-    }
     fn visit_raw_tokens(
         &self,
         text: &str,
         visit: &mut dyn FnMut(&str) -> ControlFlow<()>,
-    ) -> ControlFlow<()> {
+    ) -> Result<ControlFlow<()>, QueryError> {
         scan_spans(
             &self.cfg,
             "mixed",
@@ -914,8 +973,7 @@ impl Tokenizer for MixedTokenizer {
             ScanMode::Raw,
             |word, _, _, _, _| Ok(visit(word)),
         )
-        .expect("valid UTF-8")
-        .1
+        .map(|(_, flow)| flow)
     }
     fn visit_positioned_tokens<'a>(
         &self,
@@ -1032,21 +1090,13 @@ impl Tokenizer for NgramTokenizer {
             word.chars().flat_map(char::to_lowercase).collect()
         }
     }
-    fn tokenize(&self, text: &str) -> Vec<String> {
-        let mut out = Vec::new();
-        let _ = self.visit_ngrams(text, |token| {
-            out.push(token);
-            ControlFlow::<()>::Continue(())
-        });
-        out
-    }
 
     fn visit_raw_tokens(
         &self,
         text: &str,
         visit: &mut dyn FnMut(&str) -> ControlFlow<()>,
-    ) -> ControlFlow<()> {
-        self.visit_ngrams(text, |token| visit(&token))
+    ) -> Result<ControlFlow<()>, QueryError> {
+        Ok(self.visit_ngrams(text, |token| visit(&token)))
     }
 
     fn visit_positioned_tokens<'a>(
@@ -1079,7 +1129,7 @@ mod tests {
 
     #[test]
     fn positioned_visitors_abort_on_the_first_error() {
-        for parser in ["", "ngram", "mixed"] {
+        for parser in ["", "ngram", "mixed", "jieba"] {
             for collation_id in [None, Some(255)] {
                 let meta = crate::storage::schema::FulltextMeta {
                     parser: parser.to_owned(),
@@ -1102,7 +1152,7 @@ mod tests {
     #[test]
     fn fulltext_stream_chunks_preserve_tokens_and_offsets() {
         let input = "a AND naïve İSTANBUL alphabet alpha_beta 中文词 北京 ΑΒΓ𐐀";
-        for parser in ["", "ngram", "mixed"] {
+        for parser in ["", "ngram", "mixed", "jieba"] {
             for collation_id in [None, Some(45), Some(255)] {
                 let meta = crate::storage::schema::FulltextMeta {
                     parser: parser.into(),
@@ -1113,7 +1163,7 @@ mod tests {
                     ..Default::default()
                 };
                 let tokenizer = build_tokenizer_from_meta(&meta);
-                let expected = tokenizer.positioned_tokens(input);
+                let expected = tokenizer.positioned_tokens(input).unwrap();
                 for size in [1, 2, 3, 5, 11, 64] {
                     let mut actual = Vec::new();
                     let extent = tokenizer
@@ -1141,7 +1191,7 @@ mod tests {
     #[test]
     fn fulltext_mixed_streamed_offsets_agree_with_original_and_filtered_tokens() {
         let sample = "cafe\u{301}数据库 Rust42系统 a the X 检 査日本語 ABC9 i\u{307}stanbul \u{301}abc a\u{301}b";
-        for parser in ["", "ngram", "mixed"] {
+        for parser in ["", "ngram", "mixed", "jieba"] {
             for id in [None, Some(255), Some(46)] {
                 let meta = crate::storage::FulltextMeta {
                     parser: parser.into(),
@@ -1150,7 +1200,7 @@ mod tests {
                     ..Default::default()
                 };
                 let tokenizer = build_tokenizer_from_meta(&meta);
-                let expected = tokenizer.positioned_tokens(sample);
+                let expected = tokenizer.positioned_tokens(sample).unwrap();
                 let mut terms = Vec::new();
                 let extent = tokenizer
                     .visit_indexed_chunks(
@@ -1180,6 +1230,7 @@ mod tests {
                 if parser == "mixed" {
                     assert!(tokenizer
                         .tokenize(sample)
+                        .unwrap()
                         .contains(&tokenizer.normalize_word("cafe\u{301}")));
                 }
             }
@@ -1196,6 +1247,8 @@ mod tests {
                 preserve_case: false,
                 stopword_weights: None,
                 custom_stopwords: false,
+                primary_query: false,
+                dictionary: None,
             },
         }
     }
@@ -1211,6 +1264,8 @@ mod tests {
                 preserve_case: false,
                 stopword_weights: None,
                 custom_stopwords: false,
+                primary_query: false,
+                dictionary: None,
             },
         }
     }
@@ -1219,7 +1274,7 @@ mod tests {
     fn default_lowercases_and_splits() {
         // Filter stopword the; retain other words lowercased.
         assert_eq!(
-            default_tok().tokenize("The Quick Brown FOX!"),
+            default_tok().tokenize("The Quick Brown FOX!").unwrap(),
             vec!["quick", "brown", "fox"]
         );
     }
@@ -1227,15 +1282,15 @@ mod tests {
     #[test]
     fn default_filters_short_and_stopwords() {
         // Only short words or stopwords yields no tokens.
-        assert!(default_tok().tokenize("a an be of to").is_empty());
+        assert!(default_tok().tokenize("a an be of to").unwrap().is_empty());
         // Two-character ox is below minimum length three and is filtered.
-        assert_eq!(default_tok().tokenize("ox cat"), vec!["cat"]);
+        assert_eq!(default_tok().tokenize("ox cat").unwrap(), vec!["cat"]);
     }
 
     #[test]
     fn default_preserves_duplicates_and_order() {
         assert_eq!(
-            default_tok().tokenize("cat dog cat"),
+            default_tok().tokenize("cat dog cat").unwrap(),
             vec!["cat", "dog", "cat"]
         );
     }
@@ -1243,9 +1298,12 @@ mod tests {
     #[test]
     fn ngram_cjk_sliding_window() {
         // Multibyte-safe slicing uses characters, not bytes.
-        assert_eq!(ngram_tok(2).tokenize("数据库"), vec!["数据", "据库"]);
         assert_eq!(
-            ngram_tok(2).tokenize("全文检索"),
+            ngram_tok(2).tokenize("数据库").unwrap(),
+            vec!["数据", "据库"]
+        );
+        assert_eq!(
+            ngram_tok(2).tokenize("全文检索").unwrap(),
             vec!["全文", "文检", "检索"]
         );
     }
@@ -1253,18 +1311,50 @@ mod tests {
     #[test]
     fn ngram_segments_on_non_alnum() {
         // Split at whitespace/punctuation, then generate ngrams independently inside each segment.
-        assert_eq!(ngram_tok(2).tokenize("数据 检索"), vec!["数据", "检索"]);
+        assert_eq!(
+            ngram_tok(2).tokenize("数据 检索").unwrap(),
+            vec!["数据", "检索"]
+        );
     }
 
     #[test]
     fn ngram_short_segment_yields_nothing() {
         // Segments shorter than n emit nothing.
-        assert!(ngram_tok(2).tokenize("我").is_empty());
-        assert_eq!(ngram_tok(2).tokenize("我们好"), vec!["我们", "们好"]);
+        assert!(ngram_tok(2).tokenize("我").unwrap().is_empty());
+        assert_eq!(
+            ngram_tok(2).tokenize("我们好").unwrap(),
+            vec!["我们", "们好"]
+        );
     }
 
     #[test]
     fn ngram_lowercases_ascii() {
-        assert_eq!(ngram_tok(2).tokenize("AB"), vec!["ab"]);
+        assert_eq!(ngram_tok(2).tokenize("AB").unwrap(), vec!["ab"]);
+    }
+
+    #[test]
+    fn jieba_segments_industrial_chinese_and_codes() {
+        let tok = build_tokenizer("jieba", None);
+        let t1 = tok.tokenize("内六角圆柱头螺栓 M8×30 304不锈钢").unwrap();
+        assert!(t1.contains(&"螺栓".to_string()), "got {t1:?}");
+        assert!(t1.contains(&"304".to_string()), "got {t1:?}");
+
+        let t2 = tok
+            .tokenize("伺服电机驱动轴 SKF-6308 粤B12345 温升过快")
+            .unwrap();
+        assert!(
+            t2.contains(&"轴".to_string()),
+            "single-char 轴 missing: {t2:?}"
+        );
+        assert!(t2.contains(&"skf".to_string()), "got {t2:?}");
+        assert!(t2.contains(&"6308".to_string()), "got {t2:?}");
+        assert!(t2.contains(&"b12345".to_string()), "got {t2:?}");
+        assert!(t2.contains(&"驱动".to_string()), "got {t2:?}");
+
+        let t3 = tok.tokenize("单独的 轴 字测试").unwrap();
+        assert!(
+            t3.contains(&"轴".to_string()),
+            "standalone 轴 missing: {t3:?}"
+        );
     }
 }

@@ -20,6 +20,7 @@ Modifies table structure, constraints, indexes, partitions, and table options.
                               | 'CHECK' <identifier> )
                    | 'RENAME' [ 'TO' | 'AS' ] <qualified-name>
                    | 'CONVERT TO CHARACTER SET' <charset> [ 'COLLATE' <collation> ]
+                   | 'ALTER INDEX' <identifier> 'REBUILD' [ 'WITH' '(' <dictionary-options> ')' ]
                    | 'FORCE'
                    | 'ALGORITHM' [ '=' ] ( 'DEFAULT' | 'INSTANT' | 'INPLACE' | 'COPY' )
                    | 'LOCK' [ '=' ] ( 'DEFAULT' | 'NONE' | 'SHARED' | 'EXCLUSIVE' )
@@ -29,6 +30,7 @@ Modifies table structure, constraints, indexes, partitions, and table options.
 
 ## Behavior and Limitations
 
+- [Jieba dictionary rebuild](../../fulltext-search.md#jieba-dictionaries-and-online-rebuilds) accepts a single persistent index with `ALGORITHM=INPLACE, LOCK=NONE` or defaults. Use `dictionary`, `user_dictionary` and an optional content pin, or a retained `dictionary_version` alone. A bare rebuild keeps the current dictionary. Vector indexes have [separate rebuild rules](../../vector-indexes.md#rebuilding-a-vector-index).
 - `FORCE` performs a physical rebuild through the COPY generation pipeline. It preserves the logical definition and data; unsupported storage/lock combinations fail explicitly.
 - An ALTER option cannot include an AS SELECT query. ORDER BY validates the requested column and reports a warning because the heap has no clustered order.
 - Online DDL uses jobs to manage progress; COPY uses a shadow generation, and online index builds retain the heap while building private trees or ANN graphs. Progress can be monitored through information_schema.WB_DDL_JOBS.
