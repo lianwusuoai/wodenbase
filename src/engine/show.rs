@@ -2511,6 +2511,14 @@ pub(crate) fn create_table_sql_with_auto_increment(
                 if meta.jieba_query_mode() == Some("primary") {
                     width.push_str(", query_mode='primary'");
                 }
+                if let Some(dict) = &meta.jieba_dictionary {
+                    let rev = &dict.current;
+                    width.push_str(&format!(", dictionary='{}'", rev.profile));
+                    if !rev.words.is_empty() {
+                        width.push_str(&format!(", user_dictionary='{}'", rev.words));
+                    }
+                    width.push_str(&format!(", dictionary_version='{}'", rev.version));
+                }
                 // Dictionary entries contain only word characters and the
                 // output separator is a single ASCII space.
                 let list = meta

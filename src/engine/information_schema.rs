@@ -7847,6 +7847,21 @@ fn innodb_ft_config_rows(db: &Database) -> Result<Vec<Vec<Value>>, QueryError> {
         ]);
         if let Some(mode) = meta.jieba_query_mode() {
             rows.push(vec![s("query_mode"), s(mode)]);
+            let rev = meta.dictionary_revision();
+            rows.push(vec![s("dictionary"), s(&rev.profile)]);
+            rows.push(vec![s("dictionary_version"), s(&rev.version)]);
+            rows.push(vec![
+                s("user_dictionary_entries"),
+                s(&rev.words.split_whitespace().count().to_string()),
+            ]);
+            if let Some(dict) = &meta.jieba_dictionary {
+                for (i, old) in dict.previous.iter().enumerate() {
+                    rows.push(vec![
+                        s(&format!("dictionary_previous_{}", i + 1)),
+                        s(&old.version),
+                    ]);
+                }
+            }
         }
     }
     Ok(rows)

@@ -56,6 +56,28 @@ fn read_compatible_column_action(stmt: &AlterTable) -> Option<&AlterAction> {
     }
 }
 
+/// Bare ALTER INDEX ... REBUILD predates Jieba. Bind its overloaded target
+/// using the locked table definition, identically for EXPLAIN and execution.
+pub(super) fn bind_jieba_rebuild(table: &TableSchema, stmt: &AlterTable) -> Option<AlterTable> {
+    let [AlterAction::RebuildVectorIndex {
+        name,
+        partition: None,
+    }] = stmt.actions.as_slice()
+    else {
+        return None;
+    };
+    table.iter_public_indexes().find(|i| {
+        i.name.eq_ignore_ascii_case(name)
+            && i.fulltext.as_ref().is_some_and(|m| m.parser == "jieba")
+    })?;
+    let mut bound = stmt.clone();
+    bound.actions[0] = AlterAction::RebuildJiebaIndex {
+        name: name.clone(),
+        change: None,
+    };
+    Some(bound)
+}
+
 pub(super) fn plan_persistent_alter(
     db: &Database,
     session: &SessionContext,
@@ -88,10 +110,13 @@ pub(super) fn plan_persistent_alter(
             .all(|a| matches!(a, AlterAction::AddIndex(_)))
         && stmt.partition_actions.is_empty()
         && stmt.algorithm != AlterAlgorithm::Copy;
-    let online_indexes = indexes
-        && stmt.actions.iter().all(
-            |a| matches!(a, AlterAction::AddIndex(i) if Database::online_index_type_supported(&i.index_type)),
-        );
+    let rebuild = matches!(
+        stmt.actions.as_slice(),
+        [AlterAction::RebuildJiebaIndex { .. }]
+    );
+    let online_indexes = rebuild || (indexes && stmt.actions.iter().all(
+        |a| matches!(a, AlterAction::AddIndex(i) if Database::online_index_type_supported(&i.index_type)),
+    ));
     // A later action can bind a column introduced by an earlier action. Such
     // actions cannot be classified against the live source descriptor. The
     // private compound candidate owns their type/dependency validation and is
@@ -399,6 +424,24 @@ pub(super) fn validate_alter_shape(
     temporary: bool,
 ) -> Result<(), QueryError> {
     Database::validate_alter_identifiers(&stmt.actions)?;
+    if stmt
+        .actions
+        .iter()
+        .any(|a| matches!(a, AlterAction::RebuildJiebaIndex { .. }))
+        && (temporary
+            || stmt.actions.len() != 1
+            || !stmt.partition_actions.is_empty()
+            || !matches!(
+                stmt.algorithm,
+                AlterAlgorithm::Default | AlterAlgorithm::Inplace
+            )
+            || !matches!(stmt.lock, AlterLock::Default | AlterLock::None))
+    {
+        return Err(error(
+            crate::error::catalog::ER_ALTER_OPERATION_NOT_SUPPORTED_REASON,
+            "Jieba REBUILD requires one persistent index, ALGORITHM=INPLACE and LOCK=NONE",
+        ));
+    }
     if stmt.algorithm == AlterAlgorithm::Instant && stmt.lock != AlterLock::Default {
         return Err(error(
             crate::error::catalog::ER_WRONG_USAGE,
@@ -545,6 +588,8 @@ pub(super) fn explain_alter_table(
 ) -> Result<QueryResponse, QueryError> {
     let name = qualify_table_name(session, &stmt.table);
     let table = db.table(&name)?;
+    let bound = bind_jieba_rebuild(&table, stmt);
+    let stmt = bound.as_ref().unwrap_or(stmt);
     validate_alter_shape(session, &table, stmt, session.has_temp_table(&stmt.table))?;
     let (kind, algo, mdl) = if session.has_temp_table(&stmt.table) {
         (
@@ -584,7 +629,9 @@ pub(super) fn explain_alter_table(
             } else if stmt.actions.iter().any(|action| {
                 matches!(
                     action,
-                    AlterAction::AddIndex(_) | AlterAction::RebuildVectorIndex { .. }
+                    AlterAction::AddIndex(_)
+                        | AlterAction::RebuildVectorIndex { .. }
+                        | AlterAction::RebuildJiebaIndex { .. }
                 )
             }) {
                 "INDEX_BUILD"

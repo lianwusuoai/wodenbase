@@ -992,6 +992,65 @@ impl Database {
         self.build_indexes_online(self.table(table_name)?, indexes, options, owner, allow_dml, None)
     }
 
+    fn jieba_rebuild_target(
+        source: &TableSchema,
+        name: &str,
+        change: Option<&crate::storage::JiebaChange>,
+    ) -> Result<(IndexSchema, IndexSchema), QueryError> {
+        let old = source
+            .iter_public_indexes()
+            .find(|i| i.name.eq_ignore_ascii_case(name))
+            .ok_or_else(|| {
+                error(
+                    crate::error::catalog::ER_KEY_DOES_NOT_EXITS,
+                    format!("Unknown index '{name}'"),
+                )
+            })?;
+        let mut candidate = old.clone();
+        let meta = candidate
+            .fulltext
+            .as_mut()
+            .filter(|m| m.parser == "jieba")
+            .ok_or_else(|| {
+                error(
+                    crate::error::catalog::ER_WRONG_ARGUMENTS,
+                    "Dictionary REBUILD requires a Jieba FULLTEXT index",
+                )
+            })?;
+        if let Some(change) = change {
+            let state = meta.jieba_dictionary.clone().unwrap_or_else(|| {
+                crate::storage::JiebaDictionary::initial(meta.dictionary_revision().clone())
+            });
+            meta.set_dictionary(state.replace(change)?);
+        }
+        // Allocate a new tree. Equivalent live corpora may be shared, but
+        // a changed dictionary must never inherit the source counters.
+        meta.corpus_id = 0;
+        candidate.index_id = 0;
+        Ok((old.clone(), candidate))
+    }
+
+    pub(crate) fn rebuild_jieba_online(
+        &self,
+        table_name: &str,
+        name: &str,
+        change: Option<&crate::storage::JiebaChange>,
+        options: IndexBuildOptions,
+        owner: u64,
+    ) -> Result<(), QueryError> {
+        let source = self.table(table_name)?;
+        let (old, candidate) = Self::jieba_rebuild_target(&source, name, change)?;
+        let final_name = old.name.clone();
+        self.build_indexes_online(
+            source,
+            vec![candidate],
+            options,
+            owner,
+            true,
+            Some((old, final_name)),
+        )
+    }
+
     pub(crate) fn replace_index_scope_online(
         &self,
         table_name: &str,
@@ -1570,6 +1629,16 @@ impl Database {
                             } else {
                                 index.readable_from_scn = readable_from_scn;
                             }
+                        }
+                    }
+                    // Preserve index selection priority for MATCH and previews.
+                    if let Some((old, final_name)) = replacement.as_ref().filter(|(old, _)| old.is_fulltext()) {
+                        if let (Some(slot), Some(pos)) = (
+                            source.indexes.iter().position(|i| i.index_id == old.index_id),
+                            table.indexes.iter().position(|i| i.name == *final_name),
+                        ) {
+                            let replacement = table.indexes.remove(pos);
+                            table.indexes.insert(slot, replacement);
                         }
                     }
                     if let Some(pending) = table.pending_primary_key.take() {

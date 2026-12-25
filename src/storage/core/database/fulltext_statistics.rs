@@ -34,10 +34,12 @@ fn fulltext_corpus_definition(
         .map(|name| table.column_index(name).map(|p| table.columns[p].column_id))
         .collect::<Result<Vec<_>, _>>()?;
     columns.sort_unstable();
-    let mut meta = index.fulltext.clone().unwrap_or_default();
-    meta.corpus_id = 0;
-    meta.snapshot_origin_txn_id = 0;
-    let bytes = serde_json::to_vec(&(columns, meta)).map_err(fulltext_statistics_error)?;
+    let default_meta = crate::storage::FulltextMeta::default();
+    let (meta, version) = index.fulltext.as_ref().unwrap_or(&default_meta).corpus_config();
+    let bytes = match version {
+        Some(digest) => serde_json::to_vec(&(columns, meta, digest)),
+        None => serde_json::to_vec(&(columns, meta)),
+    }.map_err(fulltext_statistics_error)?;
     if bytes.len() > 8192 {
         return Err(fulltext_statistics_error(
             "corpus definition exceeds dictionary capacity",

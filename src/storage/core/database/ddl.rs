@@ -4602,6 +4602,10 @@ impl Database {
         if actions.len() <= 1 && !matches!(actions.first(), Some(A::DropColumn(_))) {
             // EXPLAIN never reaches the physical rebuild. Check its index and
             // leaf binding here using the same resolver as execution.
+            if let [A::RebuildJiebaIndex { name, change }] = actions {
+                let table = self.table(table_name)?;
+                Self::jieba_rebuild_target(&table, name, change.as_ref())?;
+            }
             if let [A::RebuildVectorIndex { name, partition }] = actions {
                 let table = self.table(table_name)?;
                 Self::vector_rebuild_target(&table, name, partition.as_deref())?;
@@ -4917,6 +4921,10 @@ impl Database {
                 A::DropForeignKey { .. } | A::DropCheck { .. } => {
                     self.apply_compound_catalog_action(&mut candidate, action)?;
                 }
+                A::RebuildJiebaIndex { .. } => return Err(error(
+                    crate::error::catalog::ER_NOT_SUPPORTED_YET,
+                    "Jieba REBUILD must be a single action",
+                )),
                 A::RebuildVectorIndex { name, partition } => {
                     Self::vector_rebuild_target(&candidate, name, partition.as_deref())?;
                 }
@@ -4960,7 +4968,7 @@ impl Database {
                 }
                 A::ChangeColumn { new_def, .. } => validate_mysql_column_identifier(&new_def.name)?,
                 A::RenameColumn { new_name, .. } => validate_mysql_column_identifier(new_name)?,
-                A::RenameIndex { new_name, .. } => {
+                A::RenameIndex { new_name, .. } | A::RebuildJiebaIndex { name: new_name, .. } => {
                     validate_mysql_identifier(new_name)?
                 }
                 A::RenameTable { new_name } => {
@@ -7352,6 +7360,7 @@ impl Database {
             | A::RenameColumn { .. }
             | A::RenameIndex { .. }
             | A::RenameTable { .. }
+            | A::RebuildJiebaIndex { .. }
             | A::RebuildVectorIndex { .. }
             | A::Noop { .. } => Ok(false),
             A::Rebuild | A::ConvertToCharset { .. } => Ok(true),
@@ -15382,12 +15391,7 @@ impl Database {
                                 .collect::<Vec<_>>(),
                         )
                         .expect("serializable index expressions"),
-                        serde_json::to_string(&idx.fulltext.as_ref().map(|meta| {
-                            let mut meta = meta.clone();
-                            meta.corpus_id = 0;
-                            meta.snapshot_origin_txn_id = 0;
-                            meta
-                        }))
+                        serde_json::to_string(&idx.fulltext.as_ref().map(|meta| meta.corpus_config()))
                         .expect("serializable fulltext metadata"),
                     )
                 })

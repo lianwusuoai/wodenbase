@@ -2494,17 +2494,7 @@ fn reconstruct_index(
         && fulltext.as_ref().is_none_or(|meta| {
             meta.corpus_id == 0
                 || meta.snapshot_origin_txn_id == u64::MAX
-                || !matches!(
-                    (meta.parser.as_str(), meta.tokenizer_version),
-                    ("" | "ngram" | "mixed", None)
-                        | (
-                            "jieba",
-                            Some(
-                                crate::storage::fulltext::tokenizer::JIEBA_VERSION
-                                    | crate::storage::fulltext::tokenizer::JIEBA_PRIMARY_VERSION
-                            )
-                        )
-                )
+                || !meta.valid_tokenizer()
                 || meta.min_token_size.unwrap_or(0) == 0
                 || meta.max_token_size < meta.min_token_size
                 || meta.ngram_size.unwrap_or(0) == 0
@@ -3094,6 +3084,7 @@ mod tests {
             )),
             parser: "ngram".into(),
             tokenizer_version: None,
+            jieba_dictionary: None,
             ngram_size: Some(2),
             min_token_size: Some(4),
             max_token_size: Some(60),

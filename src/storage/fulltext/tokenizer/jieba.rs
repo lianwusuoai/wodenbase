@@ -6,13 +6,19 @@ use crate::engine::executor::mem_budget::{
     ControlledMemoryCategory, ControlledMemoryCharge, ScopedCharge,
 };
 use crate::error::catalog::{ER_GET_ERRNO, ER_OUTOFMEMORY};
+use crate::storage::fulltext::dictionary::BASE_SHA256;
+use crate::storage::JiebaRevision;
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
 
 // Bump on any change to dictionary, HMM, token ordering, filtering or segmentation.
 pub(crate) const JIEBA_VERSION: u32 = 1;
 // Same Search postings as v1, but primary words for natural and plain boolean queries.
 pub(crate) const JIEBA_PRIMARY_VERSION: u32 = 2;
+// These versions require a validated, content-addressed index dictionary.
+pub(crate) const JIEBA_DICTIONARY_VERSION: u32 = 3;
+pub(crate) const JIEBA_PRIMARY_DICTIONARY_VERSION: u32 = 4;
 const DICT_GZ: &[u8] = include_bytes!("../../../../assets/jieba_dict.txt.gz");
-const DICT_SHA256: &str = "94f0781f24cee3b85cb256684c29654991e0a822db128dcf9dade2b7c3c8606a";
 const MAX_RUN: usize = 65_536;
 const LOAD_BYTES: usize = 96 << 20;
 const RESIDENT_BYTES: usize = 80 << 20;
@@ -23,23 +29,46 @@ struct Dictionary {
     _lease: ControlledMemoryCharge,
 }
 
-fn jieba_instance() -> Result<&'static jieba_rs::Jieba, QueryError> {
-    static DICT: OnceLock<Dictionary> = OnceLock::new();
-    static INIT: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    if let Some(dict) = DICT.get() {
-        return Ok(&dict.engine);
+// Cache only completed immutable instances. Cold builds serialize without
+// blocking readers of already hot revisions; eviction never invalidates a cut.
+type Cache = VecDeque<(Arc<JiebaRevision>, Arc<Dictionary>)>;
+static DICTIONARIES: Mutex<Cache> = Mutex::new(VecDeque::new());
+
+fn cached(rev: &JiebaRevision) -> Option<Arc<Dictionary>> {
+    let mut cache = DICTIONARIES.lock().unwrap_or_else(|e| e.into_inner());
+    let pos = cache.iter().position(|(r, _)| r.version == rev.version)?;
+    let hit = cache.remove(pos)?;
+    let dict = hit.1.clone();
+    cache.push_back(hit);
+    Some(dict)
+}
+
+fn jieba_instance(rev: &Arc<JiebaRevision>) -> Result<Arc<Dictionary>, QueryError> {
+    static INIT: Mutex<()> = Mutex::new(());
+    if let Some(dict) = cached(rev) {
+        return Ok(dict);
     }
-    // Serialize cold starts. A failed reservation must not poison future queries.
     let _guard = INIT.lock().unwrap_or_else(|e| e.into_inner());
     check_cancelled()?;
-    if let Some(dict) = DICT.get() {
-        return Ok(&dict.engine);
+    if let Some(dict) = cached(rev) {
+        return Ok(dict);
     }
-    // Build privately, then publish only after EOF and successful gzip validation.
-    let mut lease =
-        ControlledMemoryCharge::try_new(ControlledMemoryCategory::SystemMetadata, LOAD_BYTES)?;
+    let category = ControlledMemoryCategory::SystemMetadata;
+    let mut lease = loop {
+        if let Some(lease) = ControlledMemoryCharge::try_new_optional(category, LOAD_BYTES) {
+            break lease;
+        }
+        let evicted = {
+            let mut cache = DICTIONARIES.lock().unwrap_or_else(|e| e.into_inner());
+            let idle = cache.iter().position(|(_, d)| Arc::strong_count(d) == 1);
+            idle.and_then(|i| cache.remove(i))
+        };
+        if evicted.is_none() {
+            break ControlledMemoryCharge::try_new(category, LOAD_BYTES)?;
+        }
+    };
     use sha2::{Digest, Sha256};
-    if format!("{:x}", Sha256::digest(DICT_GZ)) != DICT_SHA256 {
+    if format!("{:x}", Sha256::digest(DICT_GZ)) != BASE_SHA256 {
         return Err(ER_GET_ERRNO.error("Jieba v1 dictionary fingerprint mismatch"));
     }
     // with_dict stages two boxed strings per entry before building the trie.
@@ -74,14 +103,24 @@ fn jieba_instance() -> Result<&'static jieba_rs::Jieba, QueryError> {
         engine.add_word(word, Some(freq), Some(tag));
         count += 1;
     }
+    rev.apply(&mut engine)?;
     check_cancelled()?;
     lease.shrink(LOAD_BYTES - RESIDENT_BYTES);
-    Ok(&DICT
-        .get_or_init(|| Dictionary {
-            engine,
-            _lease: lease,
-        })
-        .engine)
+    let dictionary = Arc::new(Dictionary {
+        engine,
+        _lease: lease,
+    });
+    let evicted = {
+        let mut cache = DICTIONARIES.lock().unwrap_or_else(|e| e.into_inner());
+        cache.push_back((rev.clone(), dictionary.clone()));
+        if cache.len() > 3 {
+            cache.pop_front()
+        } else {
+            None
+        }
+    };
+    drop(evicted);
+    Ok(dictionary)
 }
 
 // Reserve before growing either accumulator. Retain capacity and its charge
@@ -238,6 +277,7 @@ pub(super) fn scan_jieba_spans(
         Ok(flow)
     };
 
+    let mut dictionary = None;
     let mut flush_cjk = |cjk_run: &mut String,
                          cjk_start: usize,
                          extent: &mut u64,
@@ -252,7 +292,15 @@ pub(super) fn scan_jieba_spans(
         // The dependency cannot yield mid-cut, hence the independent run cap.
         let required = 1024 + SCRATCH_PER_CHAR * cjk_run.chars().count();
         scratch.add_non_spillable(required.saturating_sub(scratch.charged()))?;
-        let engine = jieba_instance()?;
+        let dict = match &dictionary {
+            Some(dict) => dict,
+            None => dictionary.insert(jieba_instance(
+                cfg.dictionary
+                    .as_ref()
+                    .unwrap_or_else(|| JiebaRevision::base()),
+            )?),
+        };
+        let engine = &dict.engine;
         check_cancelled()?;
         let segmentation = if matches!(mode, ScanMode::Primary | ScanMode::PrimaryQuery) {
             jieba_rs::TokenizeMode::Default
@@ -546,7 +594,7 @@ mod compatibility {
         use std::io::{BufRead, BufReader};
         let open = || BufReader::new(flate2::read::GzDecoder::new(DICT_GZ));
         let old = jieba_rs::Jieba::with_dict(&mut open()).unwrap();
-        let new = jieba_instance().unwrap();
+        let new = jieba_instance(JiebaRevision::base()).unwrap();
         // Compare word boundaries, subgrams and byte/scalar offsets, including
         // combinations not separated by dictionary entry boundaries.
         let mut samples = vec![
@@ -571,7 +619,7 @@ mod compatibility {
             ] {
                 assert_eq!(
                     old.tokenize(&sample, mode, true),
-                    new.tokenize(&sample, mode, true),
+                    new.engine.tokenize(&sample, mode, true),
                     "{sample}"
                 );
             }

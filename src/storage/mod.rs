@@ -16,6 +16,9 @@ pub(crate) mod file_generation;
 pub(crate) mod format_golden;
 pub mod format_versions;
 pub(crate) mod fulltext;
+pub use fulltext::dictionary::{
+    Change as JiebaChange, Dictionary as JiebaDictionary, Revision as JiebaRevision,
+};
 pub(crate) mod global_index;
 pub mod image;
 pub(crate) mod image_io;

@@ -426,6 +426,7 @@ mod fd_agg_key_lowering;
 mod float_double_md;
 mod foreign_keys;
 mod fulltext;
+mod fulltext_dictionary;
 mod fulltext_retirement;
 mod function_compat;
 mod function_name_case;

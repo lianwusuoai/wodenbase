@@ -10,7 +10,8 @@
 
 mod jieba;
 pub(crate) use jieba::{
-    jieba_words, visit_jieba_spans, JiebaSpan, JIEBA_PRIMARY_VERSION, JIEBA_VERSION,
+    jieba_words, visit_jieba_spans, JiebaSpan, JIEBA_DICTIONARY_VERSION,
+    JIEBA_PRIMARY_DICTIONARY_VERSION, JIEBA_PRIMARY_VERSION, JIEBA_VERSION,
 };
 use jieba::{scan_jieba_spans, JiebaTokenizer};
 
@@ -53,6 +54,7 @@ pub struct TokenizerConfig {
     stopword_weights: Option<(u16, std::sync::Arc<HashSet<Vec<u8>>>)>,
     custom_stopwords: bool,
     primary_query: bool,
+    dictionary: Option<std::sync::Arc<crate::storage::JiebaRevision>>,
 }
 
 impl TokenizerConfig {
@@ -67,6 +69,7 @@ impl TokenizerConfig {
             stopword_weights: None,
             custom_stopwords: false,
             primary_query: false,
+            dictionary: None,
         }
     }
 }
@@ -350,6 +353,7 @@ fn config_for_meta(meta: &crate::storage::schema::FulltextMeta) -> TokenizerConf
         use_stopwords: meta.use_stopwords.unwrap_or(global.use_stopwords),
         custom_stopwords: meta.stopword_list.is_some(),
         primary_query: meta.jieba_query_mode() == Some("primary"),
+        dictionary: meta.jieba_dictionary.as_ref().map(|d| d.current.clone()),
         stopword_weights: meta.collation_id.and_then(|id| {
             if let Some(words) = &meta.stopword_list {
                 let weights = words
@@ -1244,6 +1248,7 @@ mod tests {
                 stopword_weights: None,
                 custom_stopwords: false,
                 primary_query: false,
+                dictionary: None,
             },
         }
     }
@@ -1260,6 +1265,7 @@ mod tests {
                 stopword_weights: None,
                 custom_stopwords: false,
                 primary_query: false,
+                dictionary: None,
             },
         }
     }
