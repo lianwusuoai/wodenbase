@@ -196,6 +196,145 @@ The same concurrent workload also ran against the [earlier build](jieba-dictiona
 
 The preloaded million-row build captured and replayed 20,192 index entries from 5,048 committed inserts. Its slowest insert took 470.6 ms even though publication itself took 1.17 ms. These timers cover different parts of the operation. The runs do not isolate the cause of the outlier.
 
+### Online rebuild tail latency
+
+At one million rows the median of three peak INSERT latencies fell from
+354.72 ms to 11.22 ms (96.8% lower). The worst observation across all
+three trials fell from 399.69 ms to 49.27 ms. The new build took 16.67 s
+at the median, up 4.3% from 15.98 s. Median write P99 rose from 1.28 to
+1.37 ms. The improvement was concentrated in the longest stalls.
+
+#### Where the writer waited
+
+The original 470.6 ms observation has no thread trace. A separate diagnostic
+run of the same million-row workload on `f85b3fac` started macOS `sample`
+when an insert was still running after 14 ms. Insert 1,004,905 started
+17.117 s into the run. DDL history showed `INDEX_BUILD` on both sides of
+the stall. The profiler recorded these call paths.
+
+```text
+Writer (121 samples)
+  insert_rows_detailed_with_hints
+  lock_unique_keys_for_rows
+  lock_unique_keys_nonblocking
+  RawRwLock::lock_exclusive_slow
+  _pthread_cond_wait
+
+Rebuild (121 samples in unlock_txn)
+  build_online_fulltext_statistics
+  commit_txn_with_unlock_hook
+  commit_txn_deferred_with_vector_maintenance
+  LockManager::unlock_txn
+  release_held_lock
+```
+
+Each document contributes a distinct code such as `R0000001`. Creating a
+new BM25 document-frequency row reserves a primary key in the counter
+table. The old scan flushed groups of 256 counters into a **single**
+transaction. During commit, [the caller](../src/storage/core/database/txn_ops.rs)
+holds the lock manager's write guard while
+[`unlock_txn`](../src/storage/txn.rs) walks the entire lock log. Its
+1,024-entry diagnostic groups never release the guard. Even a writer
+reserving an unrelated primary key needs this guard. The sampled stall
+happened before the durability flush for that commit and before catch-up
+and publication. Profiling changes timings, so this run is excluded below.
+
+[Online statistics construction](../src/storage/core/database/fulltext_statistics.rs)
+now budgets at most 2,048 counter reservations per private transaction,
+including a conservative charge for each shard header. The budget spans
+page ranges and can split a single document. Only the writer transaction
+rotates. The prepared read snapshot, separate DML shards and atomic
+publication fence stay in place. More frequent commits can add WAL and
+flush work. The limit bounds lock cleanup work per commit and provides
+no wall-clock latency guarantee.
+
+#### Before and after
+
+The comparison used Apple M4, 32 GiB, macOS 26.5.1, Rust 1.95.0, release
+defaults and `WB_PARALLEL_DEGREE=1`. Both workers used the same SQL,
+sampling loop and 2 ms sleep described above. Each run opened a fresh
+database. All baseline runs (`f85b3fac`) preceded the fixed runs
+(`3fa34ff8`). Within each version the sizes ran in ascending order.
+Only inserts started after prepare while the job reported `INDEX_BUILD`
+were timed. The next read waits for the insert to finish, so these are
+closed-loop samples. A pause reduces the number of observations.
+
+[Per-trial results and summaries](jieba-rebuild-latency.json) include the
+slowest insert's ID and offset from DDL thread launch, counts above 5, 10, 50
+and 100 ms, reader latency, replay counts and DDL timings. Each cell below
+uses the median across three independent runs except where totals or
+individual maxima are shown. Percentiles use nearest rank within each run.
+A short run with fewer than 100 inserts has P99 equal to its maximum.
+
+| Rows | Build | Write P50 ms | P95 ms | P99 ms | P99.9 ms | Median max ms | Read P99 ms | Rebuild ms |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|
+| 1,000,000 | Before | 0.187 | 0.386 | 1.281 | 7.417 | 354.721 | 1.102 | 15979.1 |
+| 1,000,000 | After | 0.264 | 0.641 | 1.372 | 7.245 | 11.224 | 1.785 | 16671.1 |
+| 100,000 | Before | 0.207 | 0.374 | 2.788 | 32.868 | 32.868 | 0.520 | 1630.5 |
+| 100,000 | After | 0.250 | 0.533 | 0.958 | 4.468 | 4.468 | 0.826 | 1621.1 |
+| 10,000 | Before | 0.316 | 0.953 | 4.538 | 4.538 | 4.538 | 0.934 | 228.7 |
+| 10,000 | After | 0.357 | 0.739 | 2.825 | 2.825 | 2.825 | 0.967 | 237.7 |
+
+| Rows | Build | Peak 1 ms | Peak 2 ms | Peak 3 ms | Writes total | >10 ms | >50 ms | >100 ms |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|
+| 1,000,000 | Before | 399.694 | 345.461 | 354.721 | 14,545 | 7 | 3 | 3 |
+| 1,000,000 | After | 8.162 | 11.224 | 49.268 | 14,677 | 6 | 0 | 0 |
+| 100,000 | Before | 50.521 | 32.682 | 32.868 | 1,550 | 6 | 1 | 0 |
+| 100,000 | After | 23.699 | 2.470 | 4.468 | 1,556 | 1 | 0 | 0 |
+| 10,000 | Before | 4.985 | 2.416 | 4.538 | 146 | 0 | 0 | 0 |
+| 10,000 | After | 2.825 | 2.789 | 3.959 | 147 | 0 | 0 | 0 |
+
+In the three baseline million-row runs the slowest writes started about
+97% of the way through the build and returned 98–107 ms before DDL
+completion. Publication took just 0.36–0.63 ms. After the fix the three
+peaks started at 12.77, 10.18 and 7.53 s. The last one reached 49.27 ms.
+Reader P99 rose from 1.10 to 1.79 ms, with the worst read rising from
+16.10 to 32.63 ms. There is no stack trace for these residual peaks.
+The run with a 23.70 ms write at 100,000 rows is also included.
+
+#### Run-order cross-check
+
+Four additional million-row runs used the order before, after, after,
+before. Their results are separate from the tables above, under
+`cross_check` in the JSON.
+
+| Build | Peak write ms | Write P99 ms | Read P99 ms | Rebuild ms |
+|---|---:|---:|---:|---:|
+| Before | 409.003 | 1.890 | 1.648 | 16899.6 |
+| After | 40.403 | 1.360 | 1.379 | 16257.2 |
+| After | 20.944 | 1.115 | 1.698 | 16322.5 |
+| Before | 400.010 | 2.006 | 1.375 | 16778.6 |
+
+Across all five million-row runs per version, the median peak fell from
+399.694 to 20.944 ms (94.8%). Every baseline run had one write above
+100 ms. None of the 24,489 writes in the fixed runs exceeded 50 ms.
+Writes above 10 ms increased from 9 of 24,374 to 11 of 24,489. The
+five-run medians for write P99, read P99 and rebuild duration were
+1.493 ms, 1.276 ms and 16.49 s before, and 1.360 ms, 1.698 ms and
+16.32 s after. The direction of the change in write P99 and total
+duration depends on the run group. The repeatable result is elimination
+of the large end-of-build spike in this workload. All 22 trials passed
+the visibility, publication and reopen checks, with matching captured
+and replayed entry counts.
+
+#### Reproducing the latency comparison
+
+To repeat the comparison, build the current driver against both engines.
+The optional sample directory must be new. The worker writes CSV files
+after the timed work and reopen checks finish.
+
+```sh
+base=$(mktemp -d)
+git archive f85b3fac | tar -xf - -C "$base"
+cp examples/jieba_rebuild_bench.rs "$base/examples/"
+cargo build --locked --release --manifest-path "$base/Cargo.toml" --example jieba_rebuild_bench
+cargo build --locked --release --example jieba_rebuild_bench
+python3 scripts/jieba_rebuild_bench.py \
+  --baseline "$base/target/release/examples/jieba_rebuild_bench" \
+  --worker target/release/examples/jieba_rebuild_bench \
+  --cross-check --samples-dir "$base/samples" --output "$base/comparison.json"
+```
+
 ## Reproduction
 
 Build the phase-two binary using its own embedded worker. The current

@@ -687,6 +687,15 @@ shard. The document count and total token count share a separate set of up
 to 65 rows per partition. Different tokenizer configurations retain separate
 corpora.
 
+For a new online FULLTEXT corpus, the builder holds its original read
+snapshot while it writes shard 64 in private transactions. A budget of
+2,048 counter reservations per transaction bounds lock cleanup even for
+a single document with many distinct terms. Concurrent DML maintains
+shards 0 through 63 in its own transactions. Queries continue using the
+published index until cutover. Cancellation or recovery discards the
+unpublished index and retires its counter family. See the
+[online rebuild measurements](jieba-dictionary-benchmark.md#online-rebuild-tail-latency).
+
 Index builds, physical rewrites and partition exchanges retain a publication
 fence. A snapshot older than that fence uses the visible-document oracle,
 including rows removed before the index was built. It does not read a newer
