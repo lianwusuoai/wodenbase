@@ -15,7 +15,7 @@ ST_LINEINTERPOLATEPOINTS(linestring, fraction)
 | Parameter | Required | Accepted Types | Description |
 | --- | --- | --- | --- |
 | `linestring` | Yes | LINESTRING | The source linestring |
-| `fraction` | Yes | Numeric value between 0 and 1 | The fraction along the linestring length |
+| `fraction` | Yes | Numeric value in (0, 1] | The fraction along the linestring length |
 
 ## Return Value
 
@@ -35,7 +35,7 @@ Result: `MULTIPOINT(1 1,2 2)`.
 
 - Coordinates use the input LineString and its length units. Single-point fractional interpolation accepts [0,1]; repeated-point interpolation requires (0,1]. Distance positions must lie within [0,line length]. Empty/zero-length/invalid inputs follow the geometry diagnostic rules. Interpolating many output points is bounded by governed memory.
 
-- A zero fraction (or zero-length line producing a zero step) is an out-of-range error. Fractions above 1 are errors. The first output point is one step from the start, and the endpoint is included only when reached by a whole step.
+- Fractions outside (0, 1] raise error 1690, including negative zero. For a nonempty zero-length line a valid fraction returns a MultiPoint containing the repeated coordinate once. The first output point is one step from the start, and the endpoint is included only when reached by a whole step.
 
 ## Related Functions
 

@@ -6557,7 +6557,7 @@ fn validate_function_syntax(
             && (list.args.len() != 1
                 || !matches!(
                     name.to_ascii_uppercase().as_str(),
-                    "COUNT" | "SUM" | "AVG" | "MIN" | "MAX"
+                    "COUNT" | "SUM" | "AVG" | "MIN" | "MAX" | "ST_COLLECT"
                 ))
         {
             return Err(parse_error_with_spec_at_zero(

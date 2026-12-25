@@ -16,6 +16,7 @@ pub(crate) mod generate_series;
 pub(crate) mod grace;
 pub(crate) mod hybrid;
 pub(crate) mod join_stream;
+mod json_lateral;
 pub(crate) mod loser_tree;
 pub(crate) mod mrr_lru;
 pub(crate) mod parallel;
@@ -397,10 +398,11 @@ fn execute_select_with_cte_joins(
 fn execute_select_with_cte_joins_inner(
     db: &Arc<Database>,
     txn: TxnView,
-    stmt: Select,
+    mut stmt: Select,
     registry: &SessionRegistry,
 ) -> Result<QueryResponse, QueryError> {
     let mut join_charge = super::mem_budget::ScopedCharge::new(0);
+    let mut out_rows = Vec::new();
     // Materialise FROM[0] and each join target, then evaluate the joins.
     // When every join is a plain comma/CROSS join (no ON, not lateral) and a
     // WHERE clause is present, route through the equi-join-aware greedy path:
@@ -414,13 +416,23 @@ fn execute_select_with_cte_joins_inner(
     let (mut current_rows, all_sources) = match try_greedy_equi_join(db, txn, &stmt, registry)? {
         Some(joined) => joined,
         None => {
+            let scan_filter = json_lateral::take_scan_filter(db, &mut stmt);
             let primary = stmt.from.first().ok_or_else(|| {
                 error(
                     crate::error::catalog::ER_NOT_SUPPORTED_YET,
                     "SELECT with no FROM",
                 )
             })?;
-            let primary_source = if stmt.joins.is_empty()
+            let primary_source = if json_lateral::can_stream(&stmt, primary) {
+                let star = join_base_select(primary, scan_filter);
+                let response = execute_select(db, txn, star, registry)?;
+                match json_lateral::open(db, txn, &stmt, primary, response)? {
+                    json_lateral::Open::Stream(stream) => {
+                        return Ok(QueryResponse::StreamingResultSet(stream))
+                    }
+                    json_lateral::Open::Materialized(source) => source,
+                }
+            } else if stmt.joins.is_empty()
                 && is_system_table_query(&primary.name)
                 && stmt.selection.is_some()
             {
@@ -431,12 +443,13 @@ fn execute_select_with_cte_joins_inner(
                     txn,
                     primary,
                     stmt.derived.as_ref(),
+                    scan_filter,
                     registry,
                 )?
             };
             let mut current_rows = source_to_plan_rows(&primary_source)?;
             let mut all_sources: Vec<MaterializedSource> = vec![primary_source];
-            for join in &stmt.joins {
+            for (index, join) in stmt.joins.iter().enumerate() {
                 let _previous_charge =
                     std::mem::replace(&mut join_charge, super::mem_budget::ScopedCharge::new(0));
                 if join.lateral {
@@ -449,6 +462,43 @@ fn execute_select_with_cte_joins_inner(
                             ));
                         }
                     };
+                    if !current_rows.is_empty()
+                        && matches!(
+                            join.join_type,
+                            crate::parser::JoinType::Inner
+                                | crate::parser::JoinType::Cross
+                                | crate::parser::JoinType::Left
+                        )
+                    {
+                        if let Some(json) = json_lateral::JsonLateral::prepare(
+                            db,
+                            &join.table,
+                            derived,
+                            &current_rows[0],
+                        )? {
+                            // Only the final join may emit finished result rows.
+                            // Column metadata and DISTINCT still use the common path.
+                            let terminal = (index + 1 == stmt.joins.len()
+                                && join.condition.is_none()
+                                && stmt.selection.is_none()
+                                && stmt.having.is_none()
+                                && stmt.group_by.is_empty()
+                                && stmt.order_by.is_empty()
+                                && stmt.limit.is_none()
+                                && stmt.offset.is_none())
+                            .then_some((&stmt.projection[..], &mut out_rows));
+                            let (joined, right) = json.join(
+                                current_rows,
+                                join.join_type,
+                                join.condition.as_ref(),
+                                &mut join_charge,
+                                terminal,
+                            )?;
+                            current_rows = joined;
+                            all_sources.push(right);
+                            continue;
+                        }
+                    }
                     let (joined_rows, right_source) = nested_loop_lateral_join(
                         db,
                         txn,
@@ -470,6 +520,7 @@ fn execute_select_with_cte_joins_inner(
                     txn,
                     &join.table,
                     join.derived.as_ref(),
+                    None,
                     registry,
                 )?;
                 current_rows = nested_loop_join(
@@ -495,116 +546,7 @@ fn execute_select_with_cte_joins_inner(
         }
         current_rows = kept;
     }
-    // Compute output columns from projection.
-    let mut out_columns: Vec<Column> = Vec::new();
-    if let Some(sample) = current_rows.first() {
-        for item in &stmt.projection {
-            if let SelectItem::Expr {
-                expr: Expr::Function { name, args, .. },
-                ..
-            } = item
-            {
-                if name.eq_ignore_ascii_case("GREATEST") || name.eq_ignore_ascii_case("LEAST") {
-                    self::eval::validate_plan_string_combinator(args, sample)?;
-                }
-            }
-        }
-    }
-    for item in &stmt.projection {
-        match item {
-            SelectItem::Wildcard => {
-                for src in &all_sources {
-                    for col in &src.columns {
-                        out_columns.push(col.clone());
-                    }
-                }
-            }
-            SelectItem::QualifiedWildcard(qualifier) => {
-                let src = all_sources
-                    .iter()
-                    .find(|s| s.alias.eq_ignore_ascii_case(qualifier))
-                    .ok_or_else(|| {
-                        error(
-                            crate::error::catalog::ER_BAD_FIELD_ERROR,
-                            format!("unknown table qualifier '{qualifier}'"),
-                        )
-                    })?;
-                for col in &src.columns {
-                    out_columns.push(col.clone());
-                }
-            }
-            SelectItem::Expr { expr, alias } => {
-                let descriptor = infer_expr_descriptor(expr, &all_sources);
-                let origin = source_column_for_expr(expr, &all_sources);
-                let name = crate::engine::expr::result_column_name(
-                    expr,
-                    alias.as_deref(),
-                    origin.and_then(|column| {
-                        crate::engine::expr::metadata_column_name(&column.name, &column.source)
-                    }),
-                );
-                let column_type = if matches!(
-                    descriptor.kind,
-                    crate::engine::expr_type::ExprTypeKind::Unknown
-                ) {
-                    infer_expr_type(expr, &all_sources)
-                } else {
-                    descriptor.column_type()
-                };
-                let mut source = origin
-                    .map(|column| column.source.clone())
-                    .unwrap_or_else(|| {
-                        expression_column_source_for_expr(
-                            infer_expr_unsigned(expr, &all_sources),
-                            expr,
-                            descriptor,
-                        )
-                    });
-                if origin.is_none() {
-                    source.canonical_metadata_name |= all_sources.iter().any(|source| {
-                        source
-                            .columns
-                            .iter()
-                            .any(|column| column.source.canonical_metadata_name)
-                    });
-                }
-                if origin.is_none()
-                    && !matches!(
-                        descriptor.kind,
-                        crate::engine::expr_type::ExprTypeKind::Unknown
-                    )
-                {
-                    descriptor.apply_to_source(&mut source);
-                }
-                if let Expr::Function { name, args, .. } = expr {
-                    if matches!(name.to_ascii_uppercase().as_str(), "SUM" | "AVG") {
-                        if let Some(column) = args
-                            .first()
-                            .and_then(|arg| source_column_for_expr(arg, &all_sources))
-                            .filter(|column| {
-                                matches!(column.column_type, ColumnType::Float | ColumnType::Double)
-                            })
-                        {
-                            source.decimals = column.source.decimals.map(|scale| {
-                                if name.eq_ignore_ascii_case("AVG") && scale != 0x1f {
-                                    scale.saturating_add(
-                                        crate::engine::expr::session_div_precision_increment(),
-                                    )
-                                } else {
-                                    scale
-                                }
-                            });
-                        }
-                    }
-                }
-                out_columns.push(Column {
-                    source,
-                    name,
-                    column_type,
-                });
-            }
-        }
-    }
+    let out_columns = join_output_columns(&stmt, &all_sources, current_rows.first())?;
 
     // GROUP BY / HAVING / aggregation. Required for unmodified TPC-H Q15.
     // When GROUP BY is non-empty, partition the joined rows by the
@@ -626,7 +568,6 @@ fn execute_select_with_cte_joins_inner(
         )
     });
 
-    let mut out_rows: Vec<Vec<Value>> = Vec::new();
     if aggregating {
         // Phase A: accumulator-based grouping. Stream the joined rows
         // through per-group accumulators; never retain the input rows
@@ -964,6 +905,125 @@ fn execute_select_with_cte_joins_inner(
     }))
 }
 
+fn join_output_columns(
+    stmt: &Select,
+    all_sources: &[MaterializedSource],
+    sample: Option<&PlanRow>,
+) -> Result<Vec<Column>, QueryError> {
+    // Compute output columns from projection.
+    let mut out_columns: Vec<Column> = Vec::new();
+    if let Some(sample) = sample {
+        for item in &stmt.projection {
+            if let SelectItem::Expr {
+                expr: Expr::Function { name, args, .. },
+                ..
+            } = item
+            {
+                if name.eq_ignore_ascii_case("GREATEST") || name.eq_ignore_ascii_case("LEAST") {
+                    self::eval::validate_plan_string_combinator(args, sample)?;
+                }
+            }
+        }
+    }
+    for item in &stmt.projection {
+        match item {
+            SelectItem::Wildcard => {
+                for src in all_sources {
+                    for col in &src.columns {
+                        out_columns.push(col.clone());
+                    }
+                }
+            }
+            SelectItem::QualifiedWildcard(qualifier) => {
+                let src = all_sources
+                    .iter()
+                    .find(|s| s.alias.eq_ignore_ascii_case(qualifier))
+                    .ok_or_else(|| {
+                        error(
+                            crate::error::catalog::ER_BAD_FIELD_ERROR,
+                            format!("unknown table qualifier '{qualifier}'"),
+                        )
+                    })?;
+                for col in &src.columns {
+                    out_columns.push(col.clone());
+                }
+            }
+            SelectItem::Expr { expr, alias } => {
+                let descriptor = infer_expr_descriptor(expr, all_sources);
+                let origin = source_column_for_expr(expr, all_sources);
+                let name = crate::engine::expr::result_column_name(
+                    expr,
+                    alias.as_deref(),
+                    origin.and_then(|column| {
+                        crate::engine::expr::metadata_column_name(&column.name, &column.source)
+                    }),
+                );
+                let column_type = if matches!(
+                    descriptor.kind,
+                    crate::engine::expr_type::ExprTypeKind::Unknown
+                ) {
+                    infer_expr_type(expr, all_sources)
+                } else {
+                    descriptor.column_type()
+                };
+                let mut source = origin
+                    .map(|column| column.source.clone())
+                    .unwrap_or_else(|| {
+                        expression_column_source_for_expr(
+                            infer_expr_unsigned(expr, all_sources),
+                            expr,
+                            descriptor,
+                        )
+                    });
+                if origin.is_none() {
+                    source.canonical_metadata_name |= all_sources.iter().any(|source| {
+                        source
+                            .columns
+                            .iter()
+                            .any(|column| column.source.canonical_metadata_name)
+                    });
+                }
+                if origin.is_none()
+                    && !matches!(
+                        descriptor.kind,
+                        crate::engine::expr_type::ExprTypeKind::Unknown
+                    )
+                {
+                    descriptor.apply_to_source(&mut source);
+                }
+                if let Expr::Function { name, args, .. } = expr {
+                    if matches!(name.to_ascii_uppercase().as_str(), "SUM" | "AVG") {
+                        if let Some(column) = args
+                            .first()
+                            .and_then(|arg| source_column_for_expr(arg, all_sources))
+                            .filter(|column| {
+                                matches!(column.column_type, ColumnType::Float | ColumnType::Double)
+                            })
+                        {
+                            source.decimals = column.source.decimals.map(|scale| {
+                                if name.eq_ignore_ascii_case("AVG") && scale != 0x1f {
+                                    scale.saturating_add(
+                                        crate::engine::expr::session_div_precision_increment(),
+                                    )
+                                } else {
+                                    scale
+                                }
+                            });
+                        }
+                    }
+                }
+                out_columns.push(Column {
+                    source,
+                    name,
+                    column_type,
+                });
+            }
+        }
+    }
+
+    Ok(out_columns)
+}
+
 fn materialize_filtered_system_source(
     db: &Arc<Database>,
     table_ref: &TableRef,
@@ -1165,6 +1225,7 @@ fn materialize_join_source_with_derived(
     txn: TxnView,
     table_ref: &TableRef,
     derived: Option<&SubQuery>,
+    scan_filter: Option<Expr>,
     registry: &SessionRegistry,
 ) -> Result<MaterializedSource, QueryError> {
     // The `table_ref.name` carries the `database.table` qualifier that
@@ -1259,18 +1320,7 @@ fn materialize_join_source_with_derived(
             rows: SourceRows::Owned(rs.rows),
         });
     }
-    // 3) JOIN <catalog table>
-    let star = Select {
-        rls_security_context: None,
-        rls_expression_settings: None,
-        projection: vec![SelectItem::Wildcard],
-        table: Some(table_ref.name.clone()),
-        from: vec![TableRef {
-            alias: None,
-            ..table_ref.clone()
-        }],
-        ..Select::default()
-    };
+    let star = join_base_select(table_ref, scan_filter);
     let response = execute_select(db, txn, star, registry)?.materialize()?;
     let QueryResponse::ResultSet(rs) = response else {
         return Err(error(
@@ -1284,6 +1334,23 @@ fn materialize_join_source_with_derived(
         columns: rs.columns,
         rows: SourceRows::Owned(rs.rows),
     })
+}
+
+fn join_base_select(table_ref: &TableRef, scan_filter: Option<Expr>) -> Select {
+    // Keep the SQL qualifier visible when binding a pushed predicate.
+    let mut base = table_ref.clone();
+    if scan_filter.is_none() {
+        base.alias = None;
+    }
+    Select {
+        rls_security_context: None,
+        rls_expression_settings: None,
+        projection: vec![SelectItem::Wildcard],
+        table: Some(table_ref.name.clone()),
+        from: vec![base],
+        selection: scan_filter,
+        ..Select::default()
+    }
 }
 
 fn materialize_lateral_join_source_for_row(
@@ -2524,6 +2591,7 @@ fn try_greedy_equi_join(
         txn,
         primary,
         stmt.derived.as_ref(),
+        None,
         registry,
     )?);
     for j in &stmt.joins {
@@ -2532,6 +2600,7 @@ fn try_greedy_equi_join(
             txn,
             &j.table,
             j.derived.as_ref(),
+            None,
             registry,
         )?);
     }
@@ -5824,8 +5893,7 @@ fn describe_bound_select_columns(db: &Database, stmt: &Select) -> Result<Vec<Col
         return describe_values_select_columns(stmt);
     }
     if let Some(source) = &stmt.json_table {
-        validate_json_table_paths(&source.path, &source.columns)?;
-        return Ok(json_table_columns(source));
+        return json_table_columns(source);
     }
     if stmt
         .from
@@ -6322,10 +6390,21 @@ pub(crate) fn validate_json_table_paths(
     Ok(())
 }
 
-pub(crate) fn json_table_columns(source: &JsonTableSource) -> Vec<Column> {
+pub(crate) fn json_table_columns(source: &JsonTableSource) -> Result<Vec<Column>, QueryError> {
+    validate_json_table_paths(&source.path, &source.columns)?;
     let mut columns = Vec::new();
     push_json_table_columns(&source.columns, &mut columns);
-    columns
+    let mut seen = std::collections::HashSet::new();
+    if let Some(duplicate) = columns
+        .iter()
+        .find(|column| !seen.insert(column.name.to_ascii_lowercase()))
+    {
+        return Err(error(
+            crate::error::catalog::ER_DUP_FIELDNAME,
+            format!("Duplicate column name '{}'", duplicate.name),
+        ));
+    }
+    Ok(columns)
 }
 
 fn push_json_table_columns(columns: &[JsonTableColumnDef], out: &mut Vec<Column>) {
@@ -6400,36 +6479,40 @@ pub(super) fn json_table_doc_arg(value: &Value) -> Result<Vec<u8>, QueryError> {
 
 // All matches are ranges into the same immutable binary document. Keep one
 // parent per active NESTED PATH, never a queue of all its expanded rows.
-struct JsonTableRows<'a> {
+struct JsonTableRows {
     doc: Vec<u8>,
-    level: JsonTableLevel<'a>,
+    level: JsonTableLevel,
     _charge: super::mem_budget::ScopedCharge,
 }
 
-type JsonNested<'a> = (usize, usize, &'a str, &'a [JsonTableColumnDef]);
+// Index into the immutable definition, output offset and width. Keeping
+// indices lets a result cursor own both the schema and a suspended document.
+type JsonNested = (usize, usize, usize);
 
-struct JsonTableLevel<'a> {
-    columns: &'a [JsonTableColumnDef],
+struct JsonTableLevel {
     matches: std::vec::IntoIter<std::ops::Range<usize>>,
     // A wildcard over an array can stream without retaining one range per row.
     payload: std::ops::Range<usize>,
     ordinal: u64,
-    parent: Option<JsonTableParent<'a>>,
+    parent: Option<JsonTableParent>,
     _charge: super::mem_budget::ScopedCharge,
 }
 
-struct JsonTableParent<'a> {
+struct JsonTableParent {
     context: std::ops::Range<usize>,
     base: Vec<Value>,
-    nested: std::vec::IntoIter<JsonNested<'a>>,
-    child: Option<(usize, usize, Box<JsonTableLevel<'a>>)>,
+    nested: std::vec::IntoIter<JsonNested>,
+    child: Option<(JsonNested, Box<JsonTableLevel>)>,
     matched: bool,
     _charge: super::mem_budget::ScopedCharge,
 }
 
-impl<'a> JsonTableRows<'a> {
-    fn new(source: &'a crate::parser::JsonTableSource) -> Result<Self, QueryError> {
-        let value = crate::engine::expr::eval_const(&source.expr)?;
+impl JsonTableRows {
+    fn new(source: &crate::parser::JsonTableSource) -> Result<Self, QueryError> {
+        Self::from_value(source, crate::engine::expr::eval_const(&source.expr)?)
+    }
+
+    fn from_value(source: &JsonTableSource, value: Value) -> Result<Self, QueryError> {
         let doc = match value {
             Value::Null => Vec::new(),
             Value::Json(bytes) => bytes,
@@ -6437,7 +6520,7 @@ impl<'a> JsonTableRows<'a> {
         };
         let mut charge = super::mem_budget::ScopedCharge::new(0);
         charge.add_non_spillable(doc.capacity())?;
-        let level = JsonTableLevel::new(&doc, 0..doc.len(), &source.path, &source.columns)?;
+        let level = JsonTableLevel::new(&doc, 0..doc.len(), &source.path)?;
         Ok(Self {
             doc,
             level,
@@ -6445,18 +6528,13 @@ impl<'a> JsonTableRows<'a> {
         })
     }
 
-    fn next(&mut self) -> Result<Option<Vec<Value>>, QueryError> {
-        self.level.next(&self.doc)
+    fn next(&mut self, source: &JsonTableSource) -> Result<Option<Vec<Value>>, QueryError> {
+        self.level.next(&self.doc, &source.columns)
     }
 }
 
-impl<'a> JsonTableLevel<'a> {
-    fn new(
-        doc: &[u8],
-        context: std::ops::Range<usize>,
-        path: &str,
-        columns: &'a [JsonTableColumnDef],
-    ) -> Result<Self, QueryError> {
+impl JsonTableLevel {
+    fn new(doc: &[u8], context: std::ops::Range<usize>, path: &str) -> Result<Self, QueryError> {
         let mut charge = super::mem_budget::ScopedCharge::new(0);
         let mut payload = 0..0;
         let matches = if doc.is_empty() {
@@ -6486,7 +6564,6 @@ impl<'a> JsonTableLevel<'a> {
             }
         };
         Ok(Self {
-            columns,
             payload,
             matches: matches.into_iter(),
             ordinal: 0,
@@ -6495,7 +6572,11 @@ impl<'a> JsonTableLevel<'a> {
         })
     }
 
-    fn next(&mut self, doc: &[u8]) -> Result<Option<Vec<Value>>, QueryError> {
+    fn next(
+        &mut self,
+        doc: &[u8],
+        columns: &[JsonTableColumnDef],
+    ) -> Result<Option<Vec<Value>>, QueryError> {
         loop {
             crate::engine::cancel::check_cancelled()?;
             if self.parent.is_none() {
@@ -6510,8 +6591,7 @@ impl<'a> JsonTableLevel<'a> {
                     return Ok(None);
                 };
                 self.ordinal += 1;
-                let (base, nested) =
-                    json_table_base(&doc[context.clone()], self.columns, self.ordinal)?;
+                let (base, nested) = json_table_base(&doc[context.clone()], columns, self.ordinal)?;
                 if nested.is_empty() {
                     return Ok(Some(base));
                 }
@@ -6534,8 +6614,15 @@ impl<'a> JsonTableLevel<'a> {
             }
             let parent = self.parent.as_mut().expect("active JSON_TABLE parent");
             // Sibling paths are a union. Inactive sibling fields stay NULL.
-            if let Some((offset, width, child)) = &mut parent.child {
-                if let Some(row) = child.next(doc)? {
+            if let Some(((index, offset, width), child)) = &mut parent.child {
+                let JsonTableColumnDef::Nested {
+                    columns: child_columns,
+                    ..
+                } = &columns[*index]
+                else {
+                    unreachable!("nested column definition")
+                };
+                if let Some(row) = child.next(doc, child_columns)? {
                     debug_assert_eq!(row.len(), *width);
                     parent.matched = true;
                     let mut output = parent.base.clone();
@@ -6546,9 +6633,12 @@ impl<'a> JsonTableLevel<'a> {
                 }
                 parent.child = None;
             }
-            if let Some((offset, width, path, columns)) = parent.nested.next() {
-                let level = Self::new(doc, parent.context.clone(), path, columns)?;
-                parent.child = Some((offset, width, Box::new(level)));
+            if let Some(nested) = parent.nested.next() {
+                let JsonTableColumnDef::Nested { path, .. } = &columns[nested.0] else {
+                    unreachable!("nested column definition")
+                };
+                let level = Self::new(doc, parent.context.clone(), path)?;
+                parent.child = Some((nested, Box::new(level)));
                 continue;
             }
             let parent = self.parent.take().expect("exhausted JSON_TABLE parent");
@@ -6559,15 +6649,15 @@ impl<'a> JsonTableLevel<'a> {
     }
 }
 
-fn json_table_base<'a>(
+fn json_table_base(
     context: &[u8],
-    columns: &'a [JsonTableColumnDef],
+    columns: &[JsonTableColumnDef],
     ordinality: u64,
-) -> Result<(Vec<Value>, Vec<JsonNested<'a>>), QueryError> {
+) -> Result<(Vec<Value>, Vec<JsonNested>), QueryError> {
     let total_width = columns.iter().map(json_table_column_width).sum();
     let mut base = Vec::with_capacity(total_width);
     let mut nested = Vec::new();
-    for column in columns {
+    for (index, column) in columns.iter().enumerate() {
         match column {
             JsonTableColumnDef::Ordinality { .. } => {
                 base.push(Value::UInt(ordinality));
@@ -6587,13 +6677,13 @@ fn json_table_base<'a>(
                 base.push(value);
             }
             JsonTableColumnDef::Nested {
-                path,
                 columns: nested_columns,
+                ..
             } => {
                 let offset = base.len();
                 let width: usize = nested_columns.iter().map(json_table_column_width).sum();
                 base.resize(offset + width, Value::Null);
-                nested.push((offset, width, path.as_str(), nested_columns.as_slice()));
+                nested.push((index, offset, width));
             }
         }
     }
@@ -6620,13 +6710,27 @@ fn json_table_column_value(
 ) -> Result<Value, QueryError> {
     let path = crate::engine::func_cache::cached_json_path(path)?;
     let root = crate::engine::json::JsonbRef::new(context)?;
-    let matches = if !exists && matches!(data_type, crate::parser::DataType::Json) {
-        path.eval(root)?
+    let first = if !path.has_wildcard {
+        path.eval_one(root)
     } else {
-        path.first_matches(root, if exists { 1 } else { 2 })?
+        let json = !exists && matches!(data_type, crate::parser::DataType::Json);
+        let matches = if json {
+            path.eval(root)?
+        } else {
+            path.first_matches(root, if exists { 1 } else { 2 })?
+        };
+        if matches.len() > 1 {
+            if json {
+                let mut out = Vec::new();
+                crate::engine::json::append_borrowed_array(&matches, &mut out)?;
+                return crate::engine::expr::checked_json_value(out);
+            }
+            return json_table_on_response(on_error, data_type, unsigned, false, None);
+        }
+        matches.first().copied()
     };
     if exists {
-        let present = i64::from(!matches.is_empty());
+        let present = i64::from(first.is_some());
         return match data_type {
             crate::parser::DataType::Char(_) | crate::parser::DataType::VarChar(_) => {
                 Ok(Value::String(present.to_string()))
@@ -6637,21 +6741,13 @@ fn json_table_column_value(
             _ => Ok(Value::Int(present)),
         };
     }
-    let Some(first) = matches.first() else {
+    let Some(first) = first else {
         return json_table_on_response(on_empty, data_type, unsigned, true, None);
     };
-    if matches.len() != 1 {
-        if matches!(data_type, crate::parser::DataType::Json) {
-            let mut out = Vec::new();
-            crate::engine::json::append_borrowed_array(&matches, &mut out)?;
-            return crate::engine::expr::checked_json_value(out);
-        }
-        return json_table_on_response(on_error, data_type, unsigned, false, None);
-    }
     if first.is_null() {
         return Ok(Value::Null);
     }
-    match json_table_jsonb_to_value(first.as_bytes(), data_type, unsigned) {
+    match json_table_jsonb_to_value(first, data_type, unsigned) {
         Ok(value) => Ok(value),
         Err(conversion_error) => {
             json_table_on_response(on_error, data_type, unsigned, false, Some(conversion_error))
@@ -6709,7 +6805,11 @@ fn json_table_on_response(
                 node.write_text(&mut text);
                 jsonb = crate::engine::expr::value_to_jsonb_typed(&Value::String(text), false);
             }
-            json_table_jsonb_to_value(&jsonb, data_type, unsigned)
+            json_table_jsonb_to_value(
+                crate::engine::json::JsonbRef::new(&jsonb)?,
+                data_type,
+                unsigned,
+            )
         }
         JsonTableOnResponse::Error => Err(if let Some(err) = conversion_error {
             err
@@ -6724,13 +6824,13 @@ fn json_table_on_response(
 }
 
 fn json_table_jsonb_to_value(
-    jsonb: &[u8],
+    node: crate::engine::json::JsonbRef<'_>,
     data_type: &crate::parser::DataType,
     unsigned: bool,
 ) -> Result<Value, QueryError> {
-    use crate::engine::json::{JsonType, JsonbRef};
+    use crate::engine::json::JsonType;
     use crate::parser::DataType;
-    let node = JsonbRef::new(jsonb)?;
+    let jsonb = node.as_bytes();
     if matches!(data_type, DataType::Json) {
         return Ok(Value::Json(jsonb.to_vec()));
     }
@@ -6779,11 +6879,7 @@ fn json_table_jsonb_to_value(
         }
         JsonType::Boolean => Value::Int(i64::from(node.as_bool().unwrap_or(false))),
         JsonType::Integer => Value::Int(node.as_i64().unwrap_or_default()),
-        JsonType::UnsignedInteger => Value::UInt(
-            node.number_text()
-                .and_then(|value| value.parse().ok())
-                .unwrap_or_default(),
-        ),
+        JsonType::UnsignedInteger => Value::UInt(node.as_u64().unwrap_or_default()),
         JsonType::Double => Value::Double(node.as_f64().unwrap_or_default()),
         JsonType::Decimal => Value::Decimal(node.number_text().unwrap_or_default()),
         JsonType::String
@@ -6865,8 +6961,11 @@ fn json_table_jsonb_to_value(
             crate::engine::expr::cast_value_to_datetime(&scalar, *fsp),
         ),
         DataType::Char(length) | DataType::VarChar(length) => {
-            let text = crate::engine::expr::string_value(&scalar);
-            if length.is_some_and(|length| text.chars().count() > length) {
+            let text = match scalar {
+                Value::String(text) => text,
+                _ => crate::engine::expr::string_value(&scalar),
+            };
+            if length.is_some_and(|length| text.len() > length && text.chars().count() > length) {
                 return Err(crate::error::catalog::ER_JT_VALUE_OUT_OF_RANGE
                     .error("JSON_TABLE string exceeds its declared length"));
             }
@@ -6940,7 +7039,23 @@ fn json_table_integer_to_value(
         DataType::BigInt => (i64::MIN, u64::MAX),
         _ => unreachable!("non-integer JSON_TABLE type"),
     };
-    if let Some((magnitude, scale)) =
+    let signed_max = (unsigned_max / 2) as i64;
+    // JSONB integers are already exact, including the upper half of BIGINT UNSIGNED.
+    let integer = match scalar {
+        Value::Int(n) => Some(i128::from(*n)),
+        Value::UInt(n) => Some(i128::from(*n)),
+        _ => None,
+    };
+    if let Some(n) = integer {
+        let in_range = if unsigned {
+            (0..=i128::from(unsigned_max)).contains(&n)
+        } else {
+            (i128::from(signed_min)..=i128::from(signed_max)).contains(&n)
+        };
+        if !in_range {
+            return Err(json_table_out_of_range());
+        }
+    } else if let Some((magnitude, scale)) =
         crate::util::decimal::parse_exact_decimal_big(&crate::engine::expr::string_value(scalar))
     {
         let rounded = crate::util::decimal::rescale_exact(
@@ -6953,11 +7068,6 @@ fn json_table_integer_to_value(
             rounded >= num_bigint::BigInt::from(0_u8)
                 && rounded <= num_bigint::BigInt::from(unsigned_max)
         } else {
-            let signed_max = if matches!(data_type, DataType::BigInt) {
-                i64::MAX
-            } else {
-                i64::try_from(unsigned_max / 2).unwrap_or(i64::MAX)
-            };
             rounded >= num_bigint::BigInt::from(signed_min)
                 && rounded <= num_bigint::BigInt::from(signed_max)
         };
@@ -6973,8 +7083,25 @@ fn json_table_decimal_to_value(
     precision: u8,
     scale: u8,
 ) -> Result<Value, QueryError> {
+    use crate::util::decimal as dk;
     let text = crate::engine::expr::string_value(scalar);
-    if let Some((magnitude, source_scale)) = crate::util::decimal::parse_exact_decimal_big(&text) {
+    // Clean numbers use the same exact rounding as CAST. Reject overflow
+    // *after* rounding so ON ERROR still handles a carry into the next digit.
+    if matches!(
+        scalar,
+        Value::Int(_) | Value::UInt(_) | Value::Decimal(_) | Value::String(_)
+    ) || matches!(scalar, Value::Double(n) if n.is_finite() && n.to_string() == text)
+    {
+        if let Some(mag) = dk::parse_exact_decimal_str(&text)
+            .and_then(|(mag, from)| dk::rescale_round_i128(mag, from, scale))
+        {
+            if dk::clamp_to_precision(mag, precision).1 {
+                return Err(json_table_out_of_range());
+            }
+            return Ok(crate::engine::expr::make_exact_decimal_value(mag, scale));
+        }
+    }
+    if let Some((magnitude, source_scale)) = dk::parse_exact_decimal_big(&text) {
         let rounded = crate::util::decimal::rescale_exact(
             crate::util::decimal::ExactDecimal::from_big(magnitude, source_scale),
             scale,

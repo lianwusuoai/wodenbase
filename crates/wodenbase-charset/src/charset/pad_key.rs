@@ -485,22 +485,30 @@ mod tests {
                     strings.push(format!("a{}{suffix}", " ".repeat(count)));
                 }
             }
-            for left in &strings {
-                let a = collation_key_for_info_bytes(info, left);
-                for right in &strings {
-                    let reference = test_compare(info, left, right);
+            // Padding both sides beyond the longer input adds the same suffix.
+            // Use one width for the matrix so each reference and key is built
+            // once, while still exercising the streaming comparator on every pair.
+            let mut cases: Vec<_> = strings
+                .iter()
+                .map(|text| {
+                    let units: Vec<_> = Units::new(info, text).collect();
+                    (text, units, collation_key_for_info_bytes(info, text))
+                })
+                .collect();
+            let width = cases.iter().map(|(_, units, _)| units.len()).max().unwrap();
+            for (_, units, _) in &mut cases {
+                units.resize(width, padding(info.pad_key.unwrap()));
+            }
+            for (left, left_units, a) in &cases {
+                for (right, right_units, b) in &cases {
+                    let reference = left_units.cmp(right_units);
                     assert_eq!(
                         compare_strings_for_info(info, left, right),
                         reference,
                         "{} {left:?} {right:?}",
                         info.name
                     );
-                    assert_eq!(
-                        a.cmp(&collation_key_for_info_bytes(info, right)),
-                        reference,
-                        "key {} {left:?} {right:?}",
-                        info.name
-                    );
+                    assert_eq!(a.cmp(b), reference, "key {} {left:?} {right:?}", info.name);
                 }
             }
         }

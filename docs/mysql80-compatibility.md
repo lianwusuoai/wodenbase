@@ -239,7 +239,7 @@ results or affected-row counts with MySQL:
 | B-tree (including unique, composite, covering INCLUDE, prefix, functional/expression, and invisible indexes) | ✅/➕ |
 | Descending B-tree key parts | △ `DESC` is retained with a warning. Physical keys use ascending encoding, so mixed-direction order can require a sort. |
 | JSON multi-valued index | ✅ |
-| FULLTEXT (natural-language and Boolean modes) | ◑ BM25 scoring, stopwords and phrase boundaries can differ from MySQL. Query expansion uses bounded BM25 feedback. The mixed parser, BM25F, FT_TOKENS, FT_TOKEN_TRACE, FT_EXPLAIN and FT_HIGHLIGHT are [wodenbase extensions](fulltext-search.md). |
+| FULLTEXT (natural-language and Boolean modes) | ◑ BM25 scoring, stopwords and phrase boundaries can differ from MySQL. Query expansion uses bounded BM25 feedback. The mixed and Jieba parsers, BM25F, FT_TOKENS, FT_TOKEN_TRACE, FT_EXPLAIN and FT_HIGHLIGHT are [wodenbase extensions](fulltext-search.md). |
 | SPATIAL (persistent R-tree) | ✅ |
 | HNSW vector index (`USING HNSW`) | ➕ see [§9](#9-vector-search) |
 | IVF vector index (`USING IVF`) | ➕ see [§9](#9-vector-search) |
@@ -859,7 +859,7 @@ compatibility for every input shape.** Category overview
 | Regex | `REGEXP_*`, linked to MySQL collations |
 | Crypto/hash | AES mode matrix `aes-{128,192,256}-{ecb,cbc,cfb1,cfb8,cfb128,ofb,ctr}`; CTR is a wodenbase extension; SHA, CRC, UUID, INET; [SM2/SM3/SM4 SQL extensions](shangmi-functions.md), including SM4-GCM |
 | Locks | The `GET_LOCK` family |
-| Aggregates | Common numeric/string/bit/JSON aggregates; `ST_COLLECT` as a plain aggregate; eligible aggregates support `OVER()` — see §4 for window limitations |
+| Aggregates | Common numeric/string/bit/JSON aggregates; grouped and windowed `ST_COLLECT`; eligible aggregates support `OVER()` — see §4 for window limitations |
 | Misc | `COERCIBILITY`, multi-locale `FORMAT(N,D,locale)`, MySQL-compatible `RAND(seed)` sequences, `GTID_SUBSET`/`GTID_SUBTRACT`, unary `BINARY`, `DEFAULT(col)`, `CAST AS YEAR\|REAL\|NCHAR`, `ICU_VERSION` |
 
 > **Expression execution**: expressions without compiled support use scalar
@@ -1058,8 +1058,16 @@ export to MySQL.
 
 SRS DDL and its dynamic privileges are unsupported. For `ST_Transform`,
 the supported nonidentity transformation pair is EPSG:4326 and EPSG:3857 in
-either direction. `ST_Collect` is available as a plain aggregate, with no
-window form. Constructor axis-order options and planar operations have
+either direction. [ST_Collect](function/aggregate-window/st_collect.md) supports
+grouped and window aggregation with spatial DISTINCT. WKT/WKB constructors
+and serializers support axis-order options.
+
+For a single geometry, `ST_GeometryN(g,1)` returns the geometry and
+`ST_NumGeometries(g)` returns 1 where MySQL returns NULL. The default
+`ST_Distance_Sphere` radius is 6370986 metres even for geographic inputs.
+`ST_HausdorffDistance` compares sampled vertices. Adding a vertex to an
+otherwise identical line can change the result. Repeated interpolation
+on a nonempty zero-length line returns one point for a fraction in (0, 1]. Planar operations have
 function-specific limits. [Spatial functions](function/spatial/README.md)
 
 **Vector**
@@ -1638,7 +1646,7 @@ degenerate into no-ops.
 
 ## 14. Version and Runtime
 
-- **Product version** `1.1.4`. The MySQL handshake and SQL version string use the `8.0.46` compatibility baseline followed by the product version and build date.
+- **Product version** `1.1.5`. The MySQL handshake and SQL version string use the `8.0.46` compatibility baseline followed by the product version and build date.
 - **Default port**: 8738; **pre-created database**: `test` (`DATABASE()` is NULL when the connection specifies no database, and unqualified table names report 1046); **default data directory**: `./data`.
 - **Default account**: `'root'@'localhost'` / `root` (bootstrap only; changeable via `WB_ROOT_PASSWORD`);
   the local TCP loopback matches localhost, and no remote root account is created by default.

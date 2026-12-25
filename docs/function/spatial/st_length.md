@@ -19,7 +19,7 @@ ST_LENGTH(geometry [, unit])
 
 ## Return Value
 
-Returns a DOUBLE length for LineString, MultiLineString, or GeometryCollection, and SQL NULL for other geometry kinds or SQL NULL input. Geographic SRS measurement is unsupported; an explicit unit must be valid for the SRS.
+Returns a DOUBLE length for LineString or MultiLineString, and SQL NULL for GeometryCollection, other geometry kinds or SQL NULL input. Geographic SRS measurement is unsupported; an explicit unit must be valid for the SRS.
 
 ## Examples
 

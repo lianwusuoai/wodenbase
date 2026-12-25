@@ -288,6 +288,14 @@ most recent failure for the lifetime of the handle. Its time is given by
 include backing allocations retained after removal. Cache hits, misses
 and evictions are local to the handle.
 
+When a background retry fully checks the failed window and finds no work,
+it clears the active maintenance error and retry deadline. The builder returns
+to `IDLE` without publishing a new generation or incrementing the rebuild count.
+The storage state still reflects coverage and independent errors. A busy
+maintenance lock, cancellation or a deferred hot zone does not count as a
+successful check. The previous error and its timestamp remain in
+`ERROR_HISTORY` and `LAST_ERROR_UNIX_MS`.
+
 The engine status counters remain process-wide. Legacy membership check
 and rejection counters include planning. Use `zone_map_plan_membership_checks`,
 `zone_map_execution_membership_checks` and the corresponding `_rejections`

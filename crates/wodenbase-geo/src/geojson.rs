@@ -69,6 +69,12 @@ fn parse_coord(v: &J) -> Result<Coord, Error> {
     if arr.len() < 2 {
         return Err(invalid_geojson("coordinate needs at least two numbers"));
     }
+    if arr[2..].iter().any(|v| !v.is_number()) {
+        return Err(geo_err(
+            ErrorKind::GeoJsonWrongType,
+            "GeoJSON coordinate ordinates must be numbers.",
+        ));
+    }
     let x = arr[0]
         .as_f64()
         .ok_or_else(|| invalid_geojson("coordinate x is not a number"))?;

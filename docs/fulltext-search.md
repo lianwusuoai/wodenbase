@@ -1,7 +1,7 @@
 # Full-Text Search
 
 wodenbase supports `FULLTEXT` indexes over `CHAR`, `VARCHAR`, and `TEXT` columns,
-BM25 and BM25F ranking, boolean search, and the `ngram` and `mixed` parsers.
+BM25 and BM25F ranking, boolean search, and the `ngram`, `mixed`, and `jieba` parsers.
 
 ```sql
 CREATE TABLE articles (
@@ -192,8 +192,8 @@ SELECT FT_TOKENS(body, 'Rust全文检索') FROM mixed_docs WHERE id=1;
 ```
 
 - `FT_TOKENS(text [, parser [, n]])` accepts literal text with the process
-  defaults. Supported names are `default`, `ngram` and `mixed`. The optional
-  width applies to the latter two. This preview returns case-normalized
+  defaults. Supported names are `default`, `ngram`, `mixed` and `jieba`. The optional
+  width applies to `ngram` and `mixed`. This preview returns case-normalized
   terms without an index collation.
 - `FT_TOKENS(column [, sample])` uses the matching single-column index or
   the first available public FULLTEXT index containing the column. A sample
@@ -213,6 +213,219 @@ SELECT FT_TOKENS(body, 'Rust全文检索') FROM mixed_docs WHERE id=1;
   context returns the initial characters. Omitted text is marked with an
   ellipsis. A NULL input produces NULL. Boolean operators have no special
   meaning here.
+
+### Jieba Chinese segmentation
+
+`WITH PARSER jieba` selects the built-in Chinese dictionary tokenizer.
+Both query modes use jieba-rs 0.12.1 with its bundled dictionary, Search
+expansion and HMM enabled. Each continuous CJK run is segmented separately.
+Other letters, digits and underscores follow the mixed parser's word rules.
+CJK tokens skip the minimum length check. The maximum length, stopwords and
+column collation still apply. A Jieba index rejects `ngram_size`.
+
+```sql
+CREATE TABLE jieba_parts (
+  id INT PRIMARY KEY, body TEXT,
+  FULLTEXT KEY ft_body(body) WITH PARSER jieba
+);
+INSERT INTO jieba_parts VALUES
+  (1,'驱动轴 SKF-6308'), (2,'主轴 SKF-6208'), (3,'轴承 粤B12345');
+SELECT FT_TOKENS('北京大学','jieba');
+SELECT id FROM jieba_parts WHERE MATCH(body) AGAINST('轴');
+SELECT id FROM jieba_parts WHERE MATCH(body) AGAINST('"SKF-6308"' IN BOOLEAN MODE);
+SELECT id FROM jieba_parts WHERE MATCH(body) AGAINST('粤B123*' IN BOOLEAN MODE);
+```
+
+With the default settings, the three searches return row 1, row 1 and row 3,
+respectively. Only independently emitted single characters are searchable.
+`驱动轴` emits `驱动` and `轴`, while `主轴` and `轴承` each emit one word.
+Use a unigram index when every character must be searchable.
+
+Natural-language search takes the union of all emitted terms. Searching for
+`SKF-6308` also finds `SKF-6208` through `SKF`. Likewise, `粤B12345` can find
+other rows containing `粤` alone. In boolean mode an unquoted hyphen introduces
+an exclusion. A quoted phrase checks word adjacency and ignores punctuation.
+Use an equality predicate on a separate code column for exact identifiers.
+
+The per-index `query_mode` controls natural-language queries and plain
+boolean operands. The default `'search'` includes dictionary subwords in
+the query. The optional `'primary'` uses primary dictionary words only.
+Both modes index the same Search expansions. For example, a natural
+query for `变速箱` can match `变速器` through `变速` in search mode.
+Primary mode requires `变速箱` for this query. A query for `变速` still
+matches both words. Primary mode can miss a name split across several
+words in the document, such as `北京 大学` for a query of `北京大学`.
+Stopwords and length limits still apply, even if they remove every primary
+word. Multiple remaining natural-language query terms still use union
+semantics, including in mixed codes.
+
+```sql
+CREATE TABLE primary_parts (id INT PRIMARY KEY, body TEXT);
+CREATE FULLTEXT INDEX ft_body ON primary_parts(body)
+  WITH PARSER jieba WITH (query_mode='primary');
+INSERT INTO primary_parts VALUES (1,'变速箱'),(2,'变速器'),(3,'变速');
+SELECT id FROM primary_parts WHERE MATCH(body) AGAINST('变速箱');
+SELECT FT_TOKENS(body), FT_EXPLAIN(body,'变速箱') FROM primary_parts WHERE id=1;
+```
+
+The search returns row 1. `FT_TOKENS` and `FT_TOKEN_TRACE` display the index
+stream. `FT_EXPLAIN`, `FT_HIGHLIGHT`, BM25F and the initial pass of query
+expansion use the index's query mode. Expansion can subsequently add
+subwords from feedback documents. Quoted phrases, proximity and wildcard
+verification use the same rules in both modes. See the
+[Chinese search benchmark](chinese-search-benchmark.md) for measured
+precision, recall and latency.
+
+Jieba Search expansions participate in BM25 frequency and document length.
+`FT_TOKENS` positions count emitted terms, including overlapping subwords.
+The following boolean operations check the visible text of each candidate,
+one indexed column at a time, with either value of `positions`.
+
+- Quoted phrases use primary query words. Document subwords can match
+  consecutive words if their character spans touch without overlapping,
+  ignoring delimiters. Thus `"北京 大学"` matches `北京大学`, while
+  `"华人 人民"` does not match `中华人民共和国`. As with default word
+  phrases, leading filtered terms are skipped. Internal and trailing
+  filtered words must be present.
+- Proximity uses primary words in either order. Each intervening primary
+  word counts once, and selecting two disjoint subwords from one primary
+  word consumes two slots. Repeated words require separate spans. Highly
+  ambiguous windows exceeding one million candidate steps per column
+  return error 1235.
+- A compound wildcard such as `粤B123*` checks adjacent complete words
+  followed by the final prefix. Signs and grouping apply to the entire
+  operand. A single prefix such as `B12*` can match any indexed word.
+
+Each distinct dictionary reserves 96 MiB on first use and retains an 80 MiB
+reservation while loaded. The process shares up to three recently used
+dictionaries across indexes and evicts idle entries under admission pressure.
+An active scan retains its dictionary until the scan completes. Provision
+space for both revisions during an online rebuild. Segment buffers and a conservative
+workspace estimate are admitted before each cut, including on storage workers.
+The workspace estimate is 1 KiB plus 320 bytes per Unicode character
+in the longest run of the stream. Insufficient memory returns error 1037. Continuous CJK runs are limited to
+65,536 Unicode characters each, independent of input chunk boundaries.
+Longer runs return error 1406. This bounds work between cancellation checks
+without introducing artificial word boundaries. Separate runs in a large
+document can each use the full limit.
+
+Jieba indexes persist a tokenizer version. See the
+[upgrade and rollback rules](changing-versions.md#jieba-fulltext-indexes)
+before changing binaries.
+
+### Jieba dictionaries and online rebuilds
+
+A Jieba index can use the built-in `default` or `industrial` dictionary and
+a user word list. The industrial profile extends the pinned default dictionary
+with 52 manufacturing terms spanning motion control, bearings, fasteners,
+machining and inspection. Its source is
+[industrial-v1.txt](../src/storage/fulltext/industrial-v1.txt). User entries
+override either profile. The same immutable snapshot applies to existing
+rows, later writes, search, token diagnostics, highlighting and recovery.
+See the [dictionary benchmark](jieba-dictionary-benchmark.md) for corpus-level
+effects and concurrent rebuild timings.
+
+```sql
+CREATE TABLE tooling (
+  id INT PRIMARY KEY, body TEXT,
+  FULLTEXT KEY ft(body) WITH PARSER jieba
+    WITH (query_mode='primary', dictionary='industrial',
+          user_dictionary='伺服电机驱动轴:500000 智能装配单元')
+);
+INSERT INTO tooling VALUES
+  (1,'伺服电机驱动轴'), (2,'伺服电机'), (3,'驱动轴');
+SELECT id FROM tooling WHERE MATCH(body) AGAINST('伺服电机驱动轴') ORDER BY id;
+SELECT FT_TOKENS(body), FT_EXPLAIN(body,'伺服电机驱动轴')
+FROM tooling WHERE id=1;
+SHOW CREATE TABLE tooling;
+```
+
+In this example the primary query selects row 1. A user entry is a Han word
+optionally followed by a colon and an integer frequency. Whitespace separates
+entries. Frequencies range from 0 through 1,000,000. Omission means 100,000.
+Zero disables the dictionary entry. HMM recognition and subword expansion can
+still emit text that appears in a disabled word. Frequency affects the
+segmentation path and does not multiply BM25 scores. Keep exact identifiers
+in separate columns. Mixed ASCII codes, whitespace inside a word, duplicate
+words and punctuation are rejected. A word has 1 to 64 Han characters.
+The user list accepts at most 256 words and 8,192 UTF-8 bytes, checked both
+before and after normalization. These settings apply only to Jieba indexes.
+
+#### Publishing a new version
+
+```sql
+ALTER TABLE tooling ALTER INDEX ft REBUILD WITH
+  (dictionary='industrial', user_dictionary='伺服电机驱动轴:1 智能装配单元'),
+  ALGORITHM=INPLACE, LOCK=NONE;
+SELECT id FROM tooling WHERE MATCH(body) AGAINST('伺服电机驱动轴') ORDER BY id;
+CHECK TABLE tooling EXTENDED;
+```
+
+The lower frequency in this example splits the query into `伺服电机` and `驱动轴`.
+Natural-language union now selects rows 1, 2 and 3. Each definition replaces
+the entire overlay. Omitted `dictionary` selects the default profile, and
+omitted `user_dictionary` clears custom entries. Use `dictionary='default'`
+alone to reset. A bare `ALTER TABLE tooling ALTER INDEX ft REBUILD` reuses the
+current definition.
+
+The operation targets one persistent Jieba index. It retains columns,
+predicate, visibility, query mode, positions, collation and stopwords.
+Before installing the private index, the DDL loads and holds both dictionary
+versions. When the two versions differ, allow 80 MiB for the source and
+96 MiB for loading the replacement, plus build and application memory.
+If admission fails at this stage the original index remains unchanged.
+The old index remains visible during backfill and concurrent DML is captured.
+Prepare and publication require short exclusive metadata barriers.
+`LOCK=NONE` allows DML during the build and can wait for those barriers.
+The server builds all partition leaves, publishes the new tree and counter
+identity together, and retires the old files and unshared counters. Failed
+builds before publication preserve the source version and committed DML.
+Allow room for both sets of files, counters and change logs. Use
+`EXPLAIN ALTER TABLE` to inspect the plan and `information_schema.WB_DDL_JOBS`
+to monitor it. Do not combine the rebuild with another ALTER action.
+
+#### Inspecting and restoring versions
+
+```sql
+SET GLOBAL innodb_ft_aux_table='test/tooling/ft';
+SELECT `KEY`, `VALUE` FROM information_schema.INNODB_FT_CONFIG;
+SET GLOBAL innodb_ft_aux_table='';
+```
+
+The example assumes the table is in the `test` database. The global auxiliary
+selector and its usual metadata privileges apply. The configuration lists
+`dictionary`, `user_dictionary_entries`, the active `dictionary_version` and
+up to four distinct previous versions, most recent first
+(`dictionary_previous_1` through `dictionary_previous_4`).
+The 64-hex-digit SHA-256 identifier covers the base dictionary, profile
+and normalized word frequencies. Reordering entries does not change it.
+A version supplied alongside a definition pins its expected contents.
+An unknown pin fails before any rebuild. Use a retained digest alone
+to rebuild with that revision, for example after the two statements above.
+
+```sql
+ALTER TABLE tooling ALTER INDEX ft REBUILD WITH
+  (dictionary_version='f71f4a7da4d4e1197992b544de38016d2dc22aac01f16237b538dcd8351ddff2'), LOCK=NONE;
+```
+
+Restoring a version rebuilds against the current table contents. It does
+not undo committed rows. Physical snapshots contain the whole retained
+history. `SHOW CREATE TABLE` includes only the active definition and pin.
+Keep exported definitions for longer retention and logical restores.
+
+#### Loading a local word list
+
+The [dictionary tool](../scripts/jieba_dictionary.py) emits SQL on stdout.
+It reads a UTF-8 file with one word per line, optional frequency and optional
+part-of-speech tag. It ignores the tag, blank lines and lines beginning with
+`#`. The server never opens client paths. Review the generated statement
+before executing it. Dictionary contents can appear in DDL, logs and backups.
+
+```sh
+printf '%s\n' '伺服电机驱动轴 500000 n' '智能装配单元' > /tmp/tooling.txt
+python3 scripts/jieba_dictionary.py --table test.tooling --index ft \
+  --profile industrial --file /tmp/tooling.txt
+```
 
 ### Mixed text and literal snippets
 
@@ -271,8 +484,12 @@ SHOW CREATE TABLE notes;
 ```
 
 - `min_token_size` and `max_token_size` control words in the default and
-  mixed parsers. `ngram_size` controls grams in the ngram and mixed parsers. Widths use the same ranges as
+  mixed parsers and non-CJK words in Jieba. The Jieba maximum also applies
+  to CJK words. `ngram_size` controls grams in the ngram and mixed parsers. Widths use the same ranges as
   process defaults.
+- `query_mode='search'` (default) and `query_mode='primary'` are valid only
+  for Jieba. `SHOW CREATE TABLE` omits the default. With a selected FULLTEXT
+  index, `INFORMATION_SCHEMA.INNODB_FT_CONFIG` reports its Jieba query mode.
 - `positions` and `stopwords` accept 1/0, ON/OFF and TRUE/FALSE.
   `position_gap` controls the separation of columns.
 - `stopword_list` replaces the built-in list and enables filtering for
@@ -469,6 +686,15 @@ Transactions use 64 shards, and an online index build can add one baseline
 shard. The document count and total token count share a separate set of up
 to 65 rows per partition. Different tokenizer configurations retain separate
 corpora.
+
+For a new online FULLTEXT corpus, the builder holds its original read
+snapshot while it writes shard 64 in private transactions. A budget of
+2,048 counter reservations per transaction bounds lock cleanup even for
+a single document with many distinct terms. Concurrent DML maintains
+shards 0 through 63 in its own transactions. Queries continue using the
+published index until cutover. Cancellation or recovery discards the
+unpublished index and retires its counter family. See the
+[online rebuild measurements](jieba-dictionary-benchmark.md#online-rebuild-tail-latency).
 
 Index builds, physical rewrites and partition exchanges retain a publication
 fence. A snapshot older than that fence uses the visible-document oracle,

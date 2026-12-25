@@ -753,7 +753,7 @@ impl FulltextIndexStatsBuilder {
         Ok(out)
     }
 
-    fn record_row(&mut self, values: &[Value]) {
+    fn record_row(&mut self, values: &[Value]) -> Result<(), QueryError> {
         let mut tokens = Vec::new();
         for &idx in &self.column_indices {
             let Some(value) = values.get(idx) else {
@@ -765,9 +765,10 @@ impl FulltextIndexStatsBuilder {
                 Value::SmallString(bytes) => String::from_utf8_lossy(bytes.as_ref()).into_owned(),
                 other => other.to_display_string(),
             };
-            tokens.extend(self.tokenizer.tokenize(&text));
+            tokens.extend(self.tokenizer.tokenize(&text)?);
         }
         self.stats.record(tokens);
+        Ok(())
     }
 }
 
@@ -917,7 +918,7 @@ impl Database {
             for row in rows {
                 if let Some(row) = self.visible_row(row, txn)? {
                     for builder in &mut builders {
-                        builder.record_row(&row.values);
+                        builder.record_row(&row.values)?;
                     }
                 }
             }
@@ -936,7 +937,7 @@ impl Database {
         let mut builders = FulltextIndexStatsBuilder::for_table(table)?;
         for row in rows {
             for builder in &mut builders {
-                builder.record_row(row);
+                builder.record_row(row)?;
             }
         }
         Ok(builders

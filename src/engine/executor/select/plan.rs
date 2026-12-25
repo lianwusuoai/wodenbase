@@ -18,6 +18,7 @@ mod window;
 pub(in crate::engine::executor) use window::WINDOW_RANK_PREFILTER_REJECTED;
 pub(super) use window::*;
 mod fulltext_expression;
+mod fulltext_jieba;
 mod fulltext_source;
 mod fulltext_spill;
 mod fulltext_stream;
@@ -2815,7 +2816,7 @@ pub(super) fn execute_plan_rows_inner(
             let metas = synthetic_plan_metas(relation, columns);
             let mut cursor = super::JsonTableRows::new(source)?;
             let mut out = Vec::new();
-            while let Some(values) = cursor.next()? {
+            while let Some(values) = cursor.next(source)? {
                 let row = PlanRow {
                     fields: metas
                         .iter()
@@ -3204,10 +3205,19 @@ pub(super) fn execute_plan_rows_inner(
             index,
             query_probe,
             filter,
+            projected_columns,
             ..
         } => {
             let txn = crate::engine::executor::temporal::txn_for_table(txn, table);
-            execute_spatial_scan(db, txn, table, index, query_probe, filter)
+            execute_spatial_scan(
+                db,
+                txn,
+                table,
+                index,
+                query_probe,
+                filter,
+                projected_columns.clone(),
+            )
         }
         PhysicalPlan::FilteredVectorTopK { .. } => {
             filtered_vector::execute_filtered_vector_topk(db, txn, plan)
@@ -3388,6 +3398,14 @@ pub(super) fn execute_plan_rows_inner(
                 )?;
                 read_plan_table_ids(db, txn, table, ids, filter, projection)
             }
+        }
+        PhysicalPlan::NestedLoopJoin { .. } if spatial_join_inputs(plan).is_some() => {
+            let mut stream = open_spatial_join(db, txn, plan)?;
+            let mut rows = Vec::new();
+            while let Some(row) = stream.next()? {
+                push_materialized_plan_row_strict(&mut rows, row)?;
+            }
+            Ok(rows)
         }
         PhysicalPlan::NestedLoopJoin {
             left,
@@ -4967,8 +4985,24 @@ fn execute_plan_stream_inner(
             index,
             query_probe,
             filter,
+            projected_columns,
             ..
-        } => open_spatial_scan(db, txn, table, index, query_probe, filter),
+        } => {
+            let txn = crate::engine::executor::temporal::txn_for_table(txn, table);
+            open_spatial_scan(
+                db,
+                txn,
+                table,
+                index,
+                query_probe,
+                filter,
+                projected_columns.clone(),
+                None,
+            )
+        }
+        PhysicalPlan::NestedLoopJoin { .. } if spatial_join_inputs(plan).is_some() => {
+            open_spatial_join(db, txn, plan)
+        }
         PhysicalPlan::FulltextScan { .. } => fulltext_stream::open(db, txn, plan, rank),
         PhysicalPlan::GraphTableScan { .. } => Ok(Box::new(graph_source::open(db, txn, plan)?)),
         PhysicalPlan::RrfFusion { .. } => super::hybrid::open_plan(db, txn, plan),
@@ -5286,6 +5320,9 @@ fn execute_plan_stream_limited(
     max_rows: usize,
 ) -> Result<Box<dyn PlanStream>, QueryError> {
     match plan {
+        PhysicalPlan::NestedLoopJoin { .. } if spatial_join_inputs(plan).is_some() => {
+            open_spatial_join(db, txn, plan)
+        }
         PhysicalPlan::NestedLoopJoin {
             left,
             right,
@@ -6633,7 +6670,7 @@ fn record_nlj_outer_parallel_chunks(chunks: u64) {
     }
 }
 #[inline]
-fn record_inlj_per_row_execution() {
+pub(super) fn record_inlj_per_row_execution() {
     INLJ_PER_ROW_EXECUTIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 #[inline]

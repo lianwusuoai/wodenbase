@@ -38,13 +38,13 @@ indexes alongside native vector search.
 [23.83× speedup on 22 TPC-H-derived queries](#mysql-performance-comparison) ·
 [2.39× pgvector throughput at 32 GiB](#vector-retrieval)
 
-**[Download wodenbase 1.1.4](#quick-start)** · Released December 22, 2026 ·
-[Release notes and upgrade checks](docs/release-notes-1.1.4.md) ·
+**[Download wodenbase 1.1.5](#quick-start)** · Released December 24, 2026 ·
+[Release notes and upgrade checks](docs/release-notes-1.1.5.md) ·
 [Docker](#docker) · [Build from source](#build-from-source)
 
 ## Quick Start
 
-Download [wodenbase 1.1.4](https://github.com/yzsind/wodenbase/releases/tag/v1.1.4).
+Download [wodenbase 1.1.5](https://github.com/yzsind/wodenbase/releases/tag/v1.1.5).
 Packages include `wodenbase`, `wodenbase-cli`, `wodenbase-backup` and license
 materials. Linux packages include the systemd installer. Windows packages include
 the native service installer. Verify downloads with `SHA256SUMS`.
@@ -53,12 +53,12 @@ GitHub and the China download acceleration links provide identical files.
 
 | Platform | GitHub | China download acceleration |
 | --- | --- | --- |
-| macOS Apple Silicon | [Download](https://github.com/yzsind/wodenbase/releases/download/v1.1.4/wodenbase-1.1.4-macos-arm64.tar.gz) | [Download](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.1.4/wodenbase-1.1.4-macos-arm64.tar.gz) |
-| Linux x86_64 (glibc 2.17+) | [Download](https://github.com/yzsind/wodenbase/releases/download/v1.1.4/wodenbase-1.1.4-linux-x86_64.tar.gz) | [Download](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.1.4/wodenbase-1.1.4-linux-x86_64.tar.gz) |
-| Linux ARM64 (glibc 2.17+) | [Download](https://github.com/yzsind/wodenbase/releases/download/v1.1.4/wodenbase-1.1.4-linux-arm64.tar.gz) | [Download](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.1.4/wodenbase-1.1.4-linux-arm64.tar.gz) |
-| Windows x64 | [Download](https://github.com/yzsind/wodenbase/releases/download/v1.1.4/wodenbase-1.1.4-windows-x86_64.zip) | [Download](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.1.4/wodenbase-1.1.4-windows-x86_64.zip) |
-| Build information | [Download](https://github.com/yzsind/wodenbase/releases/download/v1.1.4/wodenbase-1.1.4-build-info.json) | [Download](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.1.4/wodenbase-1.1.4-build-info.json) |
-| SHA-256 checksums | [Download](https://github.com/yzsind/wodenbase/releases/download/v1.1.4/SHA256SUMS) | [Download](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.1.4/SHA256SUMS) |
+| macOS Apple Silicon | [Download](https://github.com/yzsind/wodenbase/releases/download/v1.1.5/wodenbase-1.1.5-macos-arm64.tar.gz) | [Download](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.1.5/wodenbase-1.1.5-macos-arm64.tar.gz) |
+| Linux x86_64 (glibc 2.17+) | [Download](https://github.com/yzsind/wodenbase/releases/download/v1.1.5/wodenbase-1.1.5-linux-x86_64.tar.gz) | [Download](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.1.5/wodenbase-1.1.5-linux-x86_64.tar.gz) |
+| Linux ARM64 (glibc 2.17+) | [Download](https://github.com/yzsind/wodenbase/releases/download/v1.1.5/wodenbase-1.1.5-linux-arm64.tar.gz) | [Download](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.1.5/wodenbase-1.1.5-linux-arm64.tar.gz) |
+| Windows x64 | [Download](https://github.com/yzsind/wodenbase/releases/download/v1.1.5/wodenbase-1.1.5-windows-x86_64.zip) | [Download](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.1.5/wodenbase-1.1.5-windows-x86_64.zip) |
+| Build information | [Download](https://github.com/yzsind/wodenbase/releases/download/v1.1.5/wodenbase-1.1.5-build-info.json) | [Download](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.1.5/wodenbase-1.1.5-build-info.json) |
+| SHA-256 checksums | [Download](https://github.com/yzsind/wodenbase/releases/download/v1.1.5/SHA256SUMS) | [Download](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.1.5/SHA256SUMS) |
 
 ### Run a downloaded binary
 
@@ -149,7 +149,7 @@ client. Cargo uses the repository's pinned Rust 1.95.0 toolchain from
 for platform details.
 
 ```bash
-git clone --branch v1.1.4 https://github.com/yzsind/wodenbase.git wodenbase
+git clone --branch v1.1.5 https://github.com/yzsind/wodenbase.git wodenbase
 cd wodenbase
 cargo build --release --locked --bin wodenbase
 
@@ -343,7 +343,7 @@ Combined with JSONB, full-text, and structured queries, this supports semantic s
 ### Hybrid retrieval: graph, full-text, vector, and scalar search
 
 wodenbase combines [BM25 and BM25F full-text search](docs/fulltext-search.md),
-boolean search, query expansion, and word, `ngram` and mixed tokenization with
+boolean search, query expansion, and word, `ngram`, `mixed`, and `jieba` Chinese tokenization with
 native vector retrieval. Token inspection, score explanations and highlighting
 help tune keyword relevance. The SQL `RRF` expression
 fuses two to eight independently ranked lists using reciprocal rank fusion,

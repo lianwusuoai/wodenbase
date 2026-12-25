@@ -39,6 +39,7 @@ COPY crates ./crates
 COPY vendor ./vendor
 COPY clients/wodenbase-cli ./clients/wodenbase-cli
 COPY assets/third-party-licenses ./assets/third-party-licenses
+COPY assets/jieba_dict.txt.gz ./assets/jieba_dict.txt.gz
 COPY scripts/release_licenses.py ./scripts/release_licenses.py
 COPY scripts/release_archive.py ./scripts/release_archive.py
 

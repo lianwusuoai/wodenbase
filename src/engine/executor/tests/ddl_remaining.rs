@@ -196,8 +196,10 @@ fn ddl_leaf_retirement_crash_child() {
     };
     let directory = std::env::var("WB_LEAF_CRASH_DIR").unwrap();
     let engine = open_strict_test_engine(std::path::Path::new(&directory));
+    let setup = crate::platform::fs::FixtureSyncBatch::new(engine.database().data_dir()).unwrap();
     leaf_fixture(&engine, 800);
     engine.checkpoint().unwrap();
+    setup.finish().unwrap();
     if phase == "before" {
         engine
             .database()
@@ -437,11 +439,13 @@ fn ddl_primary_copy_crash_child() {
     };
     let directory = std::env::var("WB_PRIMARY_CRASH_DIR").unwrap();
     let engine = Arc::new(open_strict_test_engine(std::path::Path::new(&directory)));
+    let setup = crate::platform::fs::FixtureSyncBatch::new(engine.database().data_dir()).unwrap();
     engine
         .execute("CREATE TABLE t(id INT PRIMARY KEY,k INT NOT NULL)")
         .unwrap();
     engine.execute("INSERT INTO t VALUES(1,10),(2,20)").unwrap();
     engine.checkpoint().unwrap();
+    setup.finish().unwrap();
     let hook = if phase == "before" {
         engine.database().install_online_copy_publish_test_hook()
     } else {
@@ -578,6 +582,7 @@ fn ddl_special_index_crash_child() {
     let kind = std::env::var("WB_SPECIAL_INDEX_KIND").unwrap();
     let directory = std::env::var("WB_SPECIAL_INDEX_DIR").unwrap();
     let engine = Arc::new(open_strict_test_engine(std::path::Path::new(&directory)));
+    let setup = crate::platform::fs::FixtureSyncBatch::new(engine.database().data_dir()).unwrap();
     engine
         .execute("CREATE TABLE t(id INT PRIMARY KEY,body TEXT,g GEOMETRY NOT NULL)")
         .unwrap();
@@ -585,6 +590,7 @@ fn ddl_special_index_crash_child() {
         .execute("INSERT INTO t VALUES(1,'quartz amber',ST_GeomFromText('POINT(1 1)'))")
         .unwrap();
     engine.checkpoint().unwrap();
+    setup.finish().unwrap();
     if phase == "before" {
         let hook = engine
             .database()
@@ -1020,11 +1026,13 @@ fn ddl_auto_copy_crash_child() {
     };
     let directory = std::env::var("WB_AUTO_COPY_DIR").unwrap();
     let engine = Arc::new(open_strict_test_engine(std::path::Path::new(&directory)));
+    let setup = crate::platform::fs::FixtureSyncBatch::new(engine.database().data_dir()).unwrap();
     engine
         .execute("CREATE TABLE t(id INT PRIMARY KEY,v INT)")
         .unwrap();
     engine.execute("INSERT INTO t VALUES(1,10),(2,20)").unwrap();
     engine.checkpoint().unwrap();
+    setup.finish().unwrap();
     let hook = if phase == "before" {
         engine.database().install_online_copy_publish_test_hook()
     } else {

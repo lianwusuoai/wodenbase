@@ -2919,3 +2919,517 @@ fn fulltext_grouped_having_and_locking_join_scores_remain_bound() {
         }
     }
 }
+
+#[test]
+fn fulltext_jieba_parser_search_boolean_diagnostics_and_reopen() {
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    {
+        let e = open_strict_ft_engine(dir.path());
+        // Reject ngram_size on jieba parser.
+        assert!(
+            e.execute(
+                "CREATE TABLE bad_j (id INT PRIMARY KEY, s TEXT, FULLTEXT ft (s) WITH PARSER jieba WITH (ngram_size=2))"
+            )
+            .is_err()
+        );
+        // Reject 3rd ngram_size arg on FT_TOKENS(..., 'jieba', 2).
+        assert!(e.execute("SELECT FT_TOKENS('测试', 'jieba', 2)").is_err());
+
+        e.execute(
+            "CREATE TABLE parts (id INT PRIMARY KEY, body TEXT NOT NULL, FULLTEXT KEY ft_body (body) WITH PARSER jieba)",
+        )
+        .unwrap();
+        e.execute(
+            "INSERT INTO parts VALUES \
+             (1, '内六角圆柱头螺栓 M8 304不锈钢'), \
+             (2, '深沟球轴承 SKF-6308 电机主轴 温升过快'), \
+             (3, '伺服电机驱动轴 45号钢调质处理'), \
+             (4, '汽车底盘车架 粤B12345 焊缝连锡虚焊'), \
+             (5, '单独的 轴 字测试')",
+        )
+        .unwrap();
+
+        let create = rows_to_strings(exec_set(&e, "SHOW CREATE TABLE parts"));
+        assert!(
+            create[0][1].contains("WITH PARSER `jieba`"),
+            "unexpected SHOW CREATE TABLE: {}",
+            create[0][1]
+        );
+        // Round-trip SHOW CREATE TABLE output by replaying it under a new table name.
+        let rt_ddl = create[0][1].replacen("`parts`", "`parts_rt`", 1);
+        e.execute(&rt_ddl).unwrap();
+        e.execute("INSERT INTO parts_rt VALUES (1, '伺服电机驱动轴')")
+            .unwrap();
+        assert_eq!(
+            first_col(exec_set(
+                &e,
+                "SELECT id FROM parts_rt WHERE MATCH(body) AGAINST('轴')",
+            )),
+            vec!["1".to_string()]
+        );
+
+        // Single-char CJK query hits standalone/suffix '轴' without dropping to short_word.
+        let axis = first_col(exec_set(
+            &e,
+            "SELECT id FROM parts WHERE MATCH(body) AGAINST('轴') ORDER BY id",
+        ));
+        assert_eq!(axis, vec!["3".to_string(), "5".to_string()]);
+
+        // Multi-char query '主轴' stays precise (zero 1-gram false positives on '驱动轴').
+        let spindle = first_col(exec_set(
+            &e,
+            "SELECT id FROM parts WHERE MATCH(body) AGAINST('主轴') ORDER BY id",
+        ));
+        assert_eq!(spindle, vec!["2".to_string()]);
+
+        // This sample has no competing rows sharing either token of a code.
+        let code = first_col(exec_set(
+            &e,
+            "SELECT id FROM parts WHERE MATCH(body) AGAINST('SKF-6308') ORDER BY id",
+        ));
+        assert_eq!(code, vec!["2".to_string()]);
+        let plate = first_col(exec_set(
+            &e,
+            "SELECT id FROM parts WHERE MATCH(body) AGAINST('粤B12345') ORDER BY id",
+        ));
+        assert_eq!(plate, vec!["4".to_string()]);
+
+        // Boolean conjunction over segmented Chinese compound query.
+        let bolt = first_col(exec_set(
+            &e,
+            "SELECT id FROM parts WHERE MATCH(body) AGAINST('+内六角螺栓' IN BOOLEAN MODE) ORDER BY id",
+        ));
+        assert_eq!(bolt, vec!["1".to_string()]);
+
+        // Standalone FT_TOKENS & FT_TOKEN_TRACE (including nested overlapping sub-words!).
+        for sample in ["内六角圆柱头螺栓 SKF-6308 驱动轴", "中华人民共和国"] {
+            for func in ["FT_TOKENS", "FT_TOKEN_TRACE"] {
+                let tok_json =
+                    first_col(exec_set(&e, &format!("SELECT {func}('{sample}', 'jieba')")));
+                let toks: serde_json::Value = serde_json::from_str(&tok_json[0]).unwrap();
+                let arr = toks.as_array().unwrap();
+                assert!(!arr.is_empty());
+                for item in arr {
+                    let s = item["start"].as_u64().unwrap() as usize;
+                    let end = item["end"].as_u64().unwrap() as usize;
+                    let expected: String = sample.chars().skip(s).take(end - s).collect();
+                    assert_eq!(
+                        item["text"].as_str().unwrap(),
+                        expected,
+                        "{func}({sample}) span [{s},{end}) mismatch: {item}"
+                    );
+                }
+            }
+        }
+
+        // Verify FT_TOKEN_TRACE reports short_word, stopword, and indexed reasons accurately.
+        let trace_json = first_col(exec_set(
+            &e,
+            "SELECT FT_TOKEN_TRACE('a the SKF-6308 驱动轴', 'jieba')",
+        ));
+        let trace_arr: serde_json::Value = serde_json::from_str(&trace_json[0]).unwrap();
+        let reasons: Vec<(&str, &str)> = trace_arr
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| (x["text"].as_str().unwrap(), x["reason"].as_str().unwrap()))
+            .collect();
+        assert_eq!(
+            reasons,
+            vec![
+                ("a", "short_word"),
+                ("the", "stopword"),
+                ("SKF", "indexed"),
+                ("6308", "indexed"),
+                ("驱动", "indexed"),
+                ("轴", "indexed"),
+            ]
+        );
+
+        // Custom Chinese stopword_list + case-sensitive collation support.
+        e.execute(
+            "CREATE TABLE parts_cs (id INT PRIMARY KEY, body TEXT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_as_cs NOT NULL, \
+             FULLTEXT KEY ft_cs (body) WITH PARSER jieba WITH (stopwords=1, stopword_list='测试'))",
+        )
+        .unwrap();
+        e.execute("INSERT INTO parts_cs VALUES (1, '测试 驱动轴 SKF'), (2, '驱动轴 skf')")
+            .unwrap();
+        assert!(first_col(exec_set(
+            &e,
+            "SELECT id FROM parts_cs WHERE MATCH(body) AGAINST('测试')",
+        ))
+        .is_empty());
+        assert_eq!(
+            first_col(exec_set(
+                &e,
+                "SELECT id FROM parts_cs WHERE MATCH(body) AGAINST('SKF')",
+            )),
+            vec!["1".to_string()]
+        );
+
+        let hl = first_col(exec_set(
+            &e,
+            "SELECT FT_HIGHLIGHT(body, 'SKF-6308 主轴', 20) FROM parts WHERE id = 2 AND MATCH(body) AGAINST('SKF-6308 主轴')",
+        ));
+        assert!(hl[0].contains("<mark>SKF</mark>"), "got {}", hl[0]);
+        assert!(hl[0].contains("<mark>主轴</mark>"), "got {}", hl[0]);
+    }
+
+    // Reopen from disk to verify persisted FulltextMeta catalog validation for parser='jieba'.
+    let e2 = open_strict_ft_engine(dir.path());
+    let after = first_col(exec_set(
+        &e2,
+        "SELECT id FROM parts WHERE MATCH(body) AGAINST('轴') ORDER BY id",
+    ));
+    assert_eq!(after, vec!["3".to_string(), "5".to_string()]);
+}
+
+#[test]
+fn fulltext_jieba_span_membership_and_compound_prefix() {
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let e = open_strict_ft_engine(dir.path());
+    for positions in [0, 1] {
+        for (suffix, predicate) in [("all", ""), ("partial", " WHERE active=1")] {
+            let table = format!("j{positions}_{suffix}");
+            e.execute(&format!("CREATE TABLE {table}(id INT PRIMARY KEY, body TEXT, active INT, FULLTEXT ft(body) WITH PARSER jieba WITH (positions={positions}){predicate})")).unwrap();
+            e.execute(&format!(
+                "INSERT INTO {table} VALUES
+                (1,'中华人民共和国',0),(2,'华人 人民',1),(3,'北京大学',0),(4,'北京 大学',1),
+                (5,'大学 北京',1),(6,'北京 the 大学',0),(7,'北京 北京',1),
+                (8,'粤B12345',0),(9,'京B12345',1),(10,'粤C12345',1),
+                (11,'粤 北京 B12345',1),(12,'B12345 粤',1),(13,'粤B12',1),
+                (14,'北京大学 北京',0),(15,'粤B12345 北京',1),(16,NULL,1)"
+            ))
+            .unwrap();
+            e.execute(&format!("ANALYZE TABLE {table}")).unwrap();
+            for (query, ids) in [
+                (r#""华人 人民""#, vec![2]),
+                (r#""华人 人民"@2"#, vec![2]),
+                (r#""中华人民共和国""#, vec![1]),
+                (r#""中华人民共和国"@1"#, vec![1]),
+                (r#""北京 大学""#, vec![3, 4, 14]),
+                (r#""北京 大学"@1"#, vec![]),
+                (r#""北京 大学"@2"#, vec![3, 4, 5, 14]),
+                (r#""北京 大学"@3"#, vec![3, 4, 5, 6, 14]),
+                (r#""北京 the 大学""#, vec![6]),
+                (r#""北京 北京"@2"#, vec![7, 14]),
+                (r#""北京大学 北京"@2"#, vec![14]),
+                (r#""北京大学 北京""#, vec![14]),
+                ("粤B123*", vec![8, 15]),
+                ("粤B1*", vec![8, 13, 15]),
+                ("+粤B123* +北京", vec![15]),
+                ("+北京 -粤B123*", vec![3, 4, 5, 6, 7, 11, 14]),
+                ("粤B123* 华人", vec![1, 2, 8, 15]),
+                ("+(粤B123* 华人)", vec![1, 2, 8, 15]),
+            ] {
+                let expr = format!("MATCH(body) AGAINST('{query}' IN BOOLEAN MODE)");
+                let expected: Vec<_> = ids.iter().map(ToString::to_string).collect();
+                for condition in [expr.clone(), format!("({expr}) > 0")] {
+                    let sql = format!("SELECT id FROM {table} WHERE {condition} ORDER BY id");
+                    assert_eq!(first_col(exec_set(&e, &sql)), expected, "{sql}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn fulltext_jieba_mixed_codes_distinguish_natural_and_boolean_search() {
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let e = open_strict_ft_engine(dir.path());
+    e.execute(
+        "CREATE TABLE codes(id INT PRIMARY KEY, body TEXT, FULLTEXT ft(body) WITH PARSER jieba)",
+    )
+    .unwrap();
+    e.execute("INSERT INTO codes VALUES(1,'SKF-6308'),(2,'SKF-6208'),(3,'ABC-6308'),(4,'粤B12345'),(5,'粤A12345'),(6,'京B12345'),(7,'主轴'),(8,'轴承'),(9,'驱动轴'),(10,'轴'),(11,'变速器'),(12,'变速箱')").unwrap();
+    for (query, expected) in [
+        ("'SKF-6308'", vec!["1", "2", "3"]),
+        ("'\"SKF-6308\"' IN BOOLEAN MODE", vec!["1"]),
+        ("'粤B12345'", vec!["4", "5", "6"]),
+        ("'粤B12345' IN BOOLEAN MODE", vec!["4"]),
+        ("'轴'", vec!["9", "10"]),
+        ("'主轴'", vec!["7"]),
+        ("'变速箱'", vec!["11", "12"]),
+        ("'变速箱' IN BOOLEAN MODE", vec!["12"]),
+    ] {
+        let sql = format!("SELECT id FROM codes WHERE MATCH(body) AGAINST({query}) ORDER BY id");
+        assert_eq!(first_col(exec_set(&e, &sql)), expected, "{sql}");
+    }
+}
+
+#[test]
+fn fulltext_jieba_parallel_build_dml_rollback_and_reopen() {
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let ids = |e: &StorageQueryEngine, query: &str| {
+        let sql = format!(
+            "SELECT id FROM parts WHERE MATCH(a,b) AGAINST('{query}' IN BOOLEAN MODE) ORDER BY id"
+        );
+        first_col(exec_set(e, &sql))
+    };
+    {
+        let e = open_strict_ft_engine(dir.path());
+        e.execute("CREATE TABLE parts(id INT PRIMARY KEY,a LONGTEXT,b TEXT)")
+            .unwrap();
+        e.execute("INSERT INTO parts VALUES(1,'北京','大学'),(2,'北京大学','粤B12345'),(3,'中华人民共和国','主轴')").unwrap();
+        let large = "测试 北京大学 ".repeat(1600);
+        e.execute(&format!("INSERT INTO parts VALUES(4,'{large}','长文本')"))
+            .unwrap();
+        e.execute("CREATE /*+ PARALLEL(2) */ FULLTEXT INDEX ft ON parts(a,b) WITH PARSER jieba")
+            .unwrap();
+        assert_eq!(ids(&e, "\"北京 大学\""), ["2", "4"]);
+        assert_eq!(ids(&e, "\"北京 大学\"@100"), ["2", "4"]);
+        let mut writer = crate::engine::api::SessionContext::default();
+        for sql in [
+            "BEGIN",
+            "UPDATE parts SET a='华人 人民' WHERE id=2",
+            "SAVEPOINT s",
+            "DELETE FROM parts WHERE id=3",
+            "ROLLBACK TO SAVEPOINT s",
+            "ROLLBACK",
+        ] {
+            e.execute_with_session(&mut writer, sql).unwrap();
+        }
+        assert_eq!(ids(&e, "\"北京 大学\""), ["2", "4"]);
+        assert_eq!(ids(&e, "主轴"), ["3"]);
+        e.execute("UPDATE parts SET a='华人 人民', b='京B12345' WHERE id=2")
+            .unwrap();
+        e.execute("DELETE FROM parts WHERE id=3").unwrap();
+        e.execute("INSERT INTO parts VALUES(5,'北京大学','粤B12346')")
+            .unwrap();
+        assert_eq!(ids(&e, "粤B123*"), ["5"]);
+        assert_eq!(ids(&e, "\"华人 人民\""), ["2"]);
+        let checked = rows_to_strings(exec_set(&e, "CHECK TABLE parts EXTENDED"));
+        assert_eq!(checked[0][3], "OK", "{checked:?}");
+    }
+    let e = open_strict_ft_engine(dir.path());
+    assert_eq!(ids(&e, "\"北京 大学\""), ["4", "5"]);
+    assert_eq!(ids(&e, "粤B123*"), ["5"]);
+    assert!(ids(&e, "主轴").is_empty());
+    let checked = rows_to_strings(exec_set(&e, "CHECK TABLE parts EXTENDED"));
+    assert_eq!(checked[0][3], "OK", "{checked:?}");
+}
+
+#[test]
+fn fulltext_jieba_limit_fails_atomically() {
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let e = open_strict_ft_engine(dir.path());
+    e.execute(
+        "CREATE TABLE limits_j(id INT PRIMARY KEY,b LONGTEXT,FULLTEXT ft(b) WITH PARSER jieba)",
+    )
+    .unwrap();
+    let huge = "中".repeat(65537);
+    for sql in [
+        format!("INSERT INTO limits_j VALUES(1,'北京大学'),(2,'{huge}')"),
+        format!("SELECT FT_TOKENS('{huge}','jieba')"),
+        format!("SELECT id FROM limits_j WHERE MATCH(b) AGAINST('{huge}')"),
+    ] {
+        let err = e
+            .execute(&sql)
+            .and_then(QueryResponse::materialize)
+            .unwrap_err();
+        assert_eq!(err.code(), 1406, "{err}");
+    }
+    assert_eq!(
+        first_col(exec_set(&e, "SELECT COUNT(*) FROM limits_j")),
+        ["0"]
+    );
+    e.execute("INSERT INTO limits_j VALUES(1,'北京大学')")
+        .unwrap();
+    assert_eq!(
+        first_col(exec_set(
+            &e,
+            "SELECT id FROM limits_j WHERE MATCH(b) AGAINST('北京')"
+        )),
+        ["1"]
+    );
+}
+
+#[test]
+fn fulltext_jieba_prepared_partition_phrases_and_prefixes() {
+    use crate::engine::api::QueryEngine;
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let e = open_strict_ft_engine(dir.path());
+    e.execute("CREATE TABLE jparts(id INT PRIMARY KEY, body TEXT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_as_cs, FULLTEXT ft(body) WITH PARSER jieba WITH (stopword_list='测试')) PARTITION BY HASH(id) PARTITIONS 2").unwrap();
+    e.execute("INSERT INTO jparts VALUES(1,'北京 测试 大学 粤B12345'),(2,'北京大学 粤b12345'),(3,'北京 大学'),(4,'北京 上海 大学')").unwrap();
+    let mut session = SessionContext::default();
+    let sql =
+        "SELECT id FROM jparts WHERE MATCH(body) AGAINST(? IN BOOLEAN MODE) ORDER BY id LIMIT 5";
+    let planned = e.prepare_cached(&mut session, sql, 1).unwrap();
+    for (query, expected) in [
+        ("B12*", vec!["1"]),
+        ("b12*", vec!["2"]),
+        ("粤B12*", vec!["1"]),
+        ("粤b12*", vec!["2"]),
+        ("\"北京 测试 大学\"", vec!["1"]),
+        ("\"北京 大学\"", vec!["2", "3"]),
+        ("\"北京 大学\"@2", vec!["2", "3"]),
+        ("\"北京 大学\"@3", vec!["1", "2", "3", "4"]),
+        ("测试", vec![]),
+        ("+北京 -粤b12*", vec!["1", "3", "4"]),
+    ] {
+        let result =
+            crate::engine::params::with_params(vec![Value::String(query.to_string())], || {
+                e.execute_prepared_statement(&mut session, sql, (*planned).clone())
+                    .unwrap()
+            })
+            .unwrap();
+        let QueryResponse::ResultSet(result) = result.materialize().unwrap() else {
+            panic!("expected result set")
+        };
+        assert_eq!(first_col(result), expected, "query={query}");
+    }
+}
+
+#[test]
+fn fulltext_jieba_primary_reduces_expansions_without_changing_postings() {
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let e = open_strict_ft_engine(dir.path());
+    for (name, parser) in [
+        ("bad_default", "WITH (query_mode='primary')"),
+        ("bad_mixed", "WITH PARSER mixed WITH (query_mode='primary')"),
+        ("bad_gram", "WITH PARSER ngram WITH (query_mode='search')"),
+        ("bad_name", "WITH PARSER jieba WITH (query_mode='exact')"),
+        ("bad_type", "WITH PARSER jieba WITH (query_mode=1)"),
+        (
+            "bad_dup",
+            "WITH PARSER jieba WITH (query_mode='primary', query_mode='search')",
+        ),
+    ] {
+        assert!(
+            e.execute(&format!(
+                "CREATE TABLE {name}(b TEXT,FULLTEXT ft(b) {parser})"
+            ))
+            .is_err(),
+            "{parser}"
+        );
+    }
+    e.execute("CREATE TABLE legacy_j(id INT PRIMARY KEY,b TEXT,FULLTEXT ft(b) WITH PARSER jieba WITH (query_mode='search'))").unwrap();
+    e.execute("CREATE TABLE precise_j(id INT PRIMARY KEY,b TEXT)")
+        .unwrap();
+    e.execute(
+        "CREATE FULLTEXT INDEX ft ON precise_j(b) WITH PARSER jieba WITH (query_mode='PRIMARY')",
+    )
+    .unwrap();
+    let ddl = rows_to_strings(exec_set(&e, "SHOW CREATE TABLE precise_j"))[0][1].clone();
+    assert!(ddl.contains("query_mode='primary'"), "{ddl}");
+    e.execute(&ddl.replacen("`precise_j`", "`replay_j`", 1))
+        .unwrap();
+    for name in ["legacy_j", "precise_j", "replay_j"] {
+        e.execute(&format!("INSERT INTO {name} VALUES(1,'变速箱'),(2,'变速器'),(3,'变速'),(4,'北京大学'),(5,'北京 大学'),(6,'其他'),(7,'北京')")).unwrap();
+        e.execute(&format!("ANALYZE TABLE {name}")).unwrap();
+    }
+    drop(e);
+    let e = open_strict_ft_engine(dir.path());
+    let tokens = |name: &str| {
+        first_col(exec_set(
+            &e,
+            &format!("SELECT FT_TOKENS(b) FROM {name} ORDER BY id"),
+        ))
+    };
+    let query = |name: &str, term: &str| {
+        first_col(exec_set(
+            &e,
+            &format!("SELECT id FROM {name} WHERE MATCH(b) AGAINST({term}) ORDER BY id"),
+        ))
+    };
+    assert_eq!(query("legacy_j", "'变速箱'"), ["1", "2", "3"]);
+    for name in ["precise_j", "replay_j"] {
+        assert_eq!(tokens(name), tokens("legacy_j"));
+        assert_eq!(query(name, "'变速箱'"), ["1"]);
+        assert_eq!(query(name, "'变速'"), ["1", "2", "3"]);
+        assert_eq!(query(name, "'变速箱 北京大学'"), ["1", "4"]);
+        assert_eq!(query(name, "'北京大学'"), ["4"]);
+        assert_eq!(query(name, "'\"北京 大学\"' IN BOOLEAN MODE"), ["4", "5"]);
+        assert_eq!(query(name, "'北京大学' IN BOOLEAN MODE"), ["4"]);
+        assert_eq!(query(name, "'北京*' IN BOOLEAN MODE"), ["4", "5", "7"]);
+        let highlight = first_col(exec_set(
+            &e,
+            &format!("SELECT FT_HIGHLIGHT(b,'变速箱') FROM {name} WHERE id<=2 ORDER BY id"),
+        ));
+        assert_eq!(highlight, ["<mark>变速箱</mark>", "变速器"]);
+        let result=exec_set(&e,&format!("SELECT id,FT_EXPLAIN(b,'变速箱'),MATCH(b) AGAINST('变速箱') FROM {name} ORDER BY id"));
+        for row in result.rows {
+            let explanation: serde_json::Value =
+                serde_json::from_str(&row[1].to_display_string()).unwrap();
+            let score = row[2].to_display_string().parse::<f64>().unwrap();
+            assert_eq!(explanation["terms"].as_array().unwrap().len(), 1);
+            assert!((explanation["score"].as_f64().unwrap() - score).abs() < 1e-9);
+            assert_eq!(score > 0., row[0].to_display_string() == "1");
+        }
+        e.execute(&format!("UPDATE {name} SET b='变速箱 北京大学' WHERE id=2"))
+            .unwrap();
+        e.execute(&format!("DELETE FROM {name} WHERE id=1"))
+            .unwrap();
+        assert_eq!(query(name, "'变速箱'"), ["2"]);
+        assert_eq!(
+            rows_to_strings(exec_set(&e, &format!("CHECK TABLE {name} EXTENDED")))[0][3],
+            "OK"
+        );
+    }
+}
+
+#[test]
+fn fulltext_jieba_primary_heap_prepared_and_collation() {
+    use crate::engine::api::QueryEngine;
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let e = open_strict_ft_engine(dir.path());
+    e.execute("CREATE TABLE qj(id INT PRIMARY KEY,b TEXT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_as_cs,active INT)").unwrap();
+    e.execute("INSERT INTO qj VALUES(1,'北京大学 SKF',0),(2,'北京 skf',1),(3,'上海市',1),(4,'上海',1),(5,'粤B12345',1)").unwrap();
+    e.execute("ALTER TABLE qj ADD FULLTEXT ft(b) WITH PARSER jieba WITH (query_mode='primary',positions=0,stopword_list='上海市') WHERE active=1").unwrap();
+    let mut session = SessionContext::default();
+    let sql = "SELECT id FROM qj WHERE MATCH(b) AGAINST(?) ORDER BY id LIMIT 5";
+    let planned = e.prepare_cached(&mut session, sql, 1).unwrap();
+    for (query, expected) in [
+        ("北京大学", vec!["1"]),
+        ("北京", vec!["1", "2"]),
+        ("上海市", vec![]),
+        ("SKF", vec!["1"]),
+        ("skf", vec!["2"]),
+        ("粤", vec!["5"]),
+        ("AI", vec![]),
+        ("北京大学", vec!["1"]),
+    ] {
+        let result = crate::engine::params::with_params(vec![Value::String(query.into())], || {
+            e.execute_prepared_statement(&mut session, sql, (*planned).clone())
+                .unwrap()
+        })
+        .unwrap();
+        let QueryResponse::ResultSet(set) = result.materialize().unwrap() else {
+            panic!("expected result")
+        };
+        assert_eq!(first_col(set), expected, "{query}");
+    }
+    assert!(first_col(exec_set(
+        &e,
+        "SELECT id FROM qj WHERE active=1 AND MATCH(b) AGAINST('北京大学') LIMIT 1"
+    ))
+    .is_empty());
+    assert!(first_col(exec_set(
+        &e,
+        "SELECT id FROM qj WHERE MATCH(b) AGAINST('上海市' WITH QUERY EXPANSION)"
+    ))
+    .is_empty());
+}
+
+#[test]
+fn fulltext_jieba_primary_bm25f_and_disabled_positions() {
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let e = open_strict_ft_engine(dir.path());
+    e.execute("CREATE TABLE primary_fields(id INT PRIMARY KEY,t TEXT,b TEXT,FULLTEXT ft(t,b) WITH PARSER jieba WITH (query_mode='primary',positions=0))").unwrap();
+    e.execute("INSERT INTO primary_fields VALUES(1,'北京大学','招生'),(2,'北京','大学'),(3,'其他','北京大学'),(4,'大学','文档')").unwrap();
+    let scores=exec_set(&e,"SELECT id,BM25F('北京大学',t,2,b,1),MATCH(t,b) AGAINST('北京大学') FROM primary_fields ORDER BY id");
+    for row in scores.rows {
+        let positive = matches!(row[0], Value::Int(1 | 3));
+        for score in &row[1..] {
+            assert_eq!(
+                score.to_display_string().parse::<f64>().unwrap() > 0.0,
+                positive,
+                "{row:?}"
+            );
+        }
+    }
+    for query in [r#""北京 大学""#, r#""北京 大学"@2"#] {
+        let sql=format!("SELECT id FROM primary_fields WHERE MATCH(t,b) AGAINST('{query}' IN BOOLEAN MODE) ORDER BY id");
+        assert_eq!(first_col(exec_set(&e, &sql)), ["1", "3"]);
+    }
+}

@@ -215,6 +215,7 @@ fn algorithm_for_action(action: &AlterAction) -> AlterAlgorithm {
         } => AlterAlgorithm::Instant,
         AlterAction::AddCheck(_)
         | AlterAction::AddIndex(_)
+        | AlterAction::RebuildJiebaIndex { .. }
         | AlterAction::RebuildVectorIndex { .. }
         | AlterAction::AlterCheck { .. } => AlterAlgorithm::Inplace,
         AlterAction::Rebuild | AlterAction::ConvertToCharset { .. } => AlterAlgorithm::Copy,
@@ -347,7 +348,8 @@ fn temporary_alter_algorithm(
             AlterAction::DropColumn(name) if db.alter_drop_column_rebuilds_index(key, name)? => {
                 AlterAlgorithm::Inplace
             }
-            AlterAction::RebuildVectorIndex { .. }
+            AlterAction::RebuildJiebaIndex { .. }
+            | AlterAction::RebuildVectorIndex { .. }
             | AlterAction::AddForeignKey(_)
             | AlterAction::DropForeignKey { .. }
             | AlterAction::SetStorageProperties { .. } => {
@@ -3939,6 +3941,7 @@ fn alter_action_label(action: &AlterAction) -> &'static str {
     match action {
         AlterAction::Rebuild => "REBUILD",
         AlterAction::RebuildVectorIndex { .. } => "REBUILD VECTOR INDEX",
+        AlterAction::RebuildJiebaIndex { .. } => "REBUILD JIEBA INDEX",
         AlterAction::Noop { .. } => "NOOP",
         AlterAction::SetColumnVisibility { .. } => "ALTER COLUMN VISIBILITY",
         AlterAction::ConvertToCharset { .. } => "CONVERT TO CHARACTER SET",
@@ -9744,18 +9747,6 @@ fn execute_qualified_command(
             }
             let index_build_options = index_build_options_from_hints(&stmt.query_hints);
             let explicit_parallel_hint = has_explicit_parallel_hint(&stmt.query_hints);
-            let has_add_index = stmt
-                .actions
-                .iter()
-                .any(|action| matches!(action, AlterAction::AddIndex(_)));
-            if explicit_parallel_hint && !has_add_index {
-                crate::engine::api::push_statement_warning(
-                    crate::error::ConditionLevel::Warning,
-                    crate::error::catalog::ER_WARN_UNSUPPORTED_MAX_EXECUTION_TIME,
-                    "PARALLEL hint is accepted but ignored for ALTER TABLE without ADD INDEX"
-                        .to_string(),
-                );
-            }
             let mut table_name = qualify_persistent_table_name(session, &stmt.table);
             if is_reserved_system_table_name(&table_name) {
                 return Err(error(
@@ -9787,6 +9778,21 @@ fn execute_qualified_command(
             // Otherwise a cold metadata-only ALTER can persist zero columns.
             ensure_base_table(db, &table_name)?;
             let _alter_source = db.table(&table_name)?;
+            let stmt = alter_plan::bind_jieba_rebuild(&_alter_source, &stmt).unwrap_or(stmt);
+            let has_add_index = stmt.actions.iter().any(|action| {
+                matches!(
+                    action,
+                    AlterAction::AddIndex(_) | AlterAction::RebuildJiebaIndex { .. }
+                )
+            });
+            if explicit_parallel_hint && !has_add_index {
+                crate::engine::api::push_statement_warning(
+                    crate::error::ConditionLevel::Warning,
+                    crate::error::catalog::ER_WARN_UNSUPPORTED_MAX_EXECUTION_TIME,
+                    "PARALLEL hint is accepted but ignored for ALTER TABLE without ADD INDEX"
+                        .to_string(),
+                );
+            }
             alter_plan::validate_alter_shape(session, &_alter_source, &stmt, false)?;
             let replaces_scope =
                 replaces_index_scope(&stmt, &_alter_source, replacement_name.as_deref());
@@ -9852,7 +9858,8 @@ fn execute_qualified_command(
                 && !index_metadata_only
                 && !matches!(
                     stmt.actions.as_slice(),
-                    [AlterAction::RebuildVectorIndex { .. }]
+                    [AlterAction::RebuildVectorIndex { .. }
+                        | AlterAction::RebuildJiebaIndex { .. }]
                 )
                 && !replaces_scope
                 && has_global_indexes
@@ -10301,6 +10308,15 @@ fn execute_qualified_command(
                             }
                             AlterAction::SetStorageProperties { pctfree, pctused } => {
                                 db.set_table_storage_properties(&table_name, pctfree, pctused)?;
+                            }
+                            AlterAction::RebuildJiebaIndex { name, change } => {
+                                db.rebuild_jieba_online(
+                                    &table_name,
+                                    &name,
+                                    change.as_ref(),
+                                    index_build_options,
+                                    session.connection_id as u64,
+                                )?;
                             }
                             AlterAction::RebuildVectorIndex { name, partition } => {
                                 db.rebuild_vector_index(&table_name, &name, partition.as_deref())?;

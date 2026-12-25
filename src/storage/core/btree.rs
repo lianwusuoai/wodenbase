@@ -570,8 +570,32 @@ impl std::ops::Deref for IndexLeafRange {
 thread_local! {
     static INDEX_STRUCTURE_PREPARED_TEST_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         std::cell::RefCell::new(None);
+    static INDEX_FORCE_DECODED_MOVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static INDEX_FAIL_WRITE_PERSIST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static INDEX_FAIL_WRITE_AFTER: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn check_index_write_fault() -> Result<(), QueryError> {
+    if INDEX_FAIL_WRITE_AFTER.with(|remaining| match remaining.get() {
+        Some(0) => {
+            if !INDEX_FAIL_WRITE_PERSIST.with(|persistent| persistent.get()) {
+                remaining.set(None);
+            }
+            true
+        }
+        Some(n) => {
+            remaining.set(Some(n - 1));
+            false
+        }
+        None => false,
+    }) {
+        return Err(error(
+            crate::error::catalog::ER_GET_ERRNO,
+            "injected index write failure",
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -4130,6 +4154,22 @@ impl IndexFile {
     /// Preserve transaction statement order when a deferred mutation falls back
     /// to eager WAL. Call only after releasing leaf and topology latches: the
     /// drain also finalizes heap frames and may emit their owed page images.
+    /// A buffered change that declined midway may already own changed leaves.
+    /// Only then must its redo be admitted; otherwise the statement can still
+    /// fail cleanly.
+    fn append_fallback_redo(
+        &self,
+        txn_id: u64,
+        payload: WalPayload,
+        applied: bool,
+    ) -> Result<u64, QueryError> {
+        if applied {
+            return crate::wal::LogManager::append_applied_redo_to(&self.log, txn_id, payload);
+        }
+        let pre = crate::wal::LogManager::pre_encode_record(txn_id, payload)?;
+        crate::wal::LogManager::append_pre_encoded_to(&self.log, pre)
+    }
+
     fn publish_wal_before_eager_index_write(
         &self,
         txn_id: u64,
@@ -4344,6 +4384,15 @@ impl IndexFile {
                 r
             })();
             let keys = btree_logical_wal::take_deferred();
+            // A decline or error must precede publication. Never release a
+            // dirty frame with LSN zero if a future writer violates this rule.
+            if !matches!(applied, Ok(true)) && !keys.is_empty() {
+                let reason = format!("transaction {txn_id} incomplete deferred index update; restart recovery required");
+                if let Some(db) = wal_owner {
+                    db.quarantine_mvcc(reason.clone());
+                }
+                return Err(error(crate::error::catalog::ER_GET_ERRNO, reason));
+            }
             match applied {
                 Ok(true) => {
                     // Park the record with the leaf frames it dirtied. When the
@@ -4361,10 +4410,9 @@ impl IndexFile {
                         let appended = self
                             .publish_wal_before_eager_index_write(txn_id, wal_owner)
                             .and_then(|()| {
-                                crate::wal::LogManager::pre_encode_record(txn_id, payload)
-                            })
-                            .and_then(|pre| {
-                                crate::wal::LogManager::append_pre_encoded_to(&self.log, pre)
+                                crate::wal::LogManager::append_applied_redo_to(
+                                    &self.log, txn_id, payload,
+                                )
                             });
                         match appended {
                             Ok(lsn) => {
@@ -4386,12 +4434,6 @@ impl IndexFile {
                     return Ok(());
                 }
                 Ok(false) => {
-                    // Fast path declined (no store happened ⇒ `keys` empty, no
-                    // stray pins). Release any pins defensively, then fall
-                    // through to the eager append + slow path below.
-                    for key in &keys {
-                        self.buffer_pool.finalize_deferred(key, 0);
-                    }
                     self.publish_wal_before_eager_index_write(txn_id, wal_owner)?;
                     let pre = crate::wal::LogManager::pre_encode_record(txn_id, payload)?;
                     let lsn = Some(crate::wal::LogManager::append_pre_encoded_to(
@@ -4399,16 +4441,7 @@ impl IndexFile {
                     )?);
                     return self.apply_batch_with_lsn(txn_id, entries.into_vec(), lsn);
                 }
-                Err(e) => {
-                    // A store may have pinned a leaf before the error; release
-                    // collected pins so the frames stay evictable. The record is
-                    // dropped (never appended) — the aborting transaction rolls
-                    // back and its parked heap records are discarded too.
-                    for key in &keys {
-                        self.buffer_pool.finalize_deferred(key, 0);
-                    }
-                    return Err(e);
-                }
+                Err(e) => return Err(e),
             }
         }
         let lsn = match payload {
@@ -4752,100 +4785,49 @@ impl IndexFile {
         old_entry: &IndexEntry,
         new_entry: &IndexEntry,
     ) -> Result<bool, QueryError> {
-        if let Some(applied) = self.try_apply_update_two_leaf_in_place(
-            txn_id,
-            old_leaf_id,
-            new_leaf_id,
-            old_entry,
-            new_entry,
-        )? {
-            if applied {
-                self.dirty.store(true, Ordering::Release);
-            }
-            return Ok(applied);
-        }
-        let root_page = self.root_page.load(Ordering::Acquire);
-        let mut old_leaf = self.read_leaf(old_leaf_id)?;
-        let mut new_leaf = self.read_leaf(new_leaf_id)?;
-        let new_original_first = new_leaf.entries.first().cloned();
-        let Ok(delete_pos) = old_leaf.entries.binary_search(old_entry) else {
-            return Ok(false);
-        };
-        let removed = old_leaf.entries.remove(delete_pos);
-        old_leaf.bump_size_for_remove(&removed);
-        let insert_pos = match new_leaf.entries.binary_search(new_entry) {
-            Ok(_) => return Ok(false),
-            Err(pos) => pos,
-        };
-        new_leaf.entries.insert(insert_pos, new_entry.clone());
-        let layout_before_demote = new_leaf.key_layout;
-        Self::demote_leaf_layout_if_needed(&mut new_leaf, new_entry);
-        if new_leaf.key_layout == layout_before_demote {
-            new_leaf.bump_size_for_insert(new_entry);
-        }
-        if encoded_leaf_page_len(&new_leaf) > PAGE_SIZE {
-            return Ok(false);
-        }
-        if old_leaf_id != root_page {
-            if old_leaf.entries.is_empty()
-                || encoded_leaf_page_len(&old_leaf) < INDEX_MIN_PAGE_BYTES
-            {
-                return Ok(false);
-            }
-        }
-        if new_leaf_id != root_page && new_leaf.entries.first().cloned() != new_original_first {
-            return Ok(false);
-        }
-        self.write_page(txn_id, old_leaf_id, IndexPage::Leaf(old_leaf))?;
-        self.write_page(txn_id, new_leaf_id, IndexPage::Leaf(new_leaf))?;
-        self.dirty.store(true, Ordering::Release);
-        Ok(true)
-    }
-
-    fn try_apply_update_two_leaf_in_place(
-        &self,
-        txn_id: u64,
-        old_leaf_id: u64,
-        new_leaf_id: u64,
-        old_entry: &IndexEntry,
-        new_entry: &IndexEntry,
-    ) -> Result<Option<bool>, QueryError> {
-        if !btree_two_leaf_in_place_enabled() {
-            return Ok(None);
-        }
+        // A deferred move has no WAL yet. Never publish its source deletion
+        // separately: both page images must be ready before either changes.
         if !self.lazy_write_eligible(old_leaf_id)? || !self.lazy_write_eligible(new_leaf_id)? {
-            return Ok(None);
+            return Ok(false);
         }
         let root_page = self.root_page.load(Ordering::Acquire);
         let old_key = self.page_key(old_leaf_id);
         let new_key = self.page_key(new_leaf_id);
         let peek_lsn = self.lazy_mutation_lsn();
-        if let Some(result) = self.buffer_pool.try_modify_two_raw_pages(
-            &old_key,
-            &new_key,
-            peek_lsn,
-            |old_bytes, new_bytes| {
-                let result = try_move_between_raw_leaves(
-                    old_bytes,
-                    new_bytes,
-                    old_entry,
-                    new_entry,
-                    txn_id,
-                    old_leaf_id == root_page,
-                    new_leaf_id == root_page,
-                )?;
-                Ok((result == Some(true), result))
-            },
-        )? {
-            if result.is_some() {
-                return Ok(result);
+        if btree_two_leaf_in_place_enabled() {
+            match self.buffer_pool.try_modify_two_raw_pages(
+                &old_key,
+                &new_key,
+                peek_lsn,
+                |old_bytes, new_bytes| {
+                    let result = try_move_between_raw_leaves(
+                        old_bytes,
+                        new_bytes,
+                        old_entry,
+                        new_entry,
+                        txn_id,
+                        old_leaf_id == root_page,
+                        new_leaf_id == root_page,
+                    )?;
+                    Ok((result == Some(true), result))
+                },
+            )? {
+                Some(Some(applied)) => {
+                    if applied {
+                        self.dirty.store(true, Ordering::Release);
+                    }
+                    return Ok(applied);
+                }
+                // A missing or evicting frame needs the logged structural path.
+                None => return Ok(false),
+                Some(None) => {}
             }
         }
-        self.buffer_pool.modify_two_index_pages_fallback(
-            &old_key,
-            &new_key,
-            peek_lsn,
-            |old_page, new_page| {
+        // The decoded path also locks both frames in page-id order and
+        // encodes both private copies before installing either image.
+        let applied = self
+            .buffer_pool
+            .modify_two_index_pages_fallback(&old_key, &new_key, peek_lsn, |old_page, new_page| {
                 let (IndexPage::Leaf(old_leaf), IndexPage::Leaf(new_leaf)) = (old_page, new_page)
                 else {
                     return Err(error(
@@ -4867,11 +4849,6 @@ impl IndexFile {
                     return Ok((false, false));
                 }
 
-                let old_layout = (old_leaf.key_layout, old_leaf.base_time, old_leaf.layout_aux);
-                let new_layout = (new_leaf.key_layout, new_leaf.base_time, new_leaf.layout_aux);
-                let old_cached_size = old_leaf.cached_size;
-                let new_cached_size = new_leaf.cached_size;
-
                 let removed = old_leaf.entries.remove(delete_pos);
                 old_leaf.bump_size_for_remove(&removed);
                 new_leaf.entries.insert(insert_pos, new_entry.clone());
@@ -4885,12 +4862,6 @@ impl IndexFile {
                         || encoded_leaf_page_len(old_leaf) < INDEX_MIN_PAGE_BYTES))
                     || encoded_leaf_page_len(new_leaf) > PAGE_SIZE;
                 if invalid {
-                    new_leaf.entries.remove(insert_pos);
-                    old_leaf.entries.insert(delete_pos, removed);
-                    (old_leaf.key_layout, old_leaf.base_time, old_leaf.layout_aux) = old_layout;
-                    (new_leaf.key_layout, new_leaf.base_time, new_leaf.layout_aux) = new_layout;
-                    old_leaf.cached_size = old_cached_size;
-                    new_leaf.cached_size = new_cached_size;
                     return Ok((false, false));
                 }
                 // Phase 1b: bypasses `write_page`; stamp both leaves
@@ -4898,8 +4869,12 @@ impl IndexFile {
                 old_leaf.raise_page_max_trx_id(txn_id);
                 new_leaf.raise_page_max_trx_id(txn_id);
                 Ok((true, true))
-            },
-        )
+            })?
+            .unwrap_or(false);
+        if applied {
+            self.dirty.store(true, Ordering::Release);
+        }
+        Ok(applied)
     }
 
     fn apply_batch_with_lsn(
@@ -5247,8 +5222,7 @@ impl IndexFile {
         // No leaf or topology guard is held while touching the WAL mutex.
         let appended = self
             .publish_wal_before_eager_index_write(txn_id, wal_owner)
-            .and_then(|()| crate::wal::LogManager::pre_encode_record(txn_id, payload))
-            .and_then(|pre| crate::wal::LogManager::append_pre_encoded_to(&self.log, pre));
+            .and_then(|()| self.append_fallback_redo(txn_id, payload, !keys.is_empty()));
         let lsn = match appended {
             Ok(lsn) => {
                 for key in &keys {
@@ -7895,8 +7869,7 @@ impl IndexFile {
                 // has assigned a real LSN.
                 let appended = self
                     .publish_wal_before_eager_index_write(txn_id, wal_owner)
-                    .and_then(|()| crate::wal::LogManager::pre_encode_record(txn_id, payload))
-                    .and_then(|pre| crate::wal::LogManager::append_pre_encoded_to(&self.log, pre));
+                    .and_then(|()| self.append_fallback_redo(txn_id, payload, !keys.is_empty()));
                 let lsn = match appended {
                     Ok(lsn) => {
                         for key in &keys {
@@ -10224,14 +10197,27 @@ impl IndexFile {
     }
 
     fn flush(&self) -> Result<(), QueryError> {
-        self.flush_with_sync(true)
+        self.flush_with_sync(
+            true,
+            #[cfg(all(test, target_os = "macos"))]
+            None,
+        )
     }
 
     fn flush_without_sync(&self) -> Result<(), QueryError> {
-        self.flush_with_sync(false)
+        self.flush_with_sync(
+            false,
+            #[cfg(all(test, target_os = "macos"))]
+            None,
+        )
     }
 
-    fn flush_with_sync(&self, sync: bool) -> Result<(), QueryError> {
+    fn flush_with_sync(
+        &self,
+        sync: bool,
+        #[cfg(all(test, target_os = "macos"))]
+        closing: Option<&mut crate::platform::fs::DeviceSyncBatch>,
+    ) -> Result<(), QueryError> {
         if let Some(spatial) = &self.spatial {
             return if sync {
                 spatial.flush()
@@ -10281,10 +10267,12 @@ impl IndexFile {
             .map_err(io_err)?;
         file.flush().map_err(io_err)?;
         if sync {
-            self.buffer_pool.sync_cached_and_direct_file(
+            self.buffer_pool.sync_cached_and_direct_file_inner(
                 &self.file_key,
                 file,
                 self.durability == DurabilityMode::Strict,
+                #[cfg(all(test, target_os = "macos"))]
+                closing,
             )?;
         }
         self.dirty_meta.store(false, Ordering::Release);
@@ -12463,24 +12451,7 @@ impl IndexFile {
     fn write_page(&self, txn_id: u64, page_id: u64, page: IndexPage) -> Result<(), QueryError> {
         self.ensure_healthy()?;
         #[cfg(test)]
-        if INDEX_FAIL_WRITE_AFTER.with(|remaining| match remaining.get() {
-            Some(0) => {
-                if !INDEX_FAIL_WRITE_PERSIST.with(|persistent| persistent.get()) {
-                    remaining.set(None);
-                }
-                true
-            }
-            Some(n) => {
-                remaining.set(Some(n - 1));
-                false
-            }
-            None => false,
-        }) {
-            return Err(error(
-                crate::error::catalog::ER_GET_ERRNO,
-                "injected index write failure",
-            ));
-        }
+        check_index_write_fault()?;
         self.mutation_generation.fetch_add(1, Ordering::AcqRel);
         // Phase 1b: stamp the current writer's txn id onto the leaf
         // page's `page_max_trx_id` field monotonically (max-only).
@@ -12830,12 +12801,47 @@ fn resolve_appended_leaf_layout(leaf: &mut IndexLeafPage, pos: &mut usize, start
 }
 
 fn btree_two_leaf_in_place_enabled() -> bool {
+    #[cfg(test)]
+    if INDEX_FORCE_DECODED_MOVE.with(|flag| flag.get()) {
+        return false;
+    }
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
         std::env::var("WB_BTREE_TWO_LEAF_IN_PLACE")
             .map(|value| !matches!(value.trim(), "0" | "off" | "false" | "no"))
             .unwrap_or(true)
     })
+}
+
+// Only batch the dirty indexes whose last handle is being dropped. Do not
+// flush extra pages, checkpoint the database, or change WAL barriers. Every
+// file is drained as in IndexFile::drop, and the device barrier completes
+// before the fixture releases its directory lock.
+#[cfg(all(test, target_os = "macos"))]
+fn flush_closing_fixture_indexes(cache: &mut IndexCacheMap) {
+    let mut closing = crate::platform::fs::DeviceSyncBatch::new();
+    for (_, handle) in cache.drain() {
+        let Ok(lock) = Arc::try_unwrap(handle) else {
+            continue;
+        };
+        let mut index = lock.into_inner();
+        if index.flush_on_drop {
+            index.flush_on_drop = false;
+            if let Err(err) = index.flush_with_sync(true, Some(&mut closing)) {
+                eprintln!(
+                    "index flush failed for {}: {}",
+                    index.path.display(),
+                    err.message()
+                );
+            }
+        }
+    }
+    if let Err(err) = closing.finish() {
+        if !std::thread::panicking() {
+            panic!("sync closing fixture indexes: {err}");
+        }
+        eprintln!("sync closing fixture indexes: {err}");
+    }
 }
 
 impl Drop for IndexFile {

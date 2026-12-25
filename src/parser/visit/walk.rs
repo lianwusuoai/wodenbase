@@ -527,6 +527,7 @@ let crate::parser::WindowSpec { partition_by, order_by, frame, .. } = & $($mutab
                     } => walk_expr(visitor, expr),
                     AlterAction::Rebuild
                     | AlterAction::RebuildVectorIndex { .. }
+                    | AlterAction::RebuildJiebaIndex { .. }
                     | AlterAction::AddIndex(_)
                     | AlterAction::AddForeignKey(_)
                     | AlterAction::MoveColumn { .. }

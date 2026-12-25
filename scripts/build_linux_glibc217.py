@@ -41,7 +41,7 @@ def file_sha256(path):
 
 def source_hash(root):
     digest = hashlib.sha256()
-    files = [root / name for name in ('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'build.rs')]
+    files = [root / name for name in ('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'build.rs', 'assets/jieba_dict.txt.gz')]
     for directory in ('src', 'assets/mysql80', 'tests', '.config', 'vendor', 'clients', 'crates'):
         for parent, directories, names in os.walk(root / directory):
             relative = Path(parent).relative_to(root)

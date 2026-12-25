@@ -765,6 +765,7 @@ pub(super) fn collect_explain_rows(
         PhysicalPlan::SpatialScan {
             table,
             index,
+            query_probe,
             filter,
             estimated_rows,
             access_rows,
@@ -773,6 +774,21 @@ pub(super) fn collect_explain_rows(
             ..
         } => {
             let mut extra_str = "Using spatial index".to_string();
+            if matches!(query_probe, SpatialProbe::Radius { .. }) {
+                append_extra(&mut extra_str, "Distance radius");
+            }
+            if matches!(query_probe, SpatialProbe::Nearest { .. }) {
+                append_extra(&mut extra_str, "R-tree KNN");
+            }
+            if let SpatialProbe::OuterColumn { expr, .. } = query_probe {
+                append_extra(
+                    &mut extra_str,
+                    &format!(
+                        "Spatial index nested loop; outer window={}",
+                        expr_to_explain_string(expr)
+                    ),
+                );
+            }
             if let Some(note) = hint_note {
                 append_extra(&mut extra_str, note);
             }

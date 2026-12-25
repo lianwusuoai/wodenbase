@@ -449,6 +449,7 @@ pub(super) fn strip_fulltext_parsers(
                 }
                 j += 2;
                 let mut settings = FulltextSettings::default();
+                let mut dictionary = crate::storage::fulltext::dictionary::Options::default();
                 let mut seen = std::collections::HashSet::new();
                 loop {
                     let key = tokens
@@ -480,6 +481,23 @@ pub(super) fn strip_fulltext_parsers(
                         "min_token_size" => settings.min_token_size = Some(number()?),
                         "max_token_size" => settings.max_token_size = Some(number()?),
                         "ngram_size" => settings.ngram_size = Some(number()?),
+                        "dictionary" | "user_dictionary" | "dictionary_version"
+                            if value.kind == SqlTokenKind::String =>
+                        {
+                            let raw = cursor.decoded_quoted_text(value).ok_or_else(invalid)?;
+                            dictionary
+                                .set(&name, raw)
+                                .map_err(|err| parse_error_full_span(sql, err))?;
+                        }
+                        "query_mode" if value.kind == SqlTokenKind::String => {
+                            let raw = cursor.decoded_quoted_text(value).ok_or_else(invalid)?;
+                            settings.jieba_primary_query =
+                                Some(match raw.to_ascii_lowercase().as_str() {
+                                    "primary" => true,
+                                    "search" => false,
+                                    _ => return Err(invalid()),
+                                });
+                        }
                         "positions" => settings.positions = Some(flag()?),
                         "position_gap" => settings.position_gap = Some(number()?),
                         "stopwords" => settings.use_stopwords = Some(flag()?),
@@ -513,6 +531,13 @@ pub(super) fn strip_fulltext_parsers(
                         return Err(invalid());
                     }
                     settings.use_stopwords = Some(true);
+                }
+                if let Some(crate::storage::JiebaChange::Set(revision)) =
+                    dictionary
+                        .finish(false)
+                        .map_err(|err| parse_error_full_span(sql, err))?
+                {
+                    settings.jieba_dictionary = Some(revision);
                 }
                 index_options.parser.settings = Some(Box::new(settings));
                 out.get_or_insert_with(|| sql.as_bytes().to_vec())[start..tokens[j].span.end]
@@ -559,7 +584,10 @@ pub(super) fn strip_fulltext_parsers(
                     }
                 };
             }
-            if !matches!(index_options.parser.name.as_str(), "" | "ngram" | "mixed") {
+            if !matches!(
+                index_options.parser.name.as_str(),
+                "" | "ngram" | "mixed" | "jieba"
+            ) {
                 return Err(super::entry::parse_error_with_spec_at_zero(
                     crate::error::catalog::ER_FUNCTION_NOT_DEFINED,
                     format!("Function '{}' is not defined", index_options.parser.name),
@@ -578,8 +606,11 @@ pub(super) fn strip_fulltext_parsers(
                 .max_token_size
                 .map_or(defaults.max_token_size, |n| n as usize);
             if min > max
+                || ((opts.jieba_primary_query.is_some() || opts.jieba_dictionary.is_some())
+                    && index_options.parser.name != "jieba")
                 || (ngram && (opts.min_token_size.is_some() || opts.max_token_size.is_some()))
-                || (index_options.parser.name.is_empty() && opts.ngram_size.is_some())
+                || (matches!(index_options.parser.name.as_str(), "" | "jieba")
+                    && opts.ngram_size.is_some())
             {
                 return Err(invalid());
             }
@@ -1224,6 +1255,52 @@ fn parse_manual_alter_actions(sql: &str) -> Result<Option<Statement>, ParseError
                 .push(AlterAction::ConvertToCharset { charset, collation });
         } else if is_check && word_is(&words[1], "INDEX") {
             if words.get(3).is_some_and(|w| word_is(w, "REBUILD")) {
+                if words.get(4).is_some_and(|word| word_is(word, "WITH")) {
+                    let invalid = || {
+                        parse_error_full_span(sql,"Expected WITH (dictionary='...', user_dictionary='...' or dictionary_version='...')")
+                    };
+                    if words.len() < 10
+                        || words[5].0.kind != SqlTokenKind::Symbol(b'(')
+                        || words.last().unwrap().0.kind != SqlTokenKind::Symbol(b')')
+                    {
+                        return Err(invalid());
+                    }
+                    let cursor = SqlTokenCursor::new(clause, mode, MYSQL_VERSION_ID);
+                    let mut opts = crate::storage::fulltext::dictionary::Options::default();
+                    let mut fields = &words[6..words.len() - 1];
+                    loop {
+                        let [key, eq, value, tail @ ..] = fields else {
+                            return Err(invalid());
+                        };
+                        if key.0.kind != SqlTokenKind::Word
+                            || eq.0.kind != SqlTokenKind::Symbol(b'=')
+                            || value.0.kind != SqlTokenKind::String
+                        {
+                            return Err(invalid());
+                        }
+                        opts.set(
+                            &key.1.to_ascii_lowercase(),
+                            cursor.decoded_quoted_text(&value.0).ok_or_else(invalid)?,
+                        )
+                        .map_err(|e| parse_error_full_span(sql, e))?;
+                        if tail.is_empty() {
+                            break;
+                        }
+                        if tail[0].0.kind != SqlTokenKind::Symbol(b',') {
+                            return Err(invalid());
+                        }
+                        fields = &tail[1..];
+                    }
+                    result.actions.push(AlterAction::RebuildJiebaIndex {
+                        name: parse_single_identifier(&clause[words[2].0.span.clone()])?,
+                        change: Some(
+                            opts.finish(true)
+                                .map_err(|e| parse_error_full_span(sql, e))?
+                                .ok_or_else(invalid)?,
+                        ),
+                    });
+                    continue;
+                }
                 let partition = match words.as_slice() {
                     [_, _, _, _] => None,
                     [_, _, _, _, part, name] if word_is(part, "PARTITION") => {

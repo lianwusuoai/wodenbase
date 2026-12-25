@@ -348,6 +348,41 @@ impl<'a> JsonbRef<'a> {
         self.bytes.as_ptr() as usize
     }
 
+    /// Can JSON_EXTRACT consume this document directly after JSON_UNQUOTE?
+    /// Unquoting a string exposes a new document. Even inside a container,
+    /// SQL-specific scalars and integer signedness can change on a text parse.
+    pub(crate) fn survives_unquote_and_parse(self) -> bool {
+        fn stable(node: JsonbRef<'_>) -> bool {
+            match node.tag() {
+                T_NULL | T_TRUE | T_FALSE | T_STRING => true,
+                T_I64 => node.as_i64().is_some_and(|n| n <= i64::from(u32::MAX)),
+                T_U64 => node.as_u64().is_some_and(|n| n > u64::from(u32::MAX)),
+                // The formatter and the JSON parser need not round to the
+                // same IEEE value. Check the actual text, including -0.0.
+                T_F64 => node
+                    .number_text()
+                    .and_then(|text| serde_json::from_str::<serde_json::Number>(&text).ok())
+                    .filter(serde_json::Number::is_f64)
+                    .and_then(|n| n.as_f64())
+                    .is_some_and(|n| Some(n.to_bits()) == node.as_f64().map(f64::to_bits)),
+                T_ARRAY => node.array_iter().all(stable),
+                T_OBJECT => {
+                    let mut previous = None;
+                    node.object_iter().all(|(key, value)| {
+                        // Parsing via a DOM would collapse duplicate keys.
+                        // Reserve serde_json's special map keys for that parser.
+                        let ordered =
+                            previous.is_none_or(|prev| key_order(prev, key.as_bytes()).is_lt());
+                        previous = Some(key.as_bytes());
+                        ordered && !key.starts_with("$serde_json::") && stable(value)
+                    })
+                }
+                _ => false,
+            }
+        }
+        (self.is_array() || self.is_object()) && self.validate().is_ok() && stable(self)
+    }
+
     /// Wrap a full jsonb document, validating its outer node boundary.
     pub(crate) fn new(bytes: &'a [u8]) -> Result<Self, QueryError> {
         let len = Self::node_len(bytes)?;
@@ -803,81 +838,34 @@ impl<'a> JsonbRef<'a> {
 
     /// Append MySQL canonical compact text (`{"a": 1, "b": 2}`).
     pub(crate) fn write_text(&self, out: &mut String) {
-        if let Err(err) = self.validate() {
-            crate::engine::api::push_statement_condition(crate::error::ConditionLevel::Error, &err);
-            out.push_str("null");
-            return;
-        }
-        self.write_text_inner(out);
-    }
-
-    fn write_text_inner(&self, out: &mut String) {
-        match self.tag() {
-            T_NULL => out.push_str("null"),
-            T_TRUE => out.push_str("true"),
-            T_FALSE => out.push_str("false"),
-            T_I64 => {
-                use std::fmt::Write;
-                let _ = write!(out, "{}", self.as_i64().unwrap_or(0));
-            }
-            T_U64 => {
-                use std::fmt::Write;
-                let u = u64::from_le_bytes(self.fixed_payload().unwrap_or([0; 8]));
-                let _ = write!(out, "{u}");
-            }
-            T_F64 => write_f64(self.as_f64().unwrap_or(0.0), out),
-            // A decimal renders as a bare number (`3.14`); a temporal renders
-            // as a quoted string (`"2020-01-02"`) — MySQL's JSON text form.
-            T_DECIMAL => out.push_str(self.text_payload().unwrap_or("0")),
-            T_STRING | T_DATE | T_TIME | T_DATETIME | T_TIMESTAMP => {
-                write_json_string(self.text_payload().unwrap_or_default(), out)
-            }
-            T_OPAQUE => {
-                if let Some((ty, data)) = self.opaque_value() {
-                    write_json_string(&super::opaque_text(ty, data), out);
-                }
-            }
-            T_ARRAY => {
-                out.push('[');
-                for (i, elem) in self.array_iter().enumerate() {
-                    if i > 0 {
-                        out.push_str(", ");
-                    }
-                    elem.write_text_inner(out);
-                }
-                out.push(']');
-            }
-            _ => {
-                out.push('{');
-                for (i, (k, v)) in self.object_iter().enumerate() {
-                    if i > 0 {
-                        out.push_str(", ");
-                    }
-                    write_json_string(k, out);
-                    out.push_str(": ");
-                    v.write_text_inner(out);
-                }
-                out.push('}');
-            }
-        }
+        self.render::<false>(out, 0);
     }
 
     /// Append MySQL `JSON_PRETTY` indented text (two spaces per level).
     pub(crate) fn write_pretty(&self, out: &mut String, indent: usize) {
+        self.render::<true>(out, indent);
+    }
+
+    fn render<const PRETTY: bool>(&self, out: &mut String, indent: usize) {
         let start = out.len();
-        if let Err(err) = self.write_pretty_checked(out, indent, 0) {
+        if let Err(err) = self.write_checked::<PRETTY>(out, indent, 0) {
             out.truncate(start);
             crate::engine::api::push_statement_condition(crate::error::ConditionLevel::Error, &err);
             out.push_str("null");
         }
     }
 
-    // Validate and render in the same traversal. Counted containers must end
-    // exactly at their declared boundary; tolerant public iterators cannot
-    // provide this proof for malformed persisted documents.
-    fn write_pretty_checked(
+    /// Emit canonical text without materializing the whole document. The
+    /// consumer must discard partial output on error.
+    pub(crate) fn write_compact(&self, out: &mut impl TextOutput) -> Result<(), QueryError> {
+        self.write_checked::<false>(out, 0, 0)
+    }
+
+    // Each child has its exact boundary established before descent. Validate
+    // keys, scalar payloads, depth and container counts as we emit them.
+    fn write_checked<const PRETTY: bool>(
         &self,
-        out: &mut String,
+        out: &mut impl TextOutput,
         indent: usize,
         containers: usize,
     ) -> Result<(), QueryError> {
@@ -887,61 +875,77 @@ impl<'a> JsonbRef<'a> {
                 "malformed JSONB container or UTF-8 payload",
             )
         };
-        if !self.is_array() && !self.is_object() {
-            if matches!(
-                self.tag(),
-                T_STRING | T_DECIMAL | T_DATE | T_TIME | T_DATETIME | T_TIMESTAMP
-            ) && self.text_payload().is_none()
-            {
-                return Err(malformed());
+        match self.tag() {
+            T_NULL => out.push_str("null"),
+            T_TRUE => out.push_str("true"),
+            T_FALSE => out.push_str("false"),
+            T_I64 => out.push_str(itoa::Buffer::new().format(i64::from_le_bytes(
+                self.fixed_payload().ok_or_else(malformed)?,
+            ))),
+            T_U64 => out.push_str(itoa::Buffer::new().format(u64::from_le_bytes(
+                self.fixed_payload().ok_or_else(malformed)?,
+            ))),
+            T_F64 => write_f64(self.as_f64().ok_or_else(malformed)?, out),
+            T_DECIMAL => out.push_str(self.text_payload().ok_or_else(malformed)?),
+            T_STRING | T_DATE | T_TIME | T_DATETIME | T_TIMESTAMP => {
+                write_json_string(self.text_payload().ok_or_else(malformed)?, out)
             }
-            self.write_text_inner(out);
-            return Ok(());
-        }
-        if containers >= super::MAX_JSON_DEPTH - 1 {
-            return Err(super::json_too_deep());
-        }
-        let object = self.is_object();
-        let mut pos = 1;
-        read_uvarint(self.bytes, &mut pos)?;
-        let count = read_uvarint(self.bytes, &mut pos)?;
-        out.push(if object { '{' } else { '[' });
-        if count != 0 {
-            out.push('\n');
-        }
-        for i in 0..count {
-            if i > 0 {
-                out.push_str(",\n");
+            T_OPAQUE => {
+                let (ty, data) = self.opaque_value().ok_or_else(malformed)?;
+                write_json_string(&super::opaque_text(ty, data), out);
             }
-            push_indent(out, indent + 1);
-            if object {
-                let len = usize::try_from(read_uvarint(self.bytes, &mut pos)?)
-                    .map_err(|_| malformed())?;
-                let end = pos
-                    .checked_add(len)
-                    .filter(|end| *end <= self.bytes.len())
-                    .ok_or_else(malformed)?;
-                let key = std::str::from_utf8(&self.bytes[pos..end]).map_err(|_| malformed())?;
-                pos = end;
-                write_json_string(key, out);
-                out.push_str(": ");
+            T_ARRAY | T_OBJECT => {
+                if containers >= super::MAX_JSON_DEPTH - 1 {
+                    return Err(super::json_too_deep());
+                }
+                let object = self.is_object();
+                let mut pos = 1;
+                read_uvarint(self.bytes, &mut pos)?;
+                let count = read_uvarint(self.bytes, &mut pos)?;
+                out.push(if object { '{' } else { '[' });
+                for i in 0..count {
+                    if i > 0 {
+                        out.push_str(if PRETTY { "," } else { ", " });
+                    }
+                    if PRETTY {
+                        out.push('\n');
+                        push_indent(out, indent + 1);
+                    }
+                    if object {
+                        let len = usize::try_from(read_uvarint(self.bytes, &mut pos)?)
+                            .map_err(|_| malformed())?;
+                        let end = pos.checked_add(len).ok_or_else(malformed)?;
+                        let key = simdutf8::basic::from_utf8(
+                            self.bytes.get(pos..end).ok_or_else(malformed)?,
+                        )
+                        .map_err(|_| malformed())?;
+                        pos = end;
+                        write_json_string(key, out);
+                        out.push_str(": ");
+                    }
+                    let remaining = self.bytes.get(pos..).ok_or_else(malformed)?;
+                    let len = Self::node_len(remaining)?;
+                    Self {
+                        bytes: &remaining[..len],
+                    }
+                    .write_checked::<PRETTY>(
+                        out,
+                        indent + 1,
+                        containers + 1,
+                    )?;
+                    pos += len;
+                }
+                if pos != self.bytes.len() {
+                    return Err(malformed());
+                }
+                if PRETTY && count != 0 {
+                    out.push('\n');
+                    push_indent(out, indent);
+                }
+                out.push(if object { '}' } else { ']' });
             }
-            let remaining = self.bytes.get(pos..).ok_or_else(malformed)?;
-            let len = Self::node_len(remaining)?;
-            Self {
-                bytes: &remaining[..len],
-            }
-            .write_pretty_checked(out, indent + 1, containers + 1)?;
-            pos += len;
+            _ => return Err(malformed()),
         }
-        if pos != self.bytes.len() {
-            return Err(malformed());
-        }
-        if count != 0 {
-            out.push('\n');
-            push_indent(out, indent);
-        }
-        out.push(if object { '}' } else { ']' });
         Ok(())
     }
 
@@ -1052,10 +1056,32 @@ impl<'a> Iterator for ObjectIter<'a> {
 // Text serialisation helpers
 // ---------------------------------------------------------------------------
 
+/// The same formatter serves materialized strings and streaming consumers.
+pub(crate) trait TextOutput {
+    fn push_str(&mut self, s: &str);
+    fn push(&mut self, ch: char);
+    fn reserve(&mut self, _additional: usize) {}
+}
+
+impl TextOutput for String {
+    #[inline]
+    fn push_str(&mut self, s: &str) {
+        String::push_str(self, s);
+    }
+    #[inline]
+    fn push(&mut self, ch: char) {
+        String::push(self, ch);
+    }
+    #[inline]
+    fn reserve(&mut self, additional: usize) {
+        String::reserve(self, additional);
+    }
+}
+
 /// Format an f64 the way MySQL renders a JSON double: shortest round-trip,
 /// always carrying a decimal point or exponent so it reads as a double
 /// (`1.0`, not `1`). Rust's `{:?}` for f64 gives exactly this.
-pub(super) fn write_f64(v: f64, out: &mut String) {
+pub(super) fn write_f64(v: f64, out: &mut impl TextOutput) {
     if !v.is_finite() {
         out.push_str("null");
         return;
@@ -1070,14 +1096,14 @@ pub(super) fn write_f64(v: f64, out: &mut String) {
 }
 
 /// Append `s` as a JSON string literal with the standard escapes.
-pub(crate) fn write_json_string(s: &str, out: &mut String) {
+pub(crate) fn write_json_string(s: &str, out: &mut impl TextOutput) {
     // Copy unescaped UTF-8 runs intact. Only ASCII controls, quotes and
     // backslashes need escaping; decoding and re-encoding every character
     // otherwise dominates formatting large JSON documents.
     const LOW: u64 = 0x0101_0101_0101_0101;
     const HIGH: u64 = 0x8080_8080_8080_8080;
-    fn has_zero_byte(word: u64) -> bool {
-        word.wrapping_sub(LOW) & !word & HIGH != 0
+    fn zero_mask(word: u64) -> u64 {
+        word.wrapping_sub(LOW) & !word & HIGH
     }
     out.reserve(s.len().saturating_add(2));
     out.push('"');
@@ -1086,11 +1112,13 @@ pub(crate) fn write_json_string(s: &str, out: &mut String) {
     let mut pos = 0;
     while pos < bytes.len() {
         while let Some(chunk) = bytes.get(pos..pos.saturating_add(8)) {
-            let word = u64::from_ne_bytes(chunk.try_into().unwrap());
-            // Standard byte-lane tests. A borrow can flag an extra lane,
-            // which only sends that chunk to the exact byte check below.
-            let control = word.wrapping_sub(LOW * 0x20) & !word & HIGH != 0;
-            if control || has_zero_byte(word ^ (LOW * 0x22)) || has_zero_byte(word ^ (LOW * 0x5c)) {
+            // Little endian puts the earliest escape in the lowest lane.
+            // A borrow can mark later lanes too, but never an earlier one.
+            let word = u64::from_le_bytes(chunk.try_into().unwrap());
+            let control = word.wrapping_sub(LOW * 0x20) & !word & HIGH;
+            let escape = control | zero_mask(word ^ (LOW * 0x22)) | zero_mask(word ^ (LOW * 0x5c));
+            if escape != 0 {
+                pos += escape.trailing_zeros() as usize / 8;
                 break;
             }
             pos += 8;
@@ -1125,7 +1153,7 @@ pub(crate) fn write_json_string(s: &str, out: &mut String) {
     out.push('"');
 }
 
-fn push_indent(out: &mut String, level: usize) {
+fn push_indent(out: &mut impl TextOutput, level: usize) {
     for _ in 0..level {
         out.push_str("  ");
     }
@@ -1156,7 +1184,13 @@ mod pretty_validation_tests {
                     let Ok(node) = JsonbRef::new(&altered) else {
                         continue;
                     };
-                    let expected = node.write_pretty_checked(&mut String::new(), 0, 0);
+                    let expected = node.write_checked::<true>(&mut String::new(), 0, 0);
+                    let compact = node.write_compact(&mut String::new());
+                    assert_eq!(
+                        compact.as_ref().err().map(|e| (e.code(), e.to_string())),
+                        expected.as_ref().err().map(|e| (e.code(), e.to_string())),
+                        "{altered:?}"
+                    );
                     let actual = node.validate();
                     assert_eq!(expected.is_ok(), actual.is_ok(), "{altered:?}");
                     if let (Err(expected), Err(actual)) = (expected, actual) {
@@ -1174,7 +1208,7 @@ mod pretty_validation_tests {
             let node = JsonbRef::new(&bytes).unwrap();
             assert_eq!(
                 node.validate().is_ok(),
-                node.write_pretty_checked(&mut String::new(), 0, 0).is_ok()
+                node.write_checked::<true>(&mut String::new(), 0, 0).is_ok()
             );
         }
     }

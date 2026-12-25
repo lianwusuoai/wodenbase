@@ -3,7 +3,7 @@
 //! MBR predicates compare bounds directly. Topological touches, crosses and
 //! overlaps use a noded DE-9IM intersection matrix, including multipart inputs.
 
-use super::algo::{point_in_polygon, segments_intersect, Containment};
+use super::algo::{point_in_polygon, segments_intersect};
 use super::types::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,12 +100,7 @@ pub fn st_predicate(op: StOp, a: &Geom, b: &Geom) -> Option<bool> {
 // Point-vs-geometry coverage
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Cover {
-    Interior,
-    Boundary,
-    Outside,
-}
+use super::algo::Containment as Cover;
 
 fn coincides(a: Coord, b: Coord) -> bool {
     a == b
@@ -120,30 +115,22 @@ fn cover_point(geom: &Geom, pt: Coord) -> Cover {
     match geom {
         Geom::Point(c) => {
             if coincides(*c, pt) {
-                Cover::Interior
+                Cover::Inside
             } else {
                 Cover::Outside
             }
         }
         Geom::MultiPoint(ps) => {
             if ps.iter().any(|c| coincides(*c, pt)) {
-                Cover::Interior
+                Cover::Inside
             } else {
                 Cover::Outside
             }
         }
         Geom::LineString(cs) => cover_point_line(cs, pt),
         Geom::MultiLineString(ls) => combine(ls.iter().map(|l| cover_point_line(l, pt))),
-        Geom::Polygon(rings) => match point_in_polygon(pt, rings) {
-            Containment::Inside => Cover::Interior,
-            Containment::Boundary => Cover::Boundary,
-            Containment::Outside => Cover::Outside,
-        },
-        Geom::MultiPolygon(ps) => combine(ps.iter().map(|p| match point_in_polygon(pt, p) {
-            Containment::Inside => Cover::Interior,
-            Containment::Boundary => Cover::Boundary,
-            Containment::Outside => Cover::Outside,
-        })),
+        Geom::Polygon(rings) => point_in_polygon(pt, rings),
+        Geom::MultiPolygon(ps) => combine(ps.iter().map(|p| point_in_polygon(pt, p))),
         Geom::GeometryCollection(gs) => combine(gs.iter().map(|g| cover_point(g, pt))),
     }
 }
@@ -154,7 +141,7 @@ fn cover_point_line(cs: &[Coord], pt: Coord) -> Cover {
     }
     if cs.len() == 1 {
         return if coincides(cs[0], pt) {
-            Cover::Interior
+            Cover::Inside
         } else {
             Cover::Outside
         };
@@ -166,7 +153,7 @@ fn cover_point_line(cs: &[Coord], pt: Coord) -> Cover {
             if !closed && (coincides(pt, cs[0]) || coincides(pt, cs[cs.len() - 1])) {
                 return Cover::Boundary;
             }
-            return Cover::Interior;
+            return Cover::Inside;
         }
     }
     Cover::Outside
@@ -176,7 +163,7 @@ fn combine(it: impl Iterator<Item = Cover>) -> Cover {
     let mut best = Cover::Outside;
     for c in it {
         match c {
-            Cover::Interior => return Cover::Interior,
+            Cover::Inside => return Cover::Inside,
             Cover::Boundary => best = Cover::Boundary,
             Cover::Outside => {}
         }
@@ -306,20 +293,20 @@ fn contains_points(a: &Geom, b: &Geom) -> Option<bool> {
     let mut interior = false;
     for &point in points {
         let position = match a {
-            Geom::Polygon(rings) => polygon_point_position(rings, point),
+            Geom::Polygon(rings) => point_in_polygon(point, rings),
             Geom::MultiPolygon(polygons) => {
                 let mut inside = false;
                 for rings in polygons {
-                    match polygon_point_position(rings, point) {
+                    match point_in_polygon(point, rings) {
                         // Global boundary rules cannot be decided by combining
                         // component labels. Reuse the complete relation graph.
                         Cover::Boundary => return None,
-                        Cover::Interior => inside = true,
+                        Cover::Inside => inside = true,
                         Cover::Outside => {}
                     }
                 }
                 if inside {
-                    Cover::Interior
+                    Cover::Inside
                 } else {
                     Cover::Outside
                 }
@@ -328,71 +315,11 @@ fn contains_points(a: &Geom, b: &Geom) -> Option<bool> {
         };
         match position {
             Cover::Outside => return Some(false),
-            Cover::Interior => interior = true,
+            Cover::Inside => interior = true,
             Cover::Boundary => {}
         }
     }
     Some(interior)
-}
-
-fn polygon_point_position(rings: &[Vec<Coord>], point: Coord) -> Cover {
-    let Some(exterior) = rings.first() else {
-        return Cover::Outside;
-    };
-    let position = ring_point_position(exterior, point);
-    if position != Cover::Interior {
-        return position;
-    }
-    for hole in &rings[1..] {
-        match ring_point_position(hole, point) {
-            Cover::Interior => return Cover::Outside,
-            Cover::Boundary => return Cover::Boundary,
-            Cover::Outside => {}
-        }
-    }
-    Cover::Interior
-}
-
-/// Robust winding-number classification without ray-intersection division.
-/// Half-open crossings count shared vertices once; collinear edges retain
-/// exact boundary semantics at every coordinate scale and ring orientation.
-fn ring_point_position(ring: &[Coord], point: Coord) -> Cover {
-    use geo::kernels::{Kernel, Orientation, RobustKernel};
-    let mut winding = 0i64;
-    for (&a, &b) in ring
-        .iter()
-        .zip(ring.iter().cycle().skip(1))
-        .take(ring.len())
-    {
-        if a.y <= point.y {
-            if b.y >= point.y {
-                let orientation = RobustKernel::orient2d(coord(&a), coord(&b), coord(&point));
-                if orientation == Orientation::CounterClockwise && b.y != point.y {
-                    winding += 1;
-                } else if orientation == Orientation::Collinear
-                    && point.x >= a.x.min(b.x)
-                    && point.x <= a.x.max(b.x)
-                {
-                    return Cover::Boundary;
-                }
-            }
-        } else if b.y <= point.y {
-            let orientation = RobustKernel::orient2d(coord(&a), coord(&b), coord(&point));
-            if orientation == Orientation::Clockwise {
-                winding -= 1;
-            } else if orientation == Orientation::Collinear
-                && point.x >= a.x.min(b.x)
-                && point.x <= a.x.max(b.x)
-            {
-                return Cover::Boundary;
-            }
-        }
-    }
-    if winding == 0 {
-        Cover::Outside
-    } else {
-        Cover::Interior
-    }
 }
 
 pub fn contains_topology(a: &Geom, b: &Geom) -> bool {

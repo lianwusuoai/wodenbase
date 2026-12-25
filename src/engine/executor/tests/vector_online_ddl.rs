@@ -2,6 +2,7 @@
 use super::support::query_rows;
 use super::vector_type::HnswEnv;
 use super::*;
+use crate::platform::fs::FixtureSyncBatch;
 
 #[test]
 fn mixed_online_indexes_pin_fulltext_baseline_until_statistics_finish() {
@@ -11,9 +12,11 @@ fn mixed_online_indexes_pin_fulltext_baseline_until_statistics_finish() {
             for partition in ["", "PARTITION BY HASH(id) PARTITIONS 2"] {
                 let dir = tempfile::tempdir_in("/tmp/mydb").unwrap();
                 let engine = Arc::new(open_strict_test_engine(dir.path()));
+                let setup = FixtureSyncBatch::new(engine.database().data_dir()).unwrap();
                 engine.database().set_undo_retention_ms(0).unwrap();
                 engine.execute(&format!("CREATE TABLE t(id INT PRIMARY KEY,n INT,body TEXT,g GEOMETRY NOT NULL,v VECTOR(2) NOT NULL) {partition}")).unwrap();
                 engine.execute("INSERT INTO t VALUES(1,10,'quartz amber',POINT(1,1),'[1,1]'),(2,20,'silver quartz',POINT(2,2),'[2,2]')").unwrap();
+                setup.finish().unwrap();
                 let hook = engine.database().install_ddl_backfill_test_hook();
                 let worker = engine.clone();
                 let ddl = std::thread::spawn(move || {
@@ -227,6 +230,7 @@ fn vector_online_ddl_concurrent_tail_rollback_partitions_and_private_graph() {
             for partition in [false, true] {
                 let dir = tempfile::tempdir_in("/tmp/mydb").unwrap();
                 let engine = Arc::new(open_strict_test_engine(dir.path()));
+                let setup = FixtureSyncBatch::new(engine.database().data_dir()).unwrap();
                 engine
                     .execute(&format!(
                         "CREATE TABLE t(id INT PRIMARY KEY,v VECTOR(2) NOT NULL,active INT) {}",
@@ -242,6 +246,7 @@ fn vector_online_ddl_concurrent_tail_rollback_partitions_and_private_graph() {
                         "INSERT INTO t VALUES(1,'[1,1]',1),(2,'[2,2]',1),(3,'[3,3]',0),(4,'[4,4]',1)",
                     )
                     .unwrap();
+                setup.finish().unwrap();
                 let scan = engine.database().install_ddl_backfill_test_hook();
                 let tail = engine
                     .database()
@@ -391,6 +396,7 @@ fn vector_online_ddl_crash_child() {
     let dir = std::env::var("WB_VECTOR_ONLINE_DIR").unwrap();
     let algo = std::env::var("WB_VECTOR_ONLINE_ALGO").unwrap();
     let engine = Arc::new(open_strict_test_engine(std::path::Path::new(&dir)));
+    let setup = FixtureSyncBatch::new(engine.database().data_dir()).unwrap();
     engine
         .execute("CREATE TABLE t(id INT PRIMARY KEY,v VECTOR(2) NOT NULL,active INT)")
         .unwrap();
@@ -398,6 +404,7 @@ fn vector_online_ddl_crash_child() {
         .execute("INSERT INTO t VALUES(1,'[1,1]',1),(2,'[2,2]',1)")
         .unwrap();
     engine.checkpoint().unwrap();
+    setup.finish().unwrap();
     let hook = if phase == 21 {
         engine.database().install_ddl_backfill_test_hook()
     } else {
@@ -569,12 +576,14 @@ fn vector_online_ddl_typed_quantized_builds_replay_and_reopen() {
                 for quant in ["none", "sq8", "sq4", "pq", "bq"] {
                     let dir = tempfile::tempdir_in("/tmp/mydb").unwrap();
                     let engine = Arc::new(open_strict_test_engine(dir.path()));
+                    let setup = FixtureSyncBatch::new(engine.database().data_dir()).unwrap();
                     engine
                         .execute(&format!(
                             "CREATE TABLE t(id INT PRIMARY KEY,v VECTOR(2,{datatype}) NOT NULL,active INT)"
                         ))
                         .unwrap();
                     engine.execute("INSERT INTO t VALUES(1,'[1,1]',1),(2,'[2,2]',1),(3,'[3,3]',1),(4,'[4,4]',1)").unwrap();
+                    setup.finish().unwrap();
                     let hook = engine
                         .database()
                         .install_online_index_validation_test_hook();
@@ -609,6 +618,7 @@ fn vector_online_ddl_xa_crash_child() {
         return;
     };
     let engine = Arc::new(open_strict_test_engine(std::path::Path::new(&dir)));
+    let setup = FixtureSyncBatch::new(engine.database().data_dir()).unwrap();
     engine
         .execute(
             "CREATE TABLE t(id INT PRIMARY KEY,v VECTOR(2) NOT NULL,active INT,INDEX old(v) USING HNSW)",
@@ -616,6 +626,7 @@ fn vector_online_ddl_xa_crash_child() {
         .unwrap();
     engine.execute("INSERT INTO t VALUES(1,'[1,1]',1)").unwrap();
     engine.checkpoint().unwrap();
+    setup.finish().unwrap();
     let hook = engine
         .database()
         .install_online_index_validation_test_hook();
@@ -886,6 +897,7 @@ fn vector_online_ddl_binary_metrics_capture_tail() {
             for metric in ["HAMMING", "JACCARD"] {
                 let dir = tempfile::tempdir_in("/tmp/mydb").unwrap();
                 let engine = Arc::new(open_strict_test_engine(dir.path()));
+                let setup = FixtureSyncBatch::new(engine.database().data_dir()).unwrap();
                 engine
                     .execute("CREATE TABLE t(id INT PRIMARY KEY,v VECTOR(9,BINARY) NOT NULL)")
                     .unwrap();
@@ -894,6 +906,7 @@ fn vector_online_ddl_binary_metrics_capture_tail() {
                         "INSERT INTO t VALUES(1,'[1,0,1,0,1,0,1,0,1]'),(2,'[0,1,0,1,0,1,0,1,0]')",
                     )
                     .unwrap();
+                setup.finish().unwrap();
                 let hook = engine
                     .database()
                     .install_online_index_validation_test_hook();
@@ -1457,10 +1470,12 @@ fn vector_online_ddl_model_crash_child() {
     let algo = std::env::var("WB_VECTOR_ONLINE_ALGO").unwrap();
     let quant = std::env::var("WB_VECTOR_MODEL_QUANT").unwrap();
     let engine = Arc::new(open_strict_test_engine(std::path::Path::new(&dir)));
+    let setup = FixtureSyncBatch::new(engine.database().data_dir()).unwrap();
     engine
         .execute("CREATE TABLE t(id INT PRIMARY KEY,v VECTOR(2,FLOAT16) NOT NULL,active INT)")
         .unwrap();
     engine.checkpoint().unwrap();
+    setup.finish().unwrap();
     let hook = engine
         .database()
         .install_online_index_validation_test_hook();

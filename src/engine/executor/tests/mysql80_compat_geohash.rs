@@ -134,7 +134,8 @@ fn geohash_invalid_string_errors() {
     let err = engine
         .execute("SELECT ST_LatFromGeoHash('ail')")
         .unwrap_err();
-    assert_eq!(err.code(), 3618, "got {err:?}");
+    assert_eq!(err.code(), 1411, "got {err:?}");
+    assert_eq!(err.sql_state(), "HY000");
 }
 
 #[test]

@@ -2221,6 +2221,68 @@ fn resident_single_insert_does_not_wait_for_unrelated_file_extension() {
     );
 }
 
+/// Run `extend` on a heap whose tail page is full and let a second writer
+/// insert as soon as the new page is advertised. The extender installs a whole
+/// page image, so the second writer must not get in before it.
+fn assert_extension_keeps_racing_tail_insert(
+    extend: impl FnOnce(&HeapFile, &[Value]) -> Result<RowId, QueryError>,
+) {
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let heap =
+        Arc::new(HeapFile::open(dir.path().join("race.heap"), 1, test_log(dir.path())).unwrap());
+    heap.set_durability(DurabilityMode::Memory);
+    // One of these rows fills more than half a page, so each needs its own.
+    let row = |id, len| [Value::Int(id), Value::String("x".repeat(len))];
+    let small = row(3, 10);
+    heap.insert_mvcc(1, RowHeader::visible(1), &row(1, PAGE_SIZE / 2))
+        .unwrap();
+
+    let racer = Arc::new(Mutex::new(None));
+    let spawned = Arc::clone(&racer);
+    let (racing_heap, racing_row) = (Arc::clone(&heap), small.clone());
+    HEAP_EXTENT_PUBLISHED_TEST_HOOK.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move || {
+            let (ready, wait) = std::sync::mpsc::channel();
+            *spawned.lock().unwrap() = Some(std::thread::spawn(move || {
+                let insert = || racing_heap.insert_mvcc(3, RowHeader::visible(3), &racing_row);
+                let new_page = racing_heap.page_count.load(Ordering::Acquire) - 1;
+                // Unfenced, insert before the extender goes on. Fenced, the
+                // insert waits for the extender, so let it go on first.
+                let unfenced = racing_heap.page_latch(new_page).try_lock().is_ok();
+                let early = unfenced.then(insert);
+                ready.send(()).unwrap();
+                early.unwrap_or_else(insert)
+            }));
+            wait.recv_timeout(Duration::from_secs(30))
+                .expect("racing writer did not start");
+        }));
+    });
+    let large = row(2, PAGE_SIZE / 2);
+    let extended = extend(&heap, &large).unwrap();
+    let racer = racer.lock().unwrap().take().expect("heap was not extended");
+    let raced = racer.join().unwrap().unwrap();
+
+    assert_ne!(extended, raced, "two rows were given the same row id");
+    let stored = |row_id| heap.read_mvcc(row_id).unwrap().unwrap().values[..2].to_vec();
+    assert_eq!(stored(extended), large);
+    assert_eq!(stored(raced), small);
+}
+
+#[test]
+fn single_row_extension_does_not_overwrite_a_racing_tail_insert() {
+    assert_extension_keeps_racing_tail_insert(|heap, values| {
+        heap.insert_mvcc(2, RowHeader::visible(2), values)
+    });
+}
+
+#[test]
+fn migrated_row_extension_does_not_overwrite_a_racing_tail_insert() {
+    assert_extension_keeps_racing_tail_insert(|heap, values| {
+        let payload = encode_mvcc_row(RowHeader::visible(2), values, &heap.codec, &[])?;
+        heap.insert_migrated_row_piece(2, payload)
+    });
+}
+
 #[test]
 fn heap_round_trips_rows_and_reuses_slots() {
     let dir = tempfile::tempdir().unwrap();
@@ -3316,6 +3378,39 @@ fn spatial_index_search_over_persistent_pages() {
     // must still find the pre-delete version through the visibility repair.
     let table = db.table("test.places").unwrap();
     let spatial = table.indexes.iter().find(|i| i.name == "sp").unwrap();
+    // A damaged row must fail maintenance, even if a legitimate empty
+    // geometry in the same column would use the origin sentinel.
+    for invalid in [
+        vec![],
+        vec![Value::Int(1), Value::Null],
+        vec![Value::Int(1), Value::Geometry(vec![0; 4])],
+    ] {
+        assert_eq!(
+            table
+                .spatial_index_key(spatial, &invalid)
+                .unwrap_err()
+                .code(),
+            3037
+        );
+    }
+    let mut unknown = crate::engine::geo::parse_wkt_internal("POINT(1 1)", 0).unwrap();
+    unknown[..4].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(table
+        .spatial_index_key(spatial, &[Value::Int(1), Value::Geometry(unknown)])
+        .unwrap_err()
+        .is(crate::error::catalog::ER_SRS_NOT_FOUND));
+    let key_for = |wkt| {
+        table
+            .spatial_index_key(
+                spatial,
+                &[
+                    Value::Int(1),
+                    Value::Geometry(crate::engine::geo::parse_wkt_internal(wkt, 0).unwrap()),
+                ],
+            )
+            .unwrap()
+    };
+    assert_eq!(key_for("POINT(0 0)"), key_for("GEOMETRYCOLLECTION EMPTY"));
     let old_window = crate::engine::geo::Mbr::new(8.0, 8.0, 8.0, 8.0);
     let reader = db.begin_txn().unwrap();
     let mut cursor = db
@@ -3335,9 +3430,23 @@ fn spatial_index_search_over_persistent_pages() {
         cursor_rows.push(row);
     }
     drop(cursor);
+    // Reject the first allocation, release both guards and allow a
+    // retry on the same snapshot without disturbing the retirement.
+    {
+        use crate::engine::executor::mem_budget::{
+            with_query_budget, with_test_ordinary_storage_pressure, MemBudget,
+        };
+        let budget = std::sync::Arc::new(MemBudget::new(8));
+        let repairs = || db.spatial_visibility_repairs(&table, spatial, old_window, reader);
+        assert!(with_query_budget(budget.clone(), repairs).is_err());
+        assert_eq!(budget.used(), 0);
+        assert!(with_test_ordinary_storage_pressure(repairs).is_err());
+    }
     cursor_rows.extend(
         db.spatial_visibility_repairs(&table, spatial, old_window, reader)
-            .unwrap(),
+            .unwrap()
+            .iter()
+            .copied(),
     );
     assert!(
         cursor_rows.contains(&row_id),

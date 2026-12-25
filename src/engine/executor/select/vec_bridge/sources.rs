@@ -161,7 +161,7 @@ pub(super) fn try_build_graph_table_batch<'a>(
 struct JsonTableBatchStream<'a> {
     source: &'a crate::parser::JsonTableSource,
     schema: Arc<BatchSchema>,
-    cursor: Option<super::super::JsonTableRows<'a>>,
+    cursor: Option<super::super::JsonTableRows>,
 }
 
 impl BatchOperator for JsonTableBatchStream<'_> {
@@ -182,7 +182,9 @@ impl BatchOperator for JsonTableBatchStream<'_> {
         let target = DEFAULT_BATCH_ROWS.min(1024);
         let mut rows = Vec::new();
         while rows.len() < target {
-            let Some(row) = cursor.next()? else { break };
+            let Some(row) = cursor.next(self.source)? else {
+                break;
+            };
             rows.push(row);
         }
         if rows.is_empty() {

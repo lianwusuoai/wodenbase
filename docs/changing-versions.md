@@ -5,6 +5,11 @@ changing binaries. Incompatible formats require logical transfer into a fresh
 data directory and backup repository, with native replicas recreated using
 the destination build.
 
+The [1.1.5 upgrade checklist](release-notes-1.1.5.md#moving-from-114-to-115)
+covers strict WAL synchronization settings, Unix directory permissions,
+corrected SQL conversions and persisted expressions, metadata and multi-channel
+replication controls. Recorded physical format versions match 1.1.4.
+
 The [1.1.4 upgrade checklist](release-notes-1.1.4.md#moving-from-113-to-114)
 covers persisted expression validation and escaped MySQL replication filters.
 The recorded formats match 1.1.3.
@@ -21,6 +26,32 @@ The [1.1.1 upgrade checklist](release-notes-1.1.1.md#moving-from-110-to-111)
 covers changes to replication defaults, persisted settings and rollback.
 The recorded formats match 1.1.0. Binaries from 1.1.0 and earlier cannot
 use tables created with the collations introduced in 1.1.1.
+
+## Jieba FULLTEXT indexes
+
+The catalog stores a per-index version for [Jieba segmentation](fulltext-search.md#jieba-chinese-segmentation).
+Version 1 binds the dictionary fingerprint, segmentation algorithm, HMM and
+posting order for the default search mode. Version 2 uses identical postings
+with `query_mode='primary'`. Both versions can be opened by this build.
+Version 3 (search) and version 4 (primary) persist a
+[versioned dictionary](fulltext-search.md#jieba-dictionaries-and-online-rebuilds).
+Existing v1 and v2 indexes keep their settings until a dictionary is explicitly
+assigned. A dictionary reset retains rollback history and therefore still
+requires a v3/v4-capable binary. Recreate the index without any dictionary
+settings before moving back to a v1/v2 build. A v1-only build rejects v2
+indexes. To switch query modes, drop and recreate the affected index.
+The posting layout and the global catalog version are unchanged.
+Existing default, mixed and ngram indexes require no rebuild for this feature.
+
+Use a compatible binary on every physical replica and restore target before
+creating a Jieba index. Older binaries reject the parser. This build rejects
+unversioned development Jieba indexes and unsupported tokenizer versions.
+Before downgrading, remove affected indexes with the compatible build and
+verify a clean reopen on a copy, or transfer the data logically without
+those indexes. For a change in tokenizer semantics, drop the old indexes
+with the source build, recreate them with the target build and run
+`CHECK TABLE ... EXTENDED`. Retain the source backup and matching binary.
+Physical restore does not retokenize existing rows.
 
 ## Persisted expression migration
 

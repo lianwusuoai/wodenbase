@@ -17,11 +17,21 @@ pub(crate) fn all() -> Result<&'static [SrsDefinition], QueryError> {
 }
 
 pub(crate) fn find(id: u32) -> Result<Option<&'static SrsDefinition>, QueryError> {
+    // A column generally has one SRID. The admitted registry is immutable
+    // for the lifetime of the process, so a thread can reuse its last hit.
+    thread_local! {
+        static LAST: std::cell::Cell<Option<&'static SrsDefinition>> = const { std::cell::Cell::new(None) };
+    }
+    if let Some(hit) = LAST.get().filter(|definition| definition.id == id) {
+        return Ok(Some(hit));
+    }
     let definitions = all()?;
-    Ok(definitions
+    let found = definitions
         .binary_search_by_key(&id, |definition| definition.id)
         .ok()
-        .map(|index| &definitions[index]))
+        .map(|index| &definitions[index]);
+    LAST.set(found);
+    Ok(found)
 }
 
 pub(crate) fn require(id: u32, function: &str) -> Result<&'static SrsDefinition, QueryError> {

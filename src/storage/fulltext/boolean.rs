@@ -34,6 +34,13 @@ pub enum Matcher {
     /// `word*` — any indexed token whose text starts with this (lower-cased)
     /// prefix.
     Prefix(String),
+    /// Primary query words; verification follows non-overlapping Search spans.
+    /// A final wildcard belongs to this one optional/required/excluded operand.
+    JiebaPhrase {
+        terms: Vec<String>,
+        words: Vec<String>,
+        prefix: Option<String>,
+    },
     /// `"a b c"` — the tokens must appear contiguous and in order.
     Phrase(Vec<String>),
     /// A phrase containing filtered words requires the original heap words.
@@ -48,6 +55,33 @@ pub enum Matcher {
 pub struct BoolClause {
     pub occur: Occur,
     pub matcher: Matcher,
+}
+
+fn jieba_phrase(
+    tokenizer: &dyn Tokenizer,
+    text: &str,
+    wildcard: bool,
+) -> Result<Option<Matcher>, crate::types::QueryError> {
+    let mut parts = super::tokenizer::jieba_words(tokenizer, text)?;
+    let prefix = if wildcard {
+        parts.pop().map(|word| word.key)
+    } else {
+        None
+    };
+    let Some(first) = parts.iter().position(|word| word.indexed) else {
+        return Ok(prefix.map(Matcher::Prefix));
+    };
+    let terms = parts
+        .iter()
+        .filter(|word| word.indexed)
+        .map(|word| word.key.clone())
+        .collect();
+    let words = parts.into_iter().skip(first).map(|word| word.key).collect();
+    Ok(Some(Matcher::JiebaPhrase {
+        terms,
+        words,
+        prefix,
+    }))
 }
 
 /// Parse a boolean-mode query string into clauses, tokenising each operand
@@ -106,9 +140,20 @@ pub fn parse_boolean_query(
                 }
                 phrase.push(c);
             }
-            let (positioned, _) = tokenizer.positioned_tokens(&phrase);
+            if tokenizer.jieba_config().is_some() {
+                if let Some(matcher) = jieba_phrase(tokenizer, &phrase, false)? {
+                    clauses.push(BoolClause { occur, matcher });
+                } else if occur == Occur::Must {
+                    clauses.push(BoolClause {
+                        occur,
+                        matcher: Matcher::Term(Vec::new()),
+                    });
+                }
+                continue;
+            }
+            let (positioned, _) = tokenizer.positioned_tokens(&phrase)?;
             let tokens: Vec<_> = positioned.iter().map(|(t, _)| t.clone()).collect();
-            let words = tokenizer.raw_tokens(&phrase);
+            let words = tokenizer.raw_tokens(&phrase)?;
             let span = positioned
                 .first()
                 .map(|first| words[first.1 as usize..].to_vec())
@@ -148,16 +193,22 @@ pub fn parse_boolean_query(
             return Err(malformed());
         }
         if let Some(stripped) = word.strip_suffix('*') {
+            if tokenizer.jieba_config().is_some() {
+                if let Some(matcher) = jieba_phrase(tokenizer, stripped, true)? {
+                    clauses.push(BoolClause { occur, matcher });
+                }
+                continue;
+            }
             // Long ngram operands are phrases, not prefixes of the fixed-width
             // indexed tokens. Keep short prefixes unfiltered, including stopwords.
             if (tokenizer.parser_name() == "mixed"
                 && stripped.chars().any(super::tokenizer::cjk)
-                && tokenizer.tokenize(stripped).len() > 1)
+                && tokenizer.tokenize(stripped)?.len() > 1)
                 || tokenizer
                     .ngram_size()
                     .is_some_and(|n| stripped.chars().count() > n)
             {
-                let tokens = tokenizer.tokenize(stripped);
+                let tokens = tokenizer.tokenize(stripped)?;
                 if !tokens.is_empty() {
                     clauses.push(BoolClause {
                         occur,
@@ -175,7 +226,7 @@ pub fn parse_boolean_query(
             }
             continue;
         }
-        let tokens = tokenizer.tokenize(&word);
+        let tokens = tokenizer.query_tokens(&word)?;
         if !tokens.is_empty() || occur == Occur::Must {
             clauses.push(BoolClause {
                 occur,
@@ -330,7 +381,7 @@ mod tests {
             let clauses = parse_boolean_query("数据库系统*", tokenizer.as_ref()).unwrap();
             assert_eq!(
                 clauses[0].matcher,
-                Matcher::Phrase(tokenizer.tokenize("数据库系统"))
+                Matcher::Phrase(tokenizer.tokenize("数据库系统").unwrap())
             );
             let prefix = "数据".chars().take(n.min(2)).collect::<String>();
             let clauses = parse_boolean_query(&format!("{prefix}*"), tokenizer.as_ref()).unwrap();

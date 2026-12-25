@@ -43,6 +43,7 @@ pub fn write_geometry<E>(
     g: &Geometry,
     axis_swap: impl FnOnce(u32) -> Result<bool, E>,
 ) -> Result<Vec<u8>, CodecError<E>> {
+    super::validate_shape(&g.geom)?;
     let mut out = Vec::with_capacity(4 + 64);
     out.extend_from_slice(&g.srid.to_le_bytes());
     write_geom_axes(
@@ -82,7 +83,7 @@ fn invalid_gis(detail: &str) -> Error {
     )
 }
 
-const MAX_DEPTH: u32 = 32;
+pub(crate) const MAX_DEPTH: u32 = 32;
 
 struct Reader<'a> {
     buf: &'a [u8],

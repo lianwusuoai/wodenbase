@@ -309,7 +309,9 @@ fn execute_set_operation_unlimited(
         && offset.is_none()
     {
         let left = execute_qualified_statement(db, session, left.into_statement(), registry)?;
-        let right = execute_qualified_statement(db, session, right.into_statement(), registry)?;
+        let right = crate::engine::executor::select::stream::with_deferred_producer(|| {
+            execute_qualified_statement(db, session, right.into_statement(), registry)
+        })?;
         return chained_union_all(left, right);
     }
     // A branch may run on the streaming path (e.g. an aggregating SELECT that
@@ -3349,7 +3351,9 @@ pub(in crate::engine::executor) fn execute_set_operation_rows(
         && offset.is_none()
     {
         let left = execute_set_operation_branch_response(db, txn, left, registry)?;
-        let right = execute_set_operation_branch_response(db, txn, right, registry)?;
+        let right = crate::engine::executor::select::stream::with_deferred_producer(|| {
+            execute_set_operation_branch_response(db, txn, right, registry)
+        })?;
         return chained_union_all(left, right);
     }
     let (left, right) = execute_set_op_branches_maybe_parallel(db, txn, left, right, registry)?;

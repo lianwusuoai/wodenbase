@@ -95,7 +95,43 @@ fn as_lines(g: &Geom) -> Option<geo::MultiLineString> {
         _ => None,
     }
 }
+// Separate isolated points from components whose closure is unchanged
+// when removing a finite set. Apply point-set algebra only to the former.
+fn collection_point_overlay(name: &str, p: &Geom, collection: &Geom) -> Geom {
+    fn partition(g: &Geom, isolated: &mut Vec<Coord>, rest: &mut Vec<Geom>) {
+        match g {
+            Geom::Point(c) => isolated.push(*c),
+            Geom::MultiPoint(v) => isolated.extend_from_slice(v),
+            Geom::GeometryCollection(v) => {
+                for part in v {
+                    partition(part, isolated, rest);
+                }
+            }
+            _ if !g.is_empty() => rest.push(g.clone()),
+            _ => {}
+        }
+    }
+    let mut isolated = Vec::new();
+    let mut rest = Vec::new();
+    partition(collection, &mut isolated, &mut rest);
+    let higher = match rest.len() {
+        1 => rest.pop().unwrap(),
+        _ => Geom::GeometryCollection(rest),
+    };
+    let cover = topology_geometry(&higher);
+    let outside = |c: &Coord| !cover.intersects(&geo::Point::new(c.x, c.y));
+    isolated.retain(outside);
+    let query = Geom::MultiPoint(p.all_coords().into_iter().filter(outside).collect());
+    let remaining = point_overlay(name, &Geom::MultiPoint(isolated), &query, false);
+    combine(higher, remaining)
+}
+
 fn point_overlay(name: &str, p: &Geom, g: &Geom, reversed: bool) -> Geom {
+    if matches!(g, Geom::GeometryCollection(_))
+        && (name == "ST_SYMDIFFERENCE" || (name == "ST_DIFFERENCE" && reversed))
+    {
+        return collection_point_overlay(name, p, g);
+    }
     let a = p.all_coords();
     let b = topology_geometry(g);
     let covered = |pt: &Coord| b.intersects(&geo::Point::new(pt.x, pt.y));
@@ -145,11 +181,13 @@ fn contacts(a: &Geom, b: &Geom, area: Geom) -> Result<Geom, QueryError> {
     let cover = topology_geometry(&area);
     let mut vertices = Vec::new();
     let mut segments = Vec::new();
-    for (i, x) in left.into_iter().enumerate() {
-        if i % 32 == 0 {
-            crate::engine::cancel::check_cancelled()?;
-        }
+    let mut pairs = 0usize;
+    for x in left {
         for &y in &right {
+            if pairs % 4096 == 0 {
+                crate::engine::cancel::check_cancelled()?;
+            }
+            pairs += 1;
             match line_intersection(x, y) {
                 Some(LineIntersection::SinglePoint {
                     intersection: c, ..
@@ -264,11 +302,7 @@ fn overlay(name: &str, a: &Geom, b: &Geom) -> Result<Geom, QueryError> {
             "ST_DIFFERENCE" => polygons(x.difference(&y)),
             "ST_SYMDIFFERENCE" => polygons(x.xor(&y)),
             _ => {
-                let area = polygons(x.intersection(&y));
-                if area.is_empty() {
-                    return contacts(a, b, area);
-                }
-                area
+                return contacts(a, b, polygons(x.intersection(&y)));
             }
         });
     }
@@ -285,9 +319,9 @@ fn overlay(name: &str, a: &Geom, b: &Geom) -> Result<Geom, QueryError> {
                     .map(|s| s.0.into_iter().map(coord).collect())
                     .collect(),
             );
-            return if inside && clipped.is_empty() {
+            return if inside {
                 contacts(p, l, clipped)
-            } else if inside || name == "ST_DIFFERENCE" {
+            } else if name == "ST_DIFFERENCE" {
                 Ok(clipped)
             } else {
                 Ok(combine(p.clone(), clipped))

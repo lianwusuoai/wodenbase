@@ -23,6 +23,7 @@ clients/wodenbase-cli/tests/
 assets/*
 !assets/third-party-licenses/
 !assets/third-party-licenses/**
+!assets/jieba_dict.txt.gz
 !scripts/
 scripts/*
 !scripts/release_licenses.py

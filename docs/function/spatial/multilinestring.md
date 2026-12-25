@@ -18,7 +18,7 @@ MULTILINESTRING(linestring [, ...])
 
 ## Return Value
 
-Returns a GEOMETRY value built from LineString members sharing one SRID. SQL NULL and other non-GEOMETRY arguments return an error rather than SQL NULL.
+Returns a GEOMETRY value built from LineString members sharing one SRID. A literal NULL raises error 1367. A geometry expression that evaluates to NULL returns SQL NULL for the whole constructor.
 
 ## Examples
 

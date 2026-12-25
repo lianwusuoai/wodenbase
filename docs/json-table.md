@@ -91,9 +91,42 @@ names, invalid paths/types and unsupported column options fail explicitly. JSON
 paths and scalar conversion follow the [JSON reference](function/json/README.md).
 JSON_TABLE rows participate in ordinary joins, filtering, aggregation and memory
 admission. A set-operation branch can join a preceding table to
-`JSON_TABLE`. The document is evaluated in the scope of each input row
-before combining the branch results. JSON_TABLE is not a persistent table
-and cannot be a DML target.
+`JSON_TABLE`. For an INNER, CROSS or LEFT join to a deterministic
+`JSON_TABLE`, the engine can apply predicates on the preceding base table
+before evaluating the document. For example, in the following query only
+active documents need to be expanded. The condition on `j.v` still applies
+to individual expanded rows.
+
+```sql
+CREATE TABLE lateral_docs (id INT PRIMARY KEY, active INT, payload JSON);
+INSERT INTO lateral_docs VALUES (1, 1, '[-1,2]'), (2, 0, '[3]');
+
+SELECT d.id, j.v
+FROM lateral_docs AS d
+JOIN JSON_TABLE(d.payload, '$[*]' COLUMNS(v INT PATH '$')) AS j
+WHERE d.active = 1 AND j.v > 0;
+-- Returns (1, 2).
+
+DROP TABLE lateral_docs;
+```
+
+Filtering can skip document evaluation and conversion errors for excluded
+rows. It does not skip validation of the declared columns or paths.
+JSON_TABLE is not a persistent table and cannot be a DML target.
+
+## Streaming results
+
+A single deterministic lateral join can expand its input on demand. This
+includes simple field projections, ordinality, nested paths and eligible
+LEFT JOIN conditions. A projection that needs charset conversion or a
+query that needs grouping, sorting or duplicate elimination can still
+require materialization.
+
+An unordered UNION ALL can return rows from an earlier branch before
+reading later branches. Column metadata is resolved before delivery.
+A document or conversion error can therefore arrive after some rows
+have been read. Clients must check for errors through the end of the
+result and discard partial results if the statement fails.
 
 ## Validation and conversions
 

@@ -1,7 +1,7 @@
 # wodenbase Documentation
 
 wodenbase is a high-performance MySQL-compatible database for HTAP and AI agents.
-[Download wodenbase 1.1.4](../README.md#quick-start) for macOS Apple Silicon,
+[Download wodenbase 1.1.5](../README.md#quick-start) for macOS Apple Silicon,
 Linux x86_64, Linux ARM64 or Windows x64, or [start with Docker](dockerhub.md#quick-start).
 
 | Start with a task | Next steps |
@@ -15,14 +15,13 @@ Linux x86_64, Linux ARM64 or Windows x64, or [start with Docker](dockerhub.md#qu
 These guides cover this source checkout. For a downloaded release, use the
 matching Git tag. Before upgrading an existing instance, review
 [version compatibility](changing-versions.md) and the
-[1.1.4 upgrade checks](release-notes-1.1.4.md#moving-from-113-to-114).
+[1.1.5 upgrade checks](release-notes-1.1.5.md#moving-from-114-to-115).
 
 ## Getting Started and Deployment
 
 | Document | Contents |
 | --- | --- |
 | [Project README](../README.md) | Downloads, quick start, building, and client examples |
-| [wodenbase 1.1.4 Release Notes](release-notes-1.1.4.md) | SQL diagnostics, JSON_TABLE, join and vector search optimizations, time travel and upgrade checks |
 | [Why wodenbase](why-wodenbase.md) | HTAP mixed workloads, AI capabilities, application benefits, and performance evidence |
 | [Feature Overview](feature-overview.md) | Product capabilities, architecture, and deployment planning |
 | [Character sets and collations](character-sets.md) | Repertoires, conversion, comparisons, and storage compatibility |
@@ -64,7 +63,7 @@ matching Git tag. Before upgrading an existing instance, review
 | --- | --- |
 | [Vector Search Guide](vector-search.md) | Vector storage, similarity queries, index selection, and recall validation |
 | [Vector Index Reference](vector-indexes.md) | HNSW/IVF options, quantization, training, and diagnostics |
-| [Full-Text Search](fulltext-search.md) | BM25/BM25F, boolean search, query expansion, mixed tokenization, highlighting and diagnostics |
+| [Full-Text Search](fulltext-search.md) | BM25/BM25F, boolean search, query expansion, mixed and Jieba tokenization, highlighting and diagnostics |
 | [Hybrid Search](hybrid-search.md) | Reciprocal rank fusion, branch windows, and relational semantics |
 | [Property Graphs and GraphRAG](graph-rag.md) | GQL, GRAPH_TABLE, online graph indexes/projections, transactions, and offline import |
 | [Property graph queries and operations](graph-queries.md) | SQL seeds, weighted paths, MERGE, composite keys, edge ranges, statistics and logical archives |
@@ -105,6 +104,8 @@ matching Git tag. Before upgrading an existing instance, review
 | [SHOW STATUS](show-status.md) | Counters, scope, reset behavior, and compatibility |
 | [Error Codes](error-codes.md) | Error catalog and diagnostic details |
 | [Performance Comparison](performance-comparison.md) | Published measurements, test conditions, and interpretation |
+| [Jieba Dictionary Benchmark](jieba-dictionary-benchmark.md) | Industrial and user words, frequency changes, online index replacement and concurrent writes |
+| [Chinese FULLTEXT Search Benchmark](chinese-search-benchmark.md) | Compare Jieba, mixed and ngram on relevance, ranked-query latency and index cost |
 | [Zone Map No-Index Lookup Benchmark](zone-map-no-index-benchmark.md) | Historical wodenbase 1.0.3 vs. MySQL lookup measurements, layout, and selectivity boundaries |
 | [Sysbench: 100M Rows, 300 Clients](sysbench-100m-300clients-2026-11-16.md) | Four five-minute OLTP measurements over a private network, November 16, 2026 |
 | [Cohere 1M HNSW vs. pgvector, November 24](vector-cohere-1m-hnsw-benchmark-2026-11-24.md) | Query-candidate memoization disabled; 32 GiB and 2 GiB throughput, build time, recall, and latency |
@@ -123,10 +124,11 @@ points to the November 24 report.
 
 These notes record the capabilities, interfaces and migration requirements
 of each earlier version.
-For the current release, start with the [1.1.4 release notes](release-notes-1.1.4.md).
+For the current release, start with the [1.1.5 release notes](release-notes-1.1.5.md).
 
 | Release | Highlights |
 | --- | --- |
+| [wodenbase 1.1.4](release-notes-1.1.4.md) | SQL diagnostics, JSON_TABLE, join and vector search optimizations, time travel and upgrade checks |
 | [wodenbase 1.1.3](release-notes-1.1.3.md) | Query optimization, SQL fixes, retrieval quality, online COPY, security and recovery |
 | [wodenbase 1.1.2](release-notes-1.1.2.md) | Analytical SQL, MyISAM imports, SQL memory limits, online COPY and Windows services |
 | [wodenbase 1.1.1](release-notes-1.1.1.md) | MySQL compatibility, monitoring, DDL, replica retries and backup recovery |

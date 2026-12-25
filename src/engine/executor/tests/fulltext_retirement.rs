@@ -508,12 +508,14 @@ fn fulltext_retirement_crash_child() {
     let directory = std::env::var("WB_FT_RETIRE_CRASH_DIR").unwrap();
     let operation = std::env::var("WB_FT_RETIRE_CRASH_OPERATION").unwrap();
     let engine = open_strict_test_engine(std::path::Path::new(&directory));
+    let setup = crate::platform::fs::FixtureSyncBatch::new(engine.database().data_dir()).unwrap();
     engine
         .database()
         .set_recyclebin_variable("wb_recyclebin", 0)
         .unwrap();
     populate(&engine, "t", 800);
     engine.checkpoint().unwrap();
+    setup.finish().unwrap();
     if phase == "before" {
         engine
             .database()

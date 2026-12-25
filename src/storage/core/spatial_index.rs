@@ -212,6 +212,7 @@ fn unpack(v: u64) -> RowId {
 #[derive(Debug)]
 pub(crate) struct SpatialCandidates {
     rows: Vec<RowId>,
+    repair_budget: crate::engine::executor::mem_budget::ScopedCharge,
     _charge: crate::engine::executor::mem_budget::ControlledMemoryCharge,
 }
 impl std::ops::Deref for SpatialCandidates {
@@ -231,6 +232,24 @@ impl PartialEq<Vec<RowId>> for SpatialCandidates {
     }
 }
 impl SpatialCandidates {
+    fn repair_budget() -> crate::engine::executor::mem_budget::ScopedCharge {
+        use crate::engine::executor::mem_budget::{current_budget, ScopedCharge};
+        // StorageScratch already owns the process reservation. Honor any
+        // tighter local execution budget without charging the process twice.
+        ScopedCharge::for_budget(current_budget().filter(|budget| !budget.tracks_process()))
+    }
+
+    pub(crate) fn empty() -> Result<Self, QueryError> {
+        use crate::engine::executor::mem_budget::{
+            ControlledMemoryCategory, ControlledMemoryCharge,
+        };
+        Ok(Self {
+            rows: Vec::new(),
+            repair_budget: Self::repair_budget(),
+            _charge: ControlledMemoryCharge::try_new(ControlledMemoryCategory::StorageScratch, 0)?,
+        })
+    }
+
     pub(crate) fn extend_checked(
         &mut self,
         rows: impl IntoIterator<Item = RowId>,
@@ -238,9 +257,13 @@ impl SpatialCandidates {
         for row in rows {
             if self.rows.len() == self.rows.capacity() {
                 let extra = self.rows.capacity().max(64);
-                self._charge
-                    .try_grow(extra * std::mem::size_of::<RowId>())?;
-                self.rows.reserve_exact(extra);
+                let bytes = extra.saturating_mul(std::mem::size_of::<RowId>());
+                self.repair_budget.add_non_spillable(bytes)?;
+                self._charge.try_grow(bytes)?;
+                self.rows.try_reserve_exact(extra).map_err(|_| {
+                    crate::error::catalog::ER_OUTOFMEMORY
+                        .error("spatial candidate allocation failed")
+                })?;
             }
             self.rows.push(row);
         }
@@ -297,6 +320,22 @@ impl SpatialCursor {
             other => other,
         }
     }
+    fn read_node(&self, id: u64, level: u16) -> Result<Node, QueryError> {
+        if id == 0 || id >= self.next_page {
+            return Err(corrupt("invalid cursor child id"));
+        }
+        let node = self.pool.with_raw_page(
+            PageKey {
+                file: self.file_key.clone(),
+                page_id: id,
+            },
+            Node::decode,
+        )?;
+        if node.level != level {
+            return Err(corrupt("invalid cursor child level"));
+        }
+        Ok(node)
+    }
     fn next_inner(&mut self) -> Result<Option<RowId>, QueryError> {
         loop {
             if let Some(item) = self.leaf.next() {
@@ -306,19 +345,7 @@ impl SpatialCursor {
             let Some((id, level)) = self.stack.pop() else {
                 return Ok(None);
             };
-            if id == 0 || id >= self.next_page {
-                return Err(corrupt("invalid cursor child id"));
-            }
-            let node = self.pool.with_raw_page(
-                PageKey {
-                    file: self.file_key.clone(),
-                    page_id: id,
-                },
-                Node::decode,
-            )?;
-            if node.level != level {
-                return Err(corrupt("invalid cursor child level"));
-            }
+            let node = self.read_node(id, level)?;
             if level == 0 {
                 self.leaf = node
                     .items
@@ -338,6 +365,9 @@ impl SpatialCursor {
         }
     }
 }
+
+mod knn;
+pub(crate) use knn::SpatialKnnCursor;
 
 #[derive(Debug)]
 struct RowLocation {
@@ -362,7 +392,7 @@ impl Locator {
         };
         if rows.len() == rows.capacity() && !rows.contains_key(&row) {
             let additional = rows.capacity().max(64);
-            if charge.try_grow(additional.saturating_mul(56)).is_err()
+            if !charge.try_grow_optional(additional.saturating_mul(56))
                 || rows.try_reserve(additional).is_err()
             {
                 *self = Self::Disabled;
@@ -492,11 +522,13 @@ impl SpatialIndexFile {
         }
         Ok(this)
     }
-    // Built only under the exclusive topology latch. It is a disposable,
-    // governed accelerator; a denied reservation retains the exact tree walk.
+    // Hold the topology latch at least shared. Until publication, leaf
+    // writers cannot pass cached_leaf and structural writers need the
+    // exclusive latch. Readers can continue during a cold locator build.
     fn initialize_locator(&self) -> Result<(), QueryError> {
-        let mut locator = self.locator.lock();
-        if !matches!(*locator, Locator::Uninitialized) {
+        let _admission = crate::engine::executor::mem_budget::StorageLatchAdmissionScope::enter();
+        let mut slot = self.locator.lock();
+        if !matches!(*slot, Locator::Uninitialized) {
             return Ok(());
         }
         let Some(charge) =
@@ -505,10 +537,11 @@ impl SpatialIndexFile {
                 3584,
             )
         else {
-            *locator = Locator::Disabled;
+            *slot = Locator::Disabled;
             return Ok(());
         };
-        *locator = Locator::Ready {
+        // Never expose a partial negative cache after a failed leaf read.
+        let mut locator = Locator::Ready {
             rows: HashMap::new(),
             charge,
         };
@@ -528,13 +561,14 @@ impl SpatialIndexFile {
                 for item in node.items {
                     locator.insert(item.pointer, id);
                 }
-                if matches!(*locator, Locator::Disabled) {
+                if matches!(locator, Locator::Disabled) {
                     break;
                 }
             } else {
                 stack.extend(node.items.iter().map(|item| (item.pointer, level - 1)));
             }
         }
+        *slot = locator;
         Ok(())
     }
     fn known_absent(&self, row: u64) -> bool {
@@ -605,6 +639,32 @@ impl SpatialIndexFile {
         let deleted = changes
             .iter()
             .find_map(|(kind, item)| (*kind == WalIndexOpKind::Delete).then_some(*item));
+        let single_leaf_id = pages
+            .iter()
+            .next()
+            .filter(|(id, bytes)| {
+                pages.len() == 1
+                    && !changes.is_empty()
+                    && **id != 0
+                    && bytes[24] == 1
+                    && read_u16(bytes, 26) == 0
+            })
+            .map(|(&id, _)| id);
+        // Collect new locations before publication. The scratch charge
+        // above covers one page of compact (row, leaf) pairs per image.
+        let mut moved = Vec::new();
+        if single_leaf_id.is_none() && matches!(*self.locator.lock(), Locator::Ready { .. }) {
+            for (&id, image) in &pages {
+                if id != 0 && image[24] == 1 && read_u16(image, 26) == 0 {
+                    moved.extend(
+                        Node::decode(image)?
+                            .items
+                            .into_iter()
+                            .map(|item| (item.pointer, id)),
+                    );
+                }
+            }
+        }
         let lsn = if self.durability == DurabilityMode::Memory {
             0
         } else {
@@ -649,17 +709,6 @@ impl SpatialIndexFile {
             log.append_pre_encoded(record)?
         };
         let next = pages.get(&0).map(|p| read_u64(p, 72));
-        let single_leaf_id = pages
-            .iter()
-            .next()
-            .filter(|(id, bytes)| {
-                pages.len() == 1
-                    && !changes.is_empty()
-                    && **id != 0
-                    && bytes[24] == 1
-                    && read_u16(bytes, 26) == 0
-            })
-            .map(|(&id, _)| id);
         // The complete batch is in WAL before any page becomes evictable.
         #[cfg(test)]
         let inject_crash = !CRASH_STRUCTURAL_ONLY.with(|flag| flag.get())
@@ -702,13 +751,8 @@ impl SpatialIndexFile {
                         }
                     }
                 } else {
-                    for id in pages.keys().copied().filter(|id| *id != 0) {
-                        let bytes = self.read(id)?;
-                        if bytes[24] == 1 && read_u16(&bytes, 26) == 0 {
-                            for item in Node::decode(&bytes)?.items {
-                                locator.relocate(item.pointer, id);
-                            }
-                        }
+                    for (row, id) in moved {
+                        locator.relocate(row, id);
                     }
                 }
             }
@@ -904,18 +948,43 @@ impl SpatialIndexFile {
             return Ok(0.0);
         }
         let mut overlap = 0.0;
+        // Refine partial overlaps on small trees. Area ratios alone assign
+        // a zero hit rate to a point, even for a very frequent value.
+        let mut sample_budget = 4;
         for item in &node.items {
             if !item.mbr.intersects(&query) {
                 continue;
             }
-            if node.level == 0 || item.mbr.area() == 0.0 || !item.mbr.area().is_finite() {
+            if node.level == 0 || query.contains(&item.mbr) {
                 overlap += 1.0;
+            } else if node.level == 1 && sample_budget > 0 {
+                let leaf = self.node(item.pointer)?;
+                if leaf.level != 0 {
+                    return Err(corrupt("invalid sample leaf level"));
+                }
+                overlap += leaf
+                    .items
+                    .iter()
+                    .filter(|e| e.mbr.intersects(&query))
+                    .count() as f64
+                    / leaf.items.len().max(1) as f64;
+                sample_budget -= 1;
             } else {
-                let width =
-                    (item.mbr.maxx.min(query.maxx) - item.mbr.minx.max(query.minx)).max(0.0);
-                let height =
-                    (item.mbr.maxy.min(query.maxy) - item.mbr.miny.max(query.miny)).max(0.0);
-                overlap += (width * height / item.mbr.area()).clamp(0.0, 1.0);
+                let axis = |lo: f64, hi: f64, start: f64, end: f64| {
+                    if lo == hi {
+                        return 1.0;
+                    }
+                    let ratio = (hi.min(end) - lo.max(start)) / (hi - lo);
+                    if ratio.is_finite() {
+                        ratio.clamp(0., 1.)
+                    } else {
+                        1.0
+                    }
+                };
+                let m = item.mbr;
+                overlap += (axis(m.minx, m.maxx, query.minx, query.maxx)
+                    * axis(m.miny, m.maxy, query.miny, query.maxy))
+                .max(1.0 / CAPACITY as f64);
             }
         }
         Ok((overlap / node.items.len() as f64).clamp(0.0, 1.0))
@@ -1003,6 +1072,7 @@ impl SpatialIndexFile {
         }
         Ok(SpatialCandidates {
             rows: out,
+            repair_budget: SpatialCandidates::repair_budget(),
             _charge: charge,
         })
     }
@@ -1059,6 +1129,10 @@ impl SpatialIndexFile {
         entries: Vec<(IndexKey, RowId)>,
     ) -> Result<(), QueryError> {
         self.healthy()?;
+        if !entries.is_empty() {
+            let _guard = self.structure.read();
+            self.initialize_locator()?;
+        }
         for chunk in entries.chunks(16) {
             let _guard = self.structure.write();
             self.initialize_locator()?;
@@ -1191,12 +1265,16 @@ impl SpatialIndexFile {
                     edit.put(leaf, n)?;
                     let mut child = leaf;
                     for (parent, slot) in path.into_iter().rev() {
-                        if !edit.node(child)?.items.is_empty() {
-                            break;
-                        }
-                        edit.free(child)?;
                         let mut n = edit.node(parent)?;
-                        n.items.remove(slot);
+                        if let Some(cover) = edit.node(child)?.cover() {
+                            if n.items[slot].mbr.equals(&cover) {
+                                break;
+                            }
+                            n.items[slot].mbr = cover;
+                        } else {
+                            edit.free(child)?;
+                            n.items.remove(slot);
+                        }
                         edit.put(parent, n)?;
                         child = parent;
                     }
@@ -1237,7 +1315,12 @@ impl SpatialIndexFile {
     ) -> Result<bool, QueryError> {
         let _structure = self.structure.read();
         let edit = Edit::new(self)?;
-        let found = match self.cached_leaf(item) {
+        let mut location = self.cached_leaf(item);
+        if location.is_none() {
+            self.initialize_locator()?;
+            location = self.cached_leaf(item);
+        }
+        let found = match location {
             Some(Some(id)) => {
                 let node = self.node(id)?;
                 node.items
@@ -1588,6 +1671,49 @@ fn enlargement(a: Mbr, b: Mbr) -> f64 {
         v
     }
 }
+/// After choosing two seeds, at most CAPACITY - 1 candidates remain.
+/// Scores are aligned with the remaining items in their original order.
+struct SplitGroup {
+    items: Vec<Item>,
+    cover: Mbr,
+    growth: [f64; CAPACITY],
+}
+
+impl SplitGroup {
+    fn new(seed: Item, remaining: &[Item]) -> Self {
+        let mut group = Self {
+            items: vec![seed],
+            cover: seed.mbr,
+            growth: [0.0; CAPACITY],
+        };
+        group.rescore(remaining);
+        group
+    }
+
+    fn rescore(&mut self, remaining: &[Item]) {
+        for (score, item) in self.growth.iter_mut().zip(remaining) {
+            *score = enlargement(self.cover, item.mbr);
+        }
+    }
+
+    fn remove_candidate(&mut self, slot: usize, remaining: &[Item], assigned: Option<Item>) {
+        if let Some(item) = assigned {
+            self.items.push(item);
+            let expanded = self.cover.union(&item.mbr);
+            if !self.cover.equals(&expanded) {
+                self.cover = expanded;
+                self.rescore(remaining);
+                return;
+            }
+        }
+        // The cover did not expand. Preserve the scores and tie order
+        // without recomputing a union for every remaining entry.
+        self.growth.copy_within(slot + 1..remaining.len() + 1, slot);
+    }
+}
+
+/// Keep the split scratch space out of recursive insertion frames.
+#[inline(never)]
 fn split(mut items: Vec<Item>) -> (Vec<Item>, Vec<Item>) {
     if items.iter().all(|item| item.mbr.equals(&items[0].mbr)) {
         items.sort_unstable_by_key(|item| item.pointer);
@@ -1609,42 +1735,34 @@ fn split(mut items: Vec<Item>) -> (Vec<Item>, Vec<Item>) {
     }
     let second = items.remove(seeds.1);
     let first = items.remove(seeds.0);
-    let mut a = vec![first];
-    let mut b = vec![second];
-    let mut ac = first.mbr;
-    let mut bc = second.mbr;
+    let mut a = SplitGroup::new(first, &items);
+    let mut b = SplitGroup::new(second, &items);
     while !items.is_empty() {
-        if a.len() + items.len() == MIN_FILL {
-            a.extend(items);
+        if a.items.len() + items.len() == MIN_FILL {
+            a.items.extend(items);
             break;
         }
-        if b.len() + items.len() == MIN_FILL {
-            b.extend(items);
+        if b.items.len() + items.len() == MIN_FILL {
+            b.items.extend(items);
             break;
         }
-        let i = items
+        let (i, _) = a.growth[..items.len()]
             .iter()
+            .zip(&b.growth)
+            .map(|(x, y)| (x - y).abs())
             .enumerate()
-            .max_by(|(_, x), (_, y)| {
-                let d = |e: &Item| (enlargement(ac, e.mbr) - enlargement(bc, e.mbr)).abs();
-                d(x).total_cmp(&d(y))
-            })
-            .map(|(i, _)| i)
+            .max_by(|(_, x), (_, y)| x.total_cmp(y))
             .unwrap();
         let e = items.remove(i);
-        let order = enlargement(ac, e.mbr)
-            .total_cmp(&enlargement(bc, e.mbr))
-            .then_with(|| ac.area().total_cmp(&bc.area()))
-            .then_with(|| a.len().cmp(&b.len()));
-        if order.is_le() {
-            ac = ac.union(&e.mbr);
-            a.push(e);
-        } else {
-            bc = bc.union(&e.mbr);
-            b.push(e);
-        }
+        let take_left = a.growth[i]
+            .total_cmp(&b.growth[i])
+            .then_with(|| a.cover.area().total_cmp(&b.cover.area()))
+            .then_with(|| a.items.len().cmp(&b.items.len()))
+            .is_le();
+        a.remove_candidate(i, &items, take_left.then_some(e));
+        b.remove_candidate(i, &items, (!take_left).then_some(e));
     }
-    (a, b)
+    (a.items, b.items)
 }
 
 // The inverse is linked into the user's WAL chain BEFORE publishing redo-only
@@ -1704,7 +1822,7 @@ pub(super) fn decode_inverse(bytes: &[u8]) -> Result<Vec<IndexBatchEntry>, Query
 }
 
 /// Own the decompressed image and its reservation through the last applied page.
-struct DecodedBatch {
+pub(super) struct DecodedBatch {
     bytes: Vec<u8>,
     _charge: crate::engine::executor::mem_budget::ControlledMemoryCharge,
 }
@@ -1717,7 +1835,7 @@ impl DecodedBatch {
 }
 
 /// Validate the entire batch before allowing a prefix to reach disk.
-fn batch_pages(encoded: &[u8]) -> Result<DecodedBatch, QueryError> {
+pub(super) fn batch_pages(encoded: &[u8]) -> Result<DecodedBatch, QueryError> {
     if encoded.len() < 4 {
         return Err(corrupt("truncated compressed WAL batch"));
     }
@@ -1749,13 +1867,21 @@ fn batch_pages(encoded: &[u8]) -> Result<DecodedBatch, QueryError> {
     Ok(batch)
 }
 pub(super) fn redo(data_dir: &Path, path: &str, bytes: &[u8], lsn: u64) -> Result<(), QueryError> {
+    redo_batch(data_dir, path, &batch_pages(bytes)?, lsn)
+}
+
+pub(super) fn redo_batch(
+    data_dir: &Path,
+    path: &str,
+    batch: &DecodedBatch,
+    lsn: u64,
+) -> Result<(), QueryError> {
     if !path.ends_with(".rtree")
         || path.split('/').any(|p| p == "..")
         || Path::new(path).is_absolute()
     {
         return Err(corrupt("invalid WAL path"));
     }
-    let batch = batch_pages(bytes)?;
     for (id, image) in batch.pages() {
         redo_page_update(data_dir, path, id, lsn, image)?;
     }
@@ -1769,8 +1895,9 @@ pub(super) fn redo(data_dir: &Path, path: &str, bytes: &[u8], lsn: u64) -> Resul
 }
 
 /// Old keys must be registered on replicas before publishing their removal.
-pub(super) fn deleted_key(bytes: &[u8]) -> Result<Option<(u64, IndexKey, RowId)>, QueryError> {
-    let batch = batch_pages(bytes)?;
+pub(super) fn deleted_key(
+    batch: &DecodedBatch,
+) -> Result<Option<(u64, IndexKey, RowId)>, QueryError> {
     let bytes = batch.bytes.as_slice();
     if bytes[8] == 0 {
         return Ok(None);
@@ -1792,11 +1919,17 @@ pub(super) fn deleted_key(bytes: &[u8]) -> Result<Option<(u64, IndexKey, RowId)>
     )))
 }
 impl SpatialIndexFile {
-    pub(super) fn replay(&self, data_dir: &Path, bytes: &[u8], lsn: u64) -> Result<(), QueryError> {
+    pub(super) fn replay(
+        &self,
+        data_dir: &Path,
+        batch: &DecodedBatch,
+        lsn: u64,
+    ) -> Result<(), QueryError> {
         let _guard = self.structure.write();
-        // No cached metadata lives outside the buffer pool. Hold the structure
-        // gate until every page has been applied and stale frames discarded.
-        if let Err(err) = redo(data_dir, &self.rel_path, bytes, lsn)
+        // Redo replaces leaves without logical insert/delete notifications.
+        // Any warmed row locator is now unsafe, even on a read-only replica.
+        *self.locator.lock() = Locator::Uninitialized;
+        if let Err(err) = redo_batch(data_dir, &self.rel_path, batch, lsn)
             .and_then(|_| self.pool.discard_pages_for_path(&self.path))
         {
             self.fail_publication(lsn);
@@ -1868,6 +2001,117 @@ mod tests {
             },
         }
     }
+    #[test]
+    fn spatial_split_growth_matches_recomputation_after_every_assignment() {
+        let mut remaining = (0..=CAPACITY)
+            .map(|i| {
+                let key = entry(i as u32, WalIndexOpKind::Insert).key;
+                Item {
+                    mbr: decode_key(&key).unwrap(),
+                    pointer: i as u64,
+                }
+            })
+            .collect::<Vec<_>>();
+        let mut a = SplitGroup::new(remaining.pop().unwrap(), &remaining);
+        let mut b = SplitGroup::new(remaining.pop().unwrap(), &remaining);
+        while !remaining.is_empty() {
+            let cover = |g: &SplitGroup| {
+                g.items
+                    .iter()
+                    .map(|e| e.mbr)
+                    .reduce(|x, y| x.union(&y))
+                    .unwrap()
+            };
+            let ac = cover(&a);
+            let bc = cover(&b);
+            for (i, e) in remaining.iter().enumerate() {
+                assert_eq!(a.growth[i], enlargement(ac, e.mbr));
+                assert_eq!(b.growth[i], enlargement(bc, e.mbr));
+            }
+            let slot = (a.items.len() * 97 + 53) % remaining.len();
+            let item = remaining.remove(slot);
+            let left = remaining.len().is_multiple_of(2);
+            a.remove_candidate(slot, &remaining, left.then_some(item));
+            b.remove_candidate(slot, &remaining, (!left).then_some(item));
+        }
+    }
+
+    #[test]
+    fn spatial_regression_failed_locator_scan_does_not_hide_rows() {
+        let dir = directory();
+        let tree = open(dir.path(), true);
+        tree.apply(0, (0..500).map(|i| entry(i, WalIndexOpKind::Insert)))
+            .unwrap();
+        let root = tree.node(tree.meta().unwrap().root).unwrap();
+        let id = root.items[0].pointer;
+        let mut child = tree.node(id).unwrap();
+        let target = child.items[0];
+        // Damage a later leaf of the walk, then repair it on the same handle.
+        *tree.locator.lock() = Locator::Uninitialized;
+        child.level = 1;
+        tree.publish(BTreeMap::from([(id, child.encode().unwrap())]), 0, &[])
+            .unwrap();
+        assert!(tree.initialize_locator().is_err());
+        child.level = 0;
+        tree.publish(BTreeMap::from([(id, child.encode().unwrap())]), 0, &[])
+            .unwrap();
+        tree.apply(
+            0,
+            [IndexBatchEntry {
+                kind: WalIndexOpKind::Delete,
+                key: key(target.mbr),
+                row_id: unpack(target.pointer),
+            }],
+        )
+        .unwrap();
+        assert!(!tree
+            .lookup(&key(target.mbr))
+            .unwrap()
+            .contains(&unpack(target.pointer)));
+        tree.validate().unwrap();
+    }
+
+    #[test]
+    fn spatial_regression_warm_locator_replay_then_delete() {
+        let source = directory();
+        let target = directory();
+        let tree = open(source.path(), true);
+        tree.apply(0, (0..400).map(|i| entry(i, WalIndexOpKind::Insert)))
+            .unwrap();
+        let base = tree.log.lock().last_lsn();
+        tree.apply(0, (400..430).map(|i| entry(i, WalIndexOpKind::Insert)))
+            .unwrap();
+        let last = tree.log.lock().last_lsn();
+        LogManager::sync_durable_to(&tree.log, last).unwrap();
+        let scan = LogManager::scan(source.path()).unwrap();
+        fs::create_dir_all(target.path().join("system")).unwrap();
+        fs::copy(
+            source.path().join(crate::storage::control::PATH),
+            target.path().join(crate::storage::control::PATH),
+        )
+        .unwrap();
+        for r in scan.records.iter().filter(|r| r.lsn <= base) {
+            if let WalPayload::SpatialPageBatch { path, bytes } = &r.payload {
+                redo(target.path(), path, bytes, r.lsn).unwrap();
+            }
+        }
+        let replica = open(target.path(), false);
+        replica.initialize_locator().unwrap();
+        for r in scan.records.iter().filter(|r| r.lsn > base) {
+            if let WalPayload::SpatialPageBatch { bytes, .. } = &r.payload {
+                replica
+                    .replay(target.path(), &batch_pages(bytes).unwrap(), r.lsn)
+                    .unwrap();
+            }
+        }
+        assert_eq!(replica.entries().unwrap().len(), 430);
+        replica
+            .apply(0, [entry(425, WalIndexOpKind::Delete)])
+            .unwrap();
+        assert_eq!(replica.entries().unwrap().len(), 429);
+        replica.validate().unwrap();
+    }
+
     #[test]
     fn spatial_index_locator_preserves_multiple_keys_for_one_row() {
         let dir = directory();

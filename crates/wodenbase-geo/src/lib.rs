@@ -29,7 +29,24 @@ fn invalid_gis_data(function: &str) -> Error {
 /// Syntactic well-formedness shared by all geometry input codecs. Topological
 /// validity (self intersections, hole placement) remains ST_IsValid's job.
 pub fn validate_shape(geom: &types::Geom) -> Result<(), Error> {
+    validate_shape_at(geom, 0)
+}
+
+fn validate_shape_at(geom: &types::Geom, depth: u32) -> Result<(), Error> {
     use types::Geom;
+    // Multi members each add a nested WKB header, including when the
+    // constructor was WKT or a SQL aggregate.
+    if depth > wkb::MAX_DEPTH
+        || (depth == wkb::MAX_DEPTH
+            && match geom {
+                Geom::MultiPoint(v) => !v.is_empty(),
+                Geom::MultiLineString(v) => !v.is_empty(),
+                Geom::MultiPolygon(v) => !v.is_empty(),
+                _ => false,
+            })
+    {
+        return Err(invalid_gis_data("geometry nesting depth"));
+    }
     let line_ok = |cs: &[types::Coord]| cs.len() >= 2;
     let polygon_ok = |rings: &[Vec<types::Coord>]| {
         rings
@@ -44,7 +61,7 @@ pub fn validate_shape(geom: &types::Geom) -> Result<(), Error> {
         Geom::MultiPolygon(polygons) => polygons.iter().all(|rings| polygon_ok(rings)),
         Geom::GeometryCollection(geoms) => {
             for child in geoms {
-                validate_shape(child)?;
+                validate_shape_at(child, depth + 1)?;
             }
             return Ok(());
         }

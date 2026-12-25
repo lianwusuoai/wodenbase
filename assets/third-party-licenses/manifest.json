@@ -218,5 +218,33 @@
         "sha256": "c9bff75738922193e67fa726fa225535870d2aa1059f91452c411736284ad566"
       }
     ]
+  },
+  {
+    "name": "jieba-macros",
+    "version": "0.12.1",
+    "repository": "https://github.com/messense/jieba-rs",
+    "commit": "29fc82bf60d4787cdff292ce7f99c0e46726129f",
+    "files": [
+      {
+        "path": "jieba-macros-0.12.1/LICENSE",
+        "upstream_path": "LICENSE",
+        "url": "https://raw.githubusercontent.com/messense/jieba-rs/29fc82bf60d4787cdff292ce7f99c0e46726129f/LICENSE",
+        "sha256": "92257c8d1c7a059fa02720b34fce017574a990bed14cee8f565597f4fbfb1f13"
+      }
+    ]
+  },
+  {
+    "name": "jieba-rs",
+    "version": "0.12.1",
+    "repository": "https://github.com/messense/jieba-rs",
+    "commit": "29fc82bf60d4787cdff292ce7f99c0e46726129f",
+    "files": [
+      {
+        "path": "jieba-rs-0.12.1/LICENSE",
+        "upstream_path": "LICENSE",
+        "url": "https://raw.githubusercontent.com/messense/jieba-rs/29fc82bf60d4787cdff292ce7f99c0e46726129f/LICENSE",
+        "sha256": "92257c8d1c7a059fa02720b34fce017574a990bed14cee8f565597f4fbfb1f13"
+      }
+    ]
   }
 ]

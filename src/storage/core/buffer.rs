@@ -3249,7 +3249,11 @@ impl BufferPool {
                 let mut second_page = decode_index_tree_page(second_bytes)?;
                 let (modified, value) = f(&mut first_page, &mut second_page)?;
                 if modified {
+                    #[cfg(test)]
+                    check_index_write_fault()?;
                     let mut first_encoded = encode_index_tree_page(&first_page)?;
+                    #[cfg(test)]
+                    check_index_write_fault()?;
                     let mut second_encoded = encode_index_tree_page(&second_page)?;
                     set_page_lsn_if_formatted(&mut first_encoded, dirty_lsn);
                     set_page_lsn_if_formatted(&mut second_encoded, dirty_lsn);
@@ -4112,13 +4116,31 @@ impl BufferPool {
         self.sync_cached_file(file)
     }
 
-    /// Complete a flush after the owner has updated its direct file metadata.
-    /// On macOS, identical vnode handles need only one full device barrier.
+    #[cfg(test)]
     fn sync_cached_and_direct_file(
         &self,
         key: &BufferPageFileKey,
         direct: &File,
         sync_direct: bool,
+    ) -> Result<(), QueryError> {
+        self.sync_cached_and_direct_file_inner(
+            key,
+            direct,
+            sync_direct,
+            #[cfg(all(test, target_os = "macos"))]
+            None,
+        )
+    }
+
+    /// Complete a flush after the owner has updated its direct file metadata.
+    /// On macOS, identical vnode handles need only one full device barrier.
+    fn sync_cached_and_direct_file_inner(
+        &self,
+        key: &BufferPageFileKey,
+        direct: &File,
+        sync_direct: bool,
+        #[cfg(all(test, target_os = "macos"))]
+        closing: Option<&mut crate::platform::fs::DeviceSyncBatch>,
     ) -> Result<(), QueryError> {
         if !sync_direct {
             return self.sync_cached_file(key);
@@ -4152,6 +4174,10 @@ impl BufferPool {
                     }
                 }
                 batch.sync_file(direct.try_clone()?, &key.path)?;
+                #[cfg(all(test, target_os = "macos"))]
+                if let Some(closing) = closing {
+                    return closing.merge(batch);
+                }
                 batch.finish()
             })();
             if let Err(error) = result {

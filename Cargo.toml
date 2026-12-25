@@ -1,6 +1,6 @@
 [package]
 name = "wodenbase"
-version = "1.1.4"
+version = "1.1.5"
 edition = "2021"
 rust-version = "1.95"
 description = "A general-purpose MySQL-protocol-compatible database written in Rust, with WAL, MVCC, B-tree indexes, and a query planner."
@@ -88,6 +88,7 @@ smallvec = { version = "1", features = ["serde"] }
 memchr = "2"
 simdutf8 = "0.1"
 num-bigint = { version = "0.4", features = ["serde"] }
+jieba-rs = { version = "=0.12.1", default-features = false }
 num-traits = "0.2"
 wodenbase-prime = { path = "crates/wodenbase-prime" }
 wodenbase-object-store = { path = "crates/wodenbase-object-store" }

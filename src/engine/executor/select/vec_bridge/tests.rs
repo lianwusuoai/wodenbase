@@ -1258,6 +1258,7 @@ fn assert_wide_topn_is_bounded(parallel_workers: usize, budget_bytes: usize) {
             output: None,
             reservation: None,
             exact_rand_index_top_one: None,
+            spatial_knn: None,
         };
         let mut observed = 17;
         let mut retained = None;
@@ -1336,6 +1337,7 @@ fn rand_top_one_wide_output_retains_its_owner_after_the_operator_closes() {
             output: None,
             reservation: None,
             exact_rand_index_top_one: None,
+            spatial_knn: None,
         };
         let batch = topn.next_batch().unwrap().unwrap();
         assert_eq!(batch.num_rows(), 1);

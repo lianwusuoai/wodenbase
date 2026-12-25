@@ -603,7 +603,8 @@ fn buffered_sorted_insert_validates_order_once_across_leaves() {
 
 #[test]
 fn buffered_insert_fallback_resumes_after_applied_prefix() {
-    for kind in 0..5 {
+    let mut pressured_prefixes = 0;
+    for (kind, pressured) in (0..5).flat_map(|kind| [(kind, false), (kind, true)]) {
         let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
         let log = Arc::new(parking_lot::Mutex::new(
             LogManager::open(dir.path()).unwrap(),
@@ -653,28 +654,48 @@ fn buffered_insert_fallback_resumes_after_applied_prefix() {
         let incoming: Vec<_> = (start..start + 64).map(make).collect();
         let txn_id = 71;
         begin_txn_wal_buffering(&log, txn_id, 0, true);
-        let outcome = index
-            .try_insert_entries_buffered(txn_id, &incoming, None)
-            .unwrap()
-            .expect("bounded batch must be eligible");
+        let insert = || index.try_insert_entries_buffered(txn_id, &incoming, None);
+        let outcome = if pressured {
+            crate::engine::executor::mem_budget::with_test_ordinary_storage_pressure(insert)
+        } else {
+            insert()
+        };
+        let logged = || -> usize {
+            log.lock().flush().unwrap();
+            crate::wal::LogManager::scan(dir.path())
+                .unwrap()
+                .records
+                .into_iter()
+                .filter(|record| record.txn_id == txn_id)
+                .filter_map(|record| match record.payload {
+                    WalPayload::IndexBatch { ops, .. } => Some(ops.len()),
+                    _ => None,
+                })
+                .sum()
+        };
+        if pressured {
+            // Ordinary memory pressure may refuse the statement, but never the
+            // redo of a prefix that has already reached the leaf.
+            assert_eq!(pool.deferred_wal_pages.load(Ordering::Acquire), 0);
+            let applied = index.entries().unwrap().len() - seed.len();
+            pressured_prefixes += usize::from(applied > 0);
+            if applied > 0 {
+                assert_eq!(logged(), incoming.len(), "kind={kind}");
+            }
+            if let Err(err) = &outcome {
+                assert!(err.is(crate::error::catalog::ER_OUTOFMEMORY));
+                end_txn_wal_buffering(&log, txn_id);
+                continue;
+            }
+        }
+        let outcome = outcome.unwrap().expect("bounded batch must be eligible");
         let BufferedIndexInsert::Remaining { consumed, lsn } = outcome else {
             panic!("batch must fill the leaf before completing");
         };
         assert!(consumed > 0 && consumed < incoming.len(), "kind={kind}");
         assert_eq!(index.entries().unwrap().len(), seed.len() + consumed);
         assert_eq!(pool.deferred_wal_pages.load(Ordering::Acquire), 0);
-        log.lock().flush().unwrap();
-        let logged: usize = crate::wal::LogManager::scan(dir.path())
-            .unwrap()
-            .records
-            .into_iter()
-            .filter(|record| record.txn_id == txn_id)
-            .filter_map(|record| match record.payload {
-                WalPayload::IndexBatch { ops, .. } => Some(ops.len()),
-                _ => None,
-            })
-            .sum();
-        assert_eq!(logged, incoming.len(), "WAL must retain the entire batch");
+        assert_eq!(logged(), incoming.len(), "WAL must retain the entire batch");
         index
             .insert_entries_with_lsn(txn_id, incoming[consumed..].to_vec(), Some(lsn))
             .unwrap();
@@ -693,6 +714,7 @@ fn buffered_insert_fallback_resumes_after_applied_prefix() {
         index.flush().unwrap();
         IndexFile::validate(index.path.clone()).unwrap();
     }
+    assert!(pressured_prefixes > 0, "no layout logged a prefix");
 }
 
 fn entry(key: Vec<KeyPart>, id: u32) -> IndexEntry {

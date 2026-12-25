@@ -39,6 +39,8 @@ thread_local! {
         std::cell::RefCell::new(None);
     static HEAP_EXTENT_BASELINE_PREPARE_TEST_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         std::cell::RefCell::new(None);
+    static HEAP_EXTENT_PUBLISHED_TEST_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        std::cell::RefCell::new(None);
     static HEAP_BATCH_HEADER_SLOTS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static HEAP_CAPTURED_PATCH_PREPARATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -1052,11 +1054,13 @@ impl HeapFile {
             self.file
                 .set_len(new_count * PAGE_SIZE as u64)
                 .map_err(io_err)?;
-            self.set_page_count(new_count)?;
+            // Latch the new page before advertising it. A tail writer that gets
+            // in between would have its row overwritten by the page image below.
             let _page_guard = self
                 .page_latch(new_page_id)
                 .lock()
                 .map_err(|_| error(crate::error::catalog::ER_GET_ERRNO, "page latch poisoned"))?;
+            self.set_page_count(new_count)?;
             drop(extend_guard);
             let mut page = Page::new();
             let slot_id = page
@@ -3682,11 +3686,8 @@ impl HeapFile {
                     // The page is already changed and pinned, so preserve the
                     // WAL-before-data contract through an eager append and
                     // retain its pin until either WAL publication or restart recovery.
-                    let appended = crate::wal::LogManager::pre_encode_record(txn_id, payload)
-                        .and_then(|pre| {
-                            crate::wal::LogManager::append_pre_encoded_to(&self.log, pre)
-                        });
-                    match appended {
+                    match crate::wal::LogManager::append_applied_redo_to(&self.log, txn_id, payload)
+                    {
                         Ok(lsn) => {
                             for key in &keys {
                                 self.buffer_pool.finalize_deferred(key, lsn);
@@ -3896,15 +3897,14 @@ impl HeapFile {
             self.file
                 .set_len(new_count * PAGE_SIZE as u64)
                 .map_err(io_err)?;
-            self.set_page_count(new_count)?;
-            // Acquire the new page's latch before dropping the extend
-            // mutex so a racing reader pinning the page goes through
-            // the buffer pool's normal load path (it's empty on disk;
-            // their reads see no data, our store will install bytes).
+            // Latch the new page before advertising it. Readers may see it
+            // empty, but a tail writer that gets in before our store would have
+            // its row overwritten by the page image below.
             let _page_guard = self
                 .page_latch(new_page_id)
                 .lock()
                 .map_err(|_| error(crate::error::catalog::ER_GET_ERRNO, "page latch poisoned"))?;
+            self.set_page_count(new_count)?;
             drop(extend_guard);
             let mut page = Page::new();
             let slot_id = page
@@ -5359,6 +5359,12 @@ impl HeapFile {
             },
         )?;
         self.page_count.store(n, Ordering::Release);
+        #[cfg(test)]
+        HEAP_EXTENT_PUBLISHED_TEST_HOOK.with(|hook| {
+            if let Some(hook) = hook.borrow_mut().take() {
+                hook();
+            }
+        });
         Ok(())
     }
 
@@ -5699,8 +5705,8 @@ impl HeapFile {
     /// page's coverage for the current checkpoint window. The caller holds
     /// the page latch and guarantees every change in `after` is already in
     /// the WAL. An owed image completes already admitted deferred redo: like
-    /// that redo it is `admitted_drain`, so WAL budget pressure, which may
-    /// reject new DML, cannot strand the page unflushable.
+    /// that redo it is `admitted_drain`, so memory or WAL budget pressure, which
+    /// may reject new DML, cannot strand the page unflushable.
     fn log_heap_page_image(
         &self,
         key: &PageKey,
@@ -5716,14 +5722,14 @@ impl HeapFile {
         // The page latch held by our caller keeps this pre-image stable until
         // the following logical mutation; WAL ordering remains FPI first.
         set_page_lsn(&mut after, 0);
-        let mut pre = crate::wal::LogManager::pre_encode_record(
-            0, // FPI is a system record, not part of the transaction chain
-            WalPayload::heap_full_page_image(self.relative_path(), page_id, after),
-        )?;
-        if admitted_drain {
-            pre = pre.for_admitted_drain();
-        }
-        let lsn = crate::wal::LogManager::append_pre_encoded_to(&self.log, pre)?;
+        // An FPI is a system record, not part of the transaction chain.
+        let payload = WalPayload::heap_full_page_image(self.relative_path(), page_id, after);
+        let lsn = if admitted_drain {
+            crate::wal::LogManager::append_applied_redo_to(&self.log, 0, payload)?
+        } else {
+            let pre = crate::wal::LogManager::pre_encode_record(0, payload)?;
+            crate::wal::LogManager::append_pre_encoded_to(&self.log, pre)?
+        };
         // Stamp FPI coverage before any deferred mutation. Otherwise another
         // mutation in this window would emit an image containing an unlogged
         // row version.
