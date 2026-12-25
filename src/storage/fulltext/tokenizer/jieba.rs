@@ -114,13 +114,29 @@ fn jieba_instance(rev: &Arc<JiebaRevision>) -> Result<Arc<Dictionary>, QueryErro
         let mut cache = DICTIONARIES.lock().unwrap_or_else(|e| e.into_inner());
         cache.push_back((rev.clone(), dictionary.clone()));
         if cache.len() > 3 {
-            cache.pop_front()
+            // Prefer an idle revision over one in use by an online rebuild.
+            let victim = cache
+                .iter()
+                .position(|(_, d)| Arc::strong_count(d) == 1)
+                .unwrap_or(0);
+            cache.remove(victim)
         } else {
             None
         }
     };
     drop(evicted);
     Ok(dictionary)
+}
+
+/// Require both editions to fit before private write capture starts. In
+/// particular, the first concurrent INSERT must not build the candidate trie.
+pub(crate) fn prepare_jieba_rebuild(
+    old: &crate::storage::FulltextMeta,
+    new: &crate::storage::FulltextMeta,
+) -> Result<impl Send, QueryError> {
+    let source = jieba_instance(old.dictionary_revision())?;
+    let target = jieba_instance(new.dictionary_revision())?;
+    Ok((source, target))
 }
 
 // Reserve before growing either accumulator. Retain capacity and its charge

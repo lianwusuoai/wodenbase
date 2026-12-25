@@ -10,7 +10,7 @@
 
 mod jieba;
 pub(crate) use jieba::{
-    jieba_words, visit_jieba_spans, JiebaSpan, JIEBA_DICTIONARY_VERSION,
+    jieba_words, prepare_jieba_rebuild, visit_jieba_spans, JiebaSpan, JIEBA_DICTIONARY_VERSION,
     JIEBA_PRIMARY_DICTIONARY_VERSION, JIEBA_PRIMARY_VERSION, JIEBA_VERSION,
 };
 use jieba::{scan_jieba_spans, JiebaTokenizer};

@@ -1040,6 +1040,12 @@ impl Database {
     ) -> Result<(), QueryError> {
         let source = self.table(table_name)?;
         let (old, candidate) = Self::jieba_rebuild_target(&source, name, change)?;
+        // Only the statement SU ticket is held here. Load before either
+        // exclusive barrier and before publishing Building to source writers.
+        let _dictionaries = crate::storage::fulltext::tokenizer::prepare_jieba_rebuild(
+            old.fulltext.as_ref().expect("validated Jieba source"),
+            candidate.fulltext.as_ref().expect("validated Jieba target"),
+        )?;
         let final_name = old.name.clone();
         self.build_indexes_online(
             source,
