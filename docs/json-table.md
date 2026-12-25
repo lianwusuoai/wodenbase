@@ -98,10 +98,16 @@ active documents need to be expanded. The condition on `j.v` still applies
 to individual expanded rows.
 
 ```sql
+CREATE TABLE lateral_docs (id INT PRIMARY KEY, active INT, payload JSON);
+INSERT INTO lateral_docs VALUES (1, 1, '[-1,2]'), (2, 0, '[3]');
+
 SELECT d.id, j.v
-FROM docs AS d
+FROM lateral_docs AS d
 JOIN JSON_TABLE(d.payload, '$[*]' COLUMNS(v INT PATH '$')) AS j
 WHERE d.active = 1 AND j.v > 0;
+-- Returns (1, 2).
+
+DROP TABLE lateral_docs;
 ```
 
 Filtering can skip document evaluation and conversion errors for excluded
