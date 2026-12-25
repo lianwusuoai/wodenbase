@@ -768,13 +768,19 @@ scoring payloads, persisted corpus counters, tokenizer configuration and positio
 transactional maintenance, checkpoints, backup and recovery. The ability to
 reconstruct an index does not make a failed write or flush optional.
 
-Malformed posting payloads return an index corruption error; token, prefix,
+After a crash, WAL replay can restore a partially flushed initial B-tree
+from its creation record. A matching metadata page alone cannot prove that
+the root reached disk. If startup validation detects a missing tree or
+rebuildable structural damage, a writable server can rebuild the index
+from the validated heap. A persistent rebuild marker (`.idx.failed`)
+keeps a required repair pending across restarts. A read-only image must
+be repaired on a writable copy.
+
+Malformed posting payloads return an index corruption error. Token, prefix,
 phrase and scoring paths never silently skip malformed entries. Detected
-corruption fences the persistent index and preserves its files for explicit
-repair or restore. A normal open does not silently replace a damaged FULLTEXT
-index with a heap reconstruction. A missing derived index file without a
-corruption fence can be rebuilt from the heap during recovery. A deliberately scheduled logical redo rebuild
-is a separately recorded recovery obligation whose failure prevents opening.
+posting corruption fences the index (`.idx.corrupt`) and preserves its files
+for explicit repair or restore. An unsupported index format or a failed
+device read also stops recovery. Neither authorizes automatic replacement.
 
 ## Diagnostic tables
 

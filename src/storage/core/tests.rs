@@ -26780,9 +26780,8 @@ fn blackbox_fulltext_structural_recovery_rebuilds_from_heap() {
     }
 }
 
-#[test]
-fn fulltext_recovery_replays_partially_flushed_initial_index_file() {
-    use crate::engine::{QueryResponse, StorageQueryEngine};
+fn fulltext_file_create_crash_image(flush_root: bool) -> (tempfile::TempDir, PathBuf) {
+    use crate::engine::StorageQueryEngine;
     let live_dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
     let crash_dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
     let config = test_storage_config(DurabilityMode::Strict, true);
@@ -26790,7 +26789,7 @@ fn fulltext_recovery_replays_partially_flushed_initial_index_file() {
     {
         let engine = StorageQueryEngine::open_with_storage_config_without_background_workers(
             live_dir.path(),
-            config.clone(),
+            config,
         )
         .unwrap();
         engine.database().stop_buffer_pool_io_for_test();
@@ -26836,7 +26835,7 @@ fn fulltext_recovery_replays_partially_flushed_initial_index_file() {
         let meta_frame = db
             .buffer_pool
             .lookup_frame(&PageKey {
-                file: file_key,
+                file: file_key.clone(),
                 page_id: INDEX_META_PAGE,
             })
             .unwrap()
@@ -26847,11 +26846,120 @@ fn fulltext_recovery_replays_partially_flushed_initial_index_file() {
             PAGE_SIZE as u64,
             "flushing only page 0 leaves a 1-page file whose root_page=1 exceeds page_count=1"
         );
-        // Snapshot the directory before Drop flushes page 1 or checkpoints,
-        // reproducing SIGKILL right after the background cleaner wrote page 0.
+        if flush_root {
+            let root = db
+                .buffer_pool
+                .lookup_frame(&PageKey {
+                    file: file_key,
+                    page_id: INDEX_EMPTY_ROOT,
+                })
+                .unwrap()
+                .unwrap();
+            assert!(db.buffer_pool.flush_frame(&root).unwrap());
+            assert_eq!(
+                fs::metadata(&idle_ft_path).unwrap().len(),
+                (2 * PAGE_SIZE) as u64
+            );
+        }
+        // Snapshot before Drop can flush remaining pages or checkpoint the WAL.
         crate::util::file::copy_fixture_tree(live_dir.path(), crash_dir.path()).unwrap();
     }
 
+    (crash_dir, idle_rel_ft)
+}
+
+#[test]
+fn fulltext_recovery_rejects_unsupported_index_versions_before_file_create() {
+    use crate::engine::StorageQueryEngine;
+    let (base, relative) = fulltext_file_create_crash_image(true);
+    // A complete meta page must be checked even when the root never reached disk.
+    for (pages, unsupported_page) in [(1, 0), (2, 0), (2, 1)] {
+        let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+        crate::util::file::copy_fixture_tree(base.path(), dir.path()).unwrap();
+        let path = dir.path().join(&relative);
+        let mut bytes = fs::read(&path).unwrap();
+        bytes.truncate(pages * PAGE_SIZE);
+        let page = &mut bytes[unsupported_page * PAGE_SIZE..][..PAGE_SIZE];
+        if unsupported_page == 0 {
+            write_u32(page, 20, INDEX_VERSION + 1);
+        } else {
+            write_u16(page, 4, INDEX_PAGE_VERSION + 1);
+        }
+        refresh_page_checksum(page);
+        fs::write(&path, &bytes).unwrap();
+        let err = StorageQueryEngine::open_with_storage_config_without_background_workers(
+            dir.path(),
+            test_storage_config(DurabilityMode::Strict, true),
+        )
+        .err()
+        .expect("unsupported index version must block FileCreate redo");
+        assert!(
+            err.is_internal(crate::error::InternalErrorKind::UnsupportedIndexFormat),
+            "{err:?}"
+        );
+        assert!(
+            fs::read(&path).unwrap() == bytes,
+            "redo replaced an unsupported index"
+        );
+        assert!(!path.with_extension("idx.failed").exists());
+    }
+}
+
+#[test]
+fn fulltext_recovery_preserves_corruption_fence_before_file_create() {
+    use crate::engine::StorageQueryEngine;
+    let (base, relative) = fulltext_file_create_crash_image(true);
+    for pages in 0..=2 {
+        let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+        crate::util::file::copy_fixture_tree(base.path(), dir.path()).unwrap();
+        let path = dir.path().join(&relative);
+        let mut bytes = fs::read(&path).unwrap();
+        // Distinguish the on-disk root from the otherwise identical WAL image.
+        let root = &mut bytes[PAGE_SIZE..];
+        let lsn = page_lsn(root);
+        set_page_lsn_if_formatted(root, lsn + 1);
+        bytes.truncate(pages * PAGE_SIZE);
+        fs::write(&path, &bytes).unwrap();
+        let marker = path.with_extension("idx.corrupt");
+        fs::write(&marker, b"posting corruption").unwrap();
+        let err = StorageQueryEngine::open_with_storage_config_without_background_workers(
+            dir.path(),
+            test_storage_config(DurabilityMode::Strict, true),
+        )
+        .err()
+        .expect("persistent posting corruption requires explicit repair");
+        assert!(err.is(crate::error::catalog::ER_INDEX_CORRUPT), "{err:?}");
+        assert!(
+            fs::read(&path).unwrap() == bytes,
+            "redo replaced a fenced index"
+        );
+        assert_eq!(fs::read(marker).unwrap(), b"posting corruption");
+    }
+}
+
+#[test]
+fn fulltext_recovery_repairs_torn_root_without_startup_validation() {
+    use crate::engine::StorageQueryEngine;
+    let (dir, relative) = fulltext_file_create_crash_image(true);
+    let path = dir.path().join(relative);
+    let mut bytes = fs::read(&path).unwrap();
+    bytes[PAGE_SIZE..].fill(0);
+    fs::write(&path, &bytes).unwrap();
+    let _engine = StorageQueryEngine::open_with_storage_config_without_background_workers(
+        dir.path(),
+        test_storage_config_with_validation(DurabilityMode::Strict, StartupValidationMode::Off),
+    )
+    .unwrap();
+    IndexFile::validate(path).unwrap();
+}
+
+#[test]
+fn fulltext_recovery_replays_partially_flushed_initial_index_file() {
+    use crate::engine::{QueryResponse, StorageQueryEngine};
+    let (crash_dir, idle_rel_ft) = fulltext_file_create_crash_image(false);
+    // Require WAL replay to repair the image independently of the startup scan.
+    let config =
+        test_storage_config_with_validation(DurabilityMode::Strict, StartupValidationMode::Off);
     let reopened = StorageQueryEngine::open_with_storage_config_without_background_workers(
         crash_dir.path(),
         config,

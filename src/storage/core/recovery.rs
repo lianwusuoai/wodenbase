@@ -1727,32 +1727,6 @@ fn apply_redo_record_inner(
 /// CREATE/TRUNCATE partitions exclude all records before their last eligible
 /// reset, so an already-published new generation cannot be extended by redo
 /// from the old incarnation before this check.
-#[cfg(test)]
-fn existing_file_generation_covers_lsn(
-    data_dir: &Path,
-    relative: &str,
-    record_lsn: u64,
-) -> Result<bool, QueryError> {
-    existing_file_generation_covers_lsn_with_context(
-        data_dir,
-        relative,
-        record_lsn,
-        RecoveryContext::default(),
-    )
-}
-
-#[cfg(test)]
-fn existing_file_generation_covers_lsn_with_context(
-    data_dir: &Path,
-    relative: &str,
-    record_lsn: u64,
-    context: RecoveryContext,
-) -> Result<bool, QueryError> {
-    existing_file_generation_covers_lsn_for_create(
-        data_dir, relative, record_lsn, PAGE_SIZE, context,
-    )
-}
-
 fn existing_file_generation_covers_lsn_for_create(
     data_dir: &Path,
     relative: &str,
@@ -1765,57 +1739,61 @@ fn existing_file_generation_covers_lsn_for_create(
     if relative.starts_with("system/xa-binlog/") {
         return Ok(false);
     }
+    let path = data_dir.join(relative);
+    let is_btree_index = is_index_object_path(relative);
+    if is_btree_index {
+        // A posting-corruption fence protects even a missing or truncated file.
+        // A planned heap rebuild (.idx.failed) is a separate recovery obligation.
+        IndexFile::check_corruption_marker(&path)?;
+    }
     if context.must_redo(record_lsn) {
         return Ok(false);
     }
-    let path = data_dir.join(relative);
     let mut file = match File::open(&path) {
         Ok(file) => file,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(err) => return Err(io_err(err)),
     };
     let file_len = file.metadata().map_err(io_err)?.len();
-    let is_btree_index = is_index_object_path(relative) && relative.ends_with(".idx");
-    // Every published B-tree `.idx` generation contains at least the meta page
-    // and root page; a single-page file is an interrupted buffer-pool flush of
-    // page 0 alone, never a complete newer generation.
-    let min_generation_len = if is_btree_index {
-        (INDEX_EMPTY_ROOT + 1) * PAGE_SIZE as u64
-    } else {
-        PAGE_SIZE as u64
-    };
-    if file_len < min_generation_len {
+    if file_len < PAGE_SIZE as u64 {
         return Ok(false);
     }
     let mut page = vec![0; PAGE_SIZE];
     file.read_exact(&mut page).map_err(io_err)?;
     let lsn = page_lsn(&page);
+    if is_btree_index {
+        // Decode every complete meta page before deciding a short file is torn.
+        // An unsupported format or unavailable device must never authorize a write.
+        let meta = match decode_index_meta(&page) {
+            Ok(meta) => meta,
+            Err(err) if is_rebuildable_index_redo_error(&err) => return Ok(false),
+            Err(err) => return Err(err),
+        };
+        if lsn != record_lsn {
+            return Ok(lsn > record_lsn);
+        }
+        // Independent buffer-pool flushes can leave only page 0, or a
+        // full-length file with a torn root. Reuse the open file and decoded
+        // metadata so validation cannot mistake a rebuild marker for damage.
+        if file_len < expected_len as u64 {
+            return Ok(false);
+        }
+        return match validate_index_pages(&mut file, &meta, None) {
+            Ok(()) => Ok(true),
+            Err(err) if is_rebuildable_index_redo_error(&err) => Ok(false),
+            Err(err) => Err(err),
+        };
+    }
+    let covers_create = lsn > record_lsn || (lsn == record_lsn && file_len >= expected_len as u64);
     if relative.ends_with(".zm") {
         let identity = zone_map_page::Identity {
             storage: read_u64(&page, 24),
             generation: read_u64(&page, 32),
             page: 0,
         };
-        return Ok(zone_map_page::View::open(&page, identity).is_ok()
-            && (lsn > record_lsn || (lsn == record_lsn && file_len >= expected_len as u64)));
+        return Ok(zone_map_page::View::open(&page, identity).is_ok() && covers_create);
     }
-    if !recovery_page_valid(&page) || lsn < record_lsn {
-        return Ok(false);
-    }
-    if lsn == record_lsn {
-        // When page 0 carries the `FileCreate` record's own LSN, an asynchronous
-        // per-shard buffer-pool flush may have written page 0 before `kill -9`
-        // without flushing the remaining pages in `after`. Require the full
-        // created image (and valid B-tree structure for `.idx` files) before
-        // treating `FileCreate` as already durable on disk.
-        if file_len < expected_len as u64 {
-            return Ok(false);
-        }
-        if is_btree_index {
-            return Ok(IndexFile::validate(path).is_ok());
-        }
-    }
-    Ok(true)
+    Ok(recovery_page_valid(&page) && covers_create)
 }
 
 // Leave half of unowned admission capacity for WAL decoding, coordinator
@@ -3081,10 +3059,11 @@ mod zone_map_physical_redo_tests {
         set_page_lsn_if_formatted(&mut page, 999);
         fs::write(&path, page).unwrap();
         let restore = RecoveryContext::restore(10, 100).unwrap();
-        assert!(!existing_file_generation_covers_lsn_with_context(
+        assert!(!existing_file_generation_covers_lsn_for_create(
             dir.path(),
             relative,
             77,
+            PAGE_SIZE,
             restore
         )
         .unwrap());
@@ -3092,7 +3071,14 @@ mod zone_map_physical_redo_tests {
             scope
                 .spawn(|| {
                     assert!(
-                        existing_file_generation_covers_lsn(dir.path(), relative, 77).unwrap(),
+                        existing_file_generation_covers_lsn_for_create(
+                            dir.path(),
+                            relative,
+                            77,
+                            PAGE_SIZE,
+                            RecoveryContext::default(),
+                        )
+                        .unwrap(),
                         "an unrelated database must retain its normal page-LSN semantics"
                     );
                 })
