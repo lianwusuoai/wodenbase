@@ -55,7 +55,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mode = std::env::args().nth(1).ok_or("expected parser")?;
     let (parser, options) = match mode.as_str() {
         "jieba" => ("jieba", ""),
-        "primary" => ("jieba", " WITH (query_mode='primary')"),
+        "primary" | "industrial" | "custom" | "tuned" => ("jieba", " WITH (query_mode='primary')"),
         "mixed1" => ("mixed", " WITH (ngram_size=1)"),
         "mixed2" => ("mixed", " WITH (ngram_size=2)"),
         "ngram1" => ("ngram", " WITH (ngram_size=1)"),
@@ -100,6 +100,64 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "CREATE /*+ NO_PARALLEL */ FULLTEXT INDEX ft ON docs(body) WITH PARSER {parser}{options}"
     ))?;
     let build_ms = start.elapsed().as_secs_f64() * 1000.;
+    let base_table = e.db_handle().table("test.docs")?;
+    let base_index = base_table
+        .indexes
+        .iter()
+        .find(|i| i.is_fulltext())
+        .ok_or("missing base index")?
+        .index_id;
+    let mut rebuild_ms = None;
+    let mut previous = None;
+    let mut version = None;
+    if matches!(mode.as_str(), "industrial" | "custom" | "tuned") {
+        let mut options = "dictionary='industrial'".to_owned();
+        if mode != "industrial" {
+            let freq = if mode == "tuned" { 500_000 } else { 1 };
+            let terms = [
+                "数控机床主轴",
+                "主轴轴承座",
+                "智能装配单元",
+                "陶瓷主轴模组",
+                "齿轮箱异响",
+                "直线导轨滑块",
+                "滚珠丝杠副",
+                "液压缸总成",
+            ];
+            let words = terms.map(|term| format!("{term}:{freq}")).join(" ");
+            options.push_str(&format!(", user_dictionary='{words}'"));
+        }
+        let sql=format!("ALTER TABLE docs ALTER INDEX ft REBUILD WITH ({options}), ALGORITHM=INPLACE, LOCK=NONE");
+        let start = Instant::now();
+        e.execute(&sql)?;
+        rebuild_ms = Some(start.elapsed().as_secs_f64() * 1000.);
+        let new_table = e.db_handle().table("test.docs")?;
+        let new_index = new_table
+            .indexes
+            .iter()
+            .find(|i| i.name == "ft")
+            .ok_or("missing replacement index")?;
+        if new_table.id != base_table.id
+            || new_table.active_generation != base_table.active_generation
+            || new_index.index_id == base_index
+        {
+            return Err("expected a new FULLTEXT tree on the existing heap".into());
+        }
+        let meta = serde_json::to_value(&new_index.fulltext)?;
+        let state = &meta["jieba_dictionary"];
+        version = Some(
+            state["current"]["version"]
+                .as_str()
+                .ok_or("missing active version")?
+                .to_owned(),
+        );
+        previous = Some(
+            state["previous"][0]["version"]
+                .as_str()
+                .ok_or("missing previous version")?
+                .to_owned(),
+        );
+    }
     e.db_handle().checkpoint()?;
     let table = e.db_handle().table("test.docs")?;
     let ft = table
@@ -171,12 +229,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let start = Instant::now();
     e.execute(&format!("DELETE FROM docs WHERE id<={changed}"))?;
     let delete_ms = start.elapsed().as_secs_f64() * 1000.;
+    let mut rollback_ms = None;
+    if let Some(previous) = previous {
+        let sql=format!("ALTER TABLE docs ALTER INDEX ft REBUILD WITH (dictionary_version='{previous}'), LOCK=NONE");
+        let start = Instant::now();
+        e.execute(&sql)?;
+        rollback_ms = Some(start.elapsed().as_secs_f64() * 1000.);
+        let restored = e.db_handle().table("test.docs")?;
+        let ft = restored
+            .indexes
+            .iter()
+            .find(|i| i.name == "ft")
+            .ok_or("missing restored index")?;
+        let meta = serde_json::to_value(&ft.fulltext)?;
+        if meta["jieba_dictionary"]["current"]["version"] != previous {
+            return Err("version rollback failed".into());
+        }
+    }
     let peak = peak_rss_bytes();
     e.shutdown()?;
     println!(
         "{}",
         json!({"mode":mode,"rows":documents.len(),"cold_ms":cold_ms,
         "rss_before":before,"rss_loaded":loaded,"rss_peak":peak,
+        "rebuild_ms":rebuild_ms,"rollback_ms":rollback_ms,"dictionary_version":version,
         "insert_ms":insert_ms,"build_ms":build_ms,"index_bytes":index_bytes,
         "changed":changed,"update_ms":update_ms,"delete_ms":delete_ms,
         "top":rankings,"matches":matches,"us":latencies_us})

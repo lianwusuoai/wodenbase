@@ -104,6 +104,7 @@ matching Git tag. Before upgrading an existing instance, review
 | [SHOW STATUS](show-status.md) | Counters, scope, reset behavior, and compatibility |
 | [Error Codes](error-codes.md) | Error catalog and diagnostic details |
 | [Performance Comparison](performance-comparison.md) | Published measurements, test conditions, and interpretation |
+| [Jieba Dictionary Benchmark](jieba-dictionary-benchmark.md) | Industrial and user words, frequency changes, online index replacement and concurrent writes |
 | [Chinese FULLTEXT Search Benchmark](chinese-search-benchmark.md) | Compare Jieba, mixed and ngram on relevance, ranked-query latency and index cost |
 | [Zone Map No-Index Lookup Benchmark](zone-map-no-index-benchmark.md) | Historical wodenbase 1.0.3 vs. MySQL lookup measurements, layout, and selectivity boundaries |
 | [Sysbench: 100M Rows, 300 Clients](sysbench-100m-300clients-2026-11-16.md) | Four five-minute OLTP measurements over a private network, November 16, 2026 |

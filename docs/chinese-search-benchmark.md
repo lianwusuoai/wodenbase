@@ -29,6 +29,9 @@ subwords. This workload showed no top-ten ranking gain over phase 1.
   The median benefits depend on the query mix. For primary, 22 of 32
   queries returned at most 16 candidates, while the P95 stayed at 7.30 ms.
 
+For the expanded 40-query workload and online rebuild measurements, see the
+[Jieba dictionary benchmark](jieba-dictionary-benchmark.md).
+
 ## Workload and relevance judgments
 
 The benchmark compares [Jieba query modes](fulltext-search.md#jieba-chinese-segmentation)

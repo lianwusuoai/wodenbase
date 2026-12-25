@@ -296,8 +296,11 @@ one indexed column at a time, with either value of `positions`.
   followed by the final prefix. Signs and grouping apply to the entire
   operand. A single prefix such as `B12*` can match any indexed word.
 
-On first CJK use the process reserves 96 MiB to load the shared dictionary,
-retaining an 80 MiB reservation until exit. Segment buffers and a conservative
+Each distinct dictionary reserves 96 MiB on first use and retains an 80 MiB
+reservation while loaded. The process shares up to three recently used
+dictionaries across indexes and evicts idle entries under admission pressure.
+An active scan retains its dictionary until the scan completes. Provision
+space for both revisions during an online rebuild. Segment buffers and a conservative
 workspace estimate are admitted before each cut, including on storage workers.
 The workspace estimate is 1 KiB plus 320 bytes per Unicode character
 in the longest run of the stream. Insufficient memory returns error 1037. Continuous CJK runs are limited to
@@ -309,6 +312,120 @@ document can each use the full limit.
 Jieba indexes persist a tokenizer version. See the
 [upgrade and rollback rules](changing-versions.md#jieba-fulltext-indexes)
 before changing binaries.
+
+### Jieba dictionaries and online rebuilds
+
+A Jieba index can use the built-in `default` or `industrial` dictionary and
+a user word list. The industrial profile extends the pinned default dictionary
+with 52 manufacturing terms spanning motion control, bearings, fasteners,
+machining and inspection. Its source is
+[industrial-v1.txt](../src/storage/fulltext/industrial-v1.txt). User entries
+override either profile. The same immutable snapshot applies to existing
+rows, later writes, search, token diagnostics, highlighting and recovery.
+See the [dictionary benchmark](jieba-dictionary-benchmark.md) for corpus-level
+effects and concurrent rebuild timings.
+
+```sql
+CREATE TABLE tooling (
+  id INT PRIMARY KEY, body TEXT,
+  FULLTEXT KEY ft(body) WITH PARSER jieba
+    WITH (query_mode='primary', dictionary='industrial',
+          user_dictionary='伺服电机驱动轴:500000 智能装配单元')
+);
+INSERT INTO tooling VALUES
+  (1,'伺服电机驱动轴'), (2,'伺服电机'), (3,'驱动轴');
+SELECT id FROM tooling WHERE MATCH(body) AGAINST('伺服电机驱动轴') ORDER BY id;
+SELECT FT_TOKENS(body), FT_EXPLAIN(body,'伺服电机驱动轴')
+FROM tooling WHERE id=1;
+SHOW CREATE TABLE tooling;
+```
+
+In this example the primary query selects row 1. A user entry is a Han word
+optionally followed by a colon and an integer frequency. Whitespace separates
+entries. Frequencies range from 0 through 1,000,000. Omission means 100,000.
+Zero disables the dictionary entry. HMM recognition and subword expansion can
+still emit text that appears in a disabled word. Frequency affects the
+segmentation path and does not multiply BM25 scores. Keep exact identifiers
+in separate columns. Mixed ASCII codes, whitespace inside a word, duplicate
+words and punctuation are rejected. A word has 1 to 64 Han characters.
+The user list accepts at most 256 words and 8,192 UTF-8 bytes, checked both
+before and after normalization. These settings apply only to Jieba indexes.
+
+#### Publishing a new version
+
+```sql
+ALTER TABLE tooling ALTER INDEX ft REBUILD WITH
+  (dictionary='industrial', user_dictionary='伺服电机驱动轴:1 智能装配单元'),
+  ALGORITHM=INPLACE, LOCK=NONE;
+SELECT id FROM tooling WHERE MATCH(body) AGAINST('伺服电机驱动轴') ORDER BY id;
+CHECK TABLE tooling EXTENDED;
+```
+
+The lower frequency in this example splits the query into `伺服电机` and `驱动轴`.
+Natural-language union now selects rows 1, 2 and 3. Each definition replaces
+the entire overlay. Omitted `dictionary` selects the default profile, and
+omitted `user_dictionary` clears custom entries. Use `dictionary='default'`
+alone to reset. A bare `ALTER TABLE tooling ALTER INDEX ft REBUILD` reuses the
+current definition.
+
+The operation targets one persistent Jieba index. It retains columns,
+predicate, visibility, query mode, positions, collation and stopwords.
+Before installing the private index, the DDL loads and holds both dictionary
+versions. When the two versions differ, allow 80 MiB for the source and
+96 MiB for loading the replacement, plus build and application memory.
+If admission fails at this stage the original index remains unchanged.
+The old index remains visible during backfill and concurrent DML is captured.
+Prepare and publication require short exclusive metadata barriers.
+`LOCK=NONE` allows DML during the build and can wait for those barriers.
+The server builds all partition leaves, publishes the new tree and counter
+identity together, and retires the old files and unshared counters. Failed
+builds before publication preserve the source version and committed DML.
+Allow room for both sets of files, counters and change logs. Use
+`EXPLAIN ALTER TABLE` to inspect the plan and `information_schema.WB_DDL_JOBS`
+to monitor it. Do not combine the rebuild with another ALTER action.
+
+#### Inspecting and restoring versions
+
+```sql
+SET GLOBAL innodb_ft_aux_table='test/tooling/ft';
+SELECT `KEY`, `VALUE` FROM information_schema.INNODB_FT_CONFIG;
+SET GLOBAL innodb_ft_aux_table='';
+```
+
+The example assumes the table is in the `test` database. The global auxiliary
+selector and its usual metadata privileges apply. The configuration lists
+`dictionary`, `user_dictionary_entries`, the active `dictionary_version` and
+up to four distinct previous versions, most recent first
+(`dictionary_previous_1` through `dictionary_previous_4`).
+The 64-hex-digit SHA-256 identifier covers the base dictionary, profile
+and normalized word frequencies. Reordering entries does not change it.
+A version supplied alongside a definition pins its expected contents.
+An unknown pin fails before any rebuild. Use a retained digest alone
+to rebuild with that revision, for example after the two statements above.
+
+```sql
+ALTER TABLE tooling ALTER INDEX ft REBUILD WITH
+  (dictionary_version='f71f4a7da4d4e1197992b544de38016d2dc22aac01f16237b538dcd8351ddff2'), LOCK=NONE;
+```
+
+Restoring a version rebuilds against the current table contents. It does
+not undo committed rows. Physical snapshots contain the whole retained
+history. `SHOW CREATE TABLE` includes only the active definition and pin.
+Keep exported definitions for longer retention and logical restores.
+
+#### Loading a local word list
+
+The [dictionary tool](../scripts/jieba_dictionary.py) emits SQL on stdout.
+It reads a UTF-8 file with one word per line, optional frequency and optional
+part-of-speech tag. It ignores the tag, blank lines and lines beginning with
+`#`. The server never opens client paths. Review the generated statement
+before executing it. Dictionary contents can appear in DDL, logs and backups.
+
+```sh
+printf '%s\n' '伺服电机驱动轴 500000 n' '智能装配单元' > /tmp/tooling.txt
+python3 scripts/jieba_dictionary.py --table test.tooling --index ft \
+  --profile industrial --file /tmp/tooling.txt
+```
 
 ### Mixed text and literal snippets
 

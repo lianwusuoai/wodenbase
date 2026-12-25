@@ -33,8 +33,13 @@ The catalog stores a per-index version for [Jieba segmentation](fulltext-search.
 Version 1 binds the dictionary fingerprint, segmentation algorithm, HMM and
 posting order for the default search mode. Version 2 uses identical postings
 with `query_mode='primary'`. Both versions can be opened by this build.
-A v1-only build rejects v2 indexes. To switch modes, drop and recreate the
-affected index. Existing v1 indexes retain their query behavior on upgrade.
+Version 3 (search) and version 4 (primary) persist a
+[versioned dictionary](fulltext-search.md#jieba-dictionaries-and-online-rebuilds).
+Existing v1 and v2 indexes keep their settings until a dictionary is explicitly
+assigned. A dictionary reset retains rollback history and therefore still
+requires a v3/v4-capable binary. Recreate the index without any dictionary
+settings before moving back to a v1/v2 build. A v1-only build rejects v2
+indexes. To switch query modes, drop and recreate the affected index.
 The posting layout and the global catalog version are unchanged.
 Existing default, mixed and ngram indexes require no rebuild for this feature.
 
