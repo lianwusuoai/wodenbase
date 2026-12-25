@@ -145,6 +145,7 @@ pub(super) fn build<'a>(
         output: None,
         reservation: None,
         exact_rand_index_top_one: None,
+        spatial_knn: None,
     };
     Ok(Some(VecBatchInput {
         stream: Box::new(Fetch {

@@ -6284,7 +6284,8 @@ pub(super) fn execute_spatial_scan(
     filter: &Option<Expr>,
     projection: Option<Arc<Vec<usize>>>,
 ) -> Result<Vec<PlanRow>, QueryError> {
-    let mut stream = open_spatial_scan(db, txn, table, index, query_probe, filter, projection)?;
+    let mut stream =
+        open_spatial_scan(db, txn, table, index, query_probe, filter, projection, None)?;
     let mut rows = Vec::new();
     while let Some(row) = stream.next()? {
         rows.push(row);
@@ -6292,15 +6293,29 @@ pub(super) fn execute_spatial_scan(
     Ok(rows)
 }
 
-pub(super) fn open_spatial_scan(
-    db: &Arc<Database>,
-    txn: TxnView,
+/// Bind once per window. Both scan executors use the same validation,
+/// empty-geometry convention and POINT dimension checks.
+pub(in crate::engine::executor::select) fn bind_spatial_window(
     table: &PlanTable,
     index: &IndexSchema,
     query_probe: &planner::SpatialProbe,
-    filter: &Option<Expr>,
-    projection: Option<Arc<Vec<usize>>>,
-) -> Result<Box<dyn PlanStream>, QueryError> {
+    outer: Option<&PlanRow>,
+) -> Result<Option<(crate::engine::geo::types::Geometry, crate::engine::geo::Mbr)>, QueryError> {
+    let (expr, function, column_first) = match query_probe {
+        planner::SpatialProbe::OuterColumn {
+            expr,
+            function,
+            column_first,
+        }
+        | planner::SpatialProbe::Parameter {
+            expr,
+            function,
+            column_first,
+        } => (expr, function, column_first),
+        planner::SpatialProbe::Constant { .. }
+        | planner::SpatialProbe::Radius { .. }
+        | planner::SpatialProbe::Nearest { .. } => unreachable!("not a binary spatial predicate"),
+    };
     let column_type = index
         .columns
         .first()
@@ -6313,13 +6328,115 @@ pub(super) fn open_spatial_scan(
         ),
         _ => (None, false),
     };
-    let query_mbr = match query_probe {
+    let value = if matches!(query_probe, planner::SpatialProbe::OuterColumn { .. }) {
+        let row = outer.ok_or_else(|| {
+            crate::error::catalog::ER_UNKNOWN_ERROR
+                .error("dependent spatial scan requires an outer row")
+        })?;
+        eval_plan_expr(expr, row)?
+    } else {
+        crate::engine::expr::eval_expr_legacy(expr, &table.schema, &[])?
+    };
+    if matches!(value, Value::Null) {
+        return Ok(None);
+    }
+    let geometry = crate::engine::geo::sql::geom_value(&value, function)?;
+    if let Some(expected) = column_srid {
+        if geometry.srid != expected {
+            return Err(if *column_first {
+                crate::engine::geo::srid_mismatch(function, expected, geometry.srid)
+            } else {
+                crate::engine::geo::srid_mismatch(function, geometry.srid, expected)
+            });
+        }
+    }
+    if is_point && !crate::engine::geo::sql::check_point_probe(function, *column_first, &geometry)?
+    {
+        return Ok(None);
+    }
+    let window = match geometry.geom.mbr() {
+        Some(mbr) => mbr,
+        // Empty geometries have always been indexed at the origin.
+        None if !is_point && function == "ST_EQUALS" => {
+            crate::engine::geo::Mbr::new(0., 0., 0., 0.)
+        }
+        None => return Ok(None),
+    };
+    Ok(Some((geometry, window)))
+}
+
+pub(super) fn open_spatial_scan(
+    db: &Arc<Database>,
+    txn: TxnView,
+    table: &PlanTable,
+    index: &IndexSchema,
+    query_probe: &planner::SpatialProbe,
+    filter: &Option<Expr>,
+    projection: Option<Arc<Vec<usize>>>,
+    outer: Option<&PlanRow>,
+) -> Result<Box<dyn PlanStream>, QueryError> {
+    let fallback = || {
+        super::super::stream::seq_scan_stream(
+            db,
+            txn,
+            table,
+            filter,
+            &[],
+            projection.as_deref().map(Vec::as_slice),
+            false,
+        )
+    };
+    use planner::spatial_distance;
+    let window = match query_probe {
+        planner::SpatialProbe::Radius { center, radius, .. } => {
+            let Some((_, _, bounds)) =
+                spatial_distance::bind_radius(&table.schema, index, center, radius)
+            else {
+                return fallback();
+            };
+            bounds
+        }
+        planner::SpatialProbe::Nearest {
+            tie_key,
+            center,
+            k,
+            offset,
+            binding,
+        } => {
+            let (k, _) = binding.resolve_k_offset(*k, *offset);
+            let Some(ids) = nearest_candidates(db, txn, table, index, center, k, *tie_key)? else {
+                return fallback();
+            };
+            // The KNN probe has already validated this complete ID snapshot.
+            // No window or further physical partitions remain to be opened.
+            let mut scan = spatial_cursor(
+                db,
+                txn,
+                table,
+                index,
+                crate::engine::geo::Mbr::new(0., 0., 0., 0.),
+                filter,
+                projection,
+            )?;
+            scan.storage_ids = Vec::new().into_iter();
+            scan.storage_id = table.schema.id;
+            scan.current = Some(SpatialScanSource::Snapshot(ids, 0));
+            return Ok(Box::new(scan));
+        }
         planner::SpatialProbe::Constant {
             mbr,
             srid,
             function,
             column_first,
         } => {
+            let column_srid = index
+                .columns
+                .first()
+                .and_then(|c| table.schema.column_index(c).ok())
+                .and_then(|i| match table.schema.columns[i].data_type {
+                    crate::storage::DataTypeKind::Geometry { srid, .. } => srid,
+                    _ => None,
+                });
             if column_srid.is_some_and(|expected| expected != *srid) {
                 let expected = column_srid.unwrap();
                 return Err(if *column_first {
@@ -6328,13 +6445,9 @@ pub(super) fn open_spatial_scan(
                     crate::engine::geo::srid_mismatch(function, *srid, expected)
                 });
             }
-            *mbr
+            crate::engine::geo::Mbr::new(mbr[0], mbr[1], mbr[2], mbr[3])
         }
-        planner::SpatialProbe::Parameter {
-            expr,
-            function,
-            column_first,
-        } => {
+        planner::SpatialProbe::OuterColumn { .. } | planner::SpatialProbe::Parameter { .. } => {
             // Invalid probes must not raise an error before a visible row
             // reaches the predicate (empty table, short-circuit, snapshot).
             // Let the ordinary residual determine the exact diagnostic.
@@ -6343,37 +6456,11 @@ pub(super) fn open_spatial_scan(
                 ER_GIS_DIFFERENT_SRIDS, ER_GIS_INVALID_DATA, ER_NOT_IMPLEMENTED_FOR_GEOGRAPHIC_SRS,
                 ER_SRS_NOT_FOUND,
             };
-            let validate = || -> Result<_, QueryError> {
-                let value = crate::engine::expr::eval_expr_legacy(expr, &table.schema, &[])?;
-                if matches!(value, Value::Null) {
-                    return Ok(None);
-                }
-                let geometry = crate::engine::geo::sql::geom_value(&value, function)?;
-                if let Some(expected) = column_srid {
-                    if geometry.srid != expected {
-                        return Err(if *column_first {
-                            crate::engine::geo::srid_mismatch(function, expected, geometry.srid)
-                        } else {
-                            crate::engine::geo::srid_mismatch(function, geometry.srid, expected)
-                        });
-                    }
-                }
-                if is_point
-                    && !crate::engine::geo::sql::check_point_probe(
-                        function,
-                        *column_first,
-                        &geometry,
-                    )?
-                {
-                    return Ok(None);
-                }
-                Ok(Some(geometry))
-            };
-            let geometry = match validate() {
-                Ok(Some(geometry)) => geometry,
+            match bind_spatial_window(table, index, query_probe, outer) {
+                Ok(Some((_, window))) => window,
                 Ok(None) => return Ok(Box::new(MaterializedStream::new(Vec::new()))),
                 Err(err)
-                    if filter.is_some()
+                    if (filter.is_some() || outer.is_some())
                         && [
                             ER_GIS_DIFFERENT_SRIDS,
                             ER_GIS_INVALID_DATA,
@@ -6385,33 +6472,30 @@ pub(super) fn open_spatial_scan(
                         .iter()
                         .any(|&spec| err.is(spec)) =>
                 {
-                    return super::super::stream::seq_scan_stream(
-                        db,
-                        txn,
-                        table,
-                        filter,
-                        &[],
-                        projection.as_deref().map(Vec::as_slice),
-                        false,
-                    );
+                    return fallback();
                 }
                 Err(err) => return Err(err),
-            };
-            match geometry.geom.mbr() {
-                Some(mbr) => [mbr.minx, mbr.miny, mbr.maxx, mbr.maxy],
-                // Empty geometries have always been indexed at the origin.
-                // Keep the residual to discard nonempty origin hits.
-                None if !is_point && function == "ST_EQUALS" => [0.0; 4],
-                None => return Ok(Box::new(MaterializedStream::new(Vec::new()))),
             }
         }
     };
-    let window =
-        crate::engine::geo::Mbr::new(query_mbr[0], query_mbr[1], query_mbr[2], query_mbr[3]);
+    Ok(Box::new(spatial_cursor(
+        db, txn, table, index, window, filter, projection,
+    )?))
+}
+
+fn spatial_cursor(
+    db: &Arc<Database>,
+    txn: TxnView,
+    table: &PlanTable,
+    index: &IndexSchema,
+    window: crate::engine::geo::Mbr,
+    filter: &Option<Expr>,
+    projection: Option<Arc<Vec<usize>>>,
+) -> Result<SpatialScanStream, QueryError> {
     let storage_ids = run_plan_scan_with_partition_pruning(table, filter, || {
         Ok(db.scan_storage_ids(&table.schema))
     })?;
-    Ok(Box::new(SpatialScanStream {
+    Ok(SpatialScanStream {
         db: db.clone(),
         txn,
         table: table.clone(),
@@ -6427,8 +6511,11 @@ pub(super) fn open_spatial_scan(
         seen_charge: crate::engine::executor::mem_budget::ScopedCharge::new(0),
 
         eval_ctx: EvalQueryContext::default(),
-    }))
+    })
 }
+
+mod spatial_knn;
+pub(in crate::engine::executor::select) use spatial_knn::{nearest_candidates, ranked_rows};
 
 enum SpatialScanSource {
     Cursor(crate::storage::SpatialCursor, u64),

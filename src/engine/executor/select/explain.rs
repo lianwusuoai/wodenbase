@@ -4772,12 +4772,31 @@ fn format_plan_tree_nodes(
                 idx = index.name
             );
             let window = match query_probe {
+                planner::SpatialProbe::Radius { center, radius, .. } => format!(
+                    "distance radius {} around {}",
+                    explain_expr(radius),
+                    explain_expr(center)
+                ),
+                planner::SpatialProbe::Nearest {
+                    tie_key: _,
+                    center,
+                    k,
+                    offset,
+                    binding,
+                } => format!(
+                    "R-tree KNN around {} (k={})",
+                    explain_expr(center),
+                    binding.resolve_k_offset(*k, *offset).0
+                ),
                 planner::SpatialProbe::Constant { mbr: query_mbr, .. } => format!(
                     "({:.6} {:.6}, {:.6} {:.6})",
                     query_mbr[0], query_mbr[1], query_mbr[2], query_mbr[3]
                 ),
                 planner::SpatialProbe::Parameter { expr, .. } => {
                     format!("parameter {}", explain_expr(expr))
+                }
+                planner::SpatialProbe::OuterColumn { expr, .. } => {
+                    format!("outer column {}", explain_expr(expr))
                 }
             };
             let mut details = vec![("window", window)];
@@ -4918,7 +4937,12 @@ fn format_plan_tree_nodes(
             condition,
             ..
         } => {
-            let label = join_tree_label("Nested loop", *join_type);
+            let strategy = if super::plan::spatial_join_inputs(plan).is_some() {
+                "Spatial index nested loop"
+            } else {
+                "Nested loop"
+            };
+            let label = join_tree_label(strategy, *join_type);
             let mut out =
                 format!("{indent}{arrow}{label} (cost={cost:.2} rows={estimated_rows:.0})");
             if let Some(condition) = condition {
@@ -6508,6 +6532,7 @@ fn format_plan_json_node(
         planner::PhysicalPlan::SpatialScan {
             table,
             index,
+            query_probe,
             filter,
             access_rows,
             possible_keys,
@@ -6524,6 +6549,15 @@ fn format_plan_json_node(
                 "range",
             );
             out.push_str(&format!("{indent}  \"key\": \"{}\",\n", index.name));
+            if let planner::SpatialProbe::Radius { radius, .. } = query_probe {
+                json_string_field(out, &indent, "distance_radius", &explain_expr(radius));
+            }
+            if let planner::SpatialProbe::Nearest { center, .. } = query_probe {
+                json_string_field(out, &indent, "rtree_knn", &explain_expr(center));
+            }
+            if let planner::SpatialProbe::OuterColumn { expr, .. } = query_probe {
+                json_string_field(out, &indent, "outer_window", &explain_expr(expr));
+            }
             json_possible_keys(out, possible_keys, &indent);
             json_scan_estimates(out, &indent, table, filter, *access_rows, *estimated_rows);
             json_scan_footer(out, &indent, plan, filter.as_ref(), stats);

@@ -189,37 +189,40 @@ enum Prim {
     S(Coord, Coord),
 }
 
-fn collect_prims(geom: &Geom, out: &mut Vec<Prim>) {
+use std::ops::ControlFlow;
+
+/// Visit in boundary order. Polygon rings include their closing edge even
+/// when supplied without a repeated first coordinate.
+fn visit_prims<B>(geom: &Geom, emit: &mut impl FnMut(Prim) -> ControlFlow<B>) -> ControlFlow<B> {
     match geom {
-        Geom::Point(c) => out.push(Prim::P(*c)),
-        Geom::MultiPoint(ps) => ps.iter().for_each(|c| out.push(Prim::P(*c))),
-        Geom::LineString(cs) => push_line_prims(cs, out),
-        Geom::MultiLineString(ls) => ls.iter().for_each(|l| push_line_prims(l, out)),
-        Geom::Polygon(rings) => rings.iter().for_each(|r| push_ring_prims(r, out)),
+        Geom::Point(c) => emit(Prim::P(*c)),
+        Geom::MultiPoint(ps) => ps.iter().try_for_each(|c| emit(Prim::P(*c))),
+        Geom::LineString(cs) => visit_line(cs, false, emit),
+        Geom::MultiLineString(ls) => ls.iter().try_for_each(|l| visit_line(l, false, emit)),
+        Geom::Polygon(rings) => rings.iter().try_for_each(|r| visit_line(r, true, emit)),
         Geom::MultiPolygon(ps) => ps
             .iter()
-            .for_each(|p| p.iter().for_each(|r| push_ring_prims(r, out))),
-        Geom::GeometryCollection(gs) => gs.iter().for_each(|g| collect_prims(g, out)),
+            .flatten()
+            .try_for_each(|r| visit_line(r, true, emit)),
+        Geom::GeometryCollection(gs) => gs.iter().try_for_each(|g| visit_prims(g, emit)),
     }
 }
 
-fn push_line_prims(cs: &[Coord], out: &mut Vec<Prim>) {
-    match cs.len() {
-        0 => {}
-        1 => out.push(Prim::P(cs[0])),
-        _ => cs.windows(2).for_each(|w| out.push(Prim::S(w[0], w[1]))),
+fn visit_line<B>(
+    cs: &[Coord],
+    close: bool,
+    emit: &mut impl FnMut(Prim) -> ControlFlow<B>,
+) -> ControlFlow<B> {
+    if let [p] = cs {
+        return emit(Prim::P(*p));
     }
-}
-
-fn push_ring_prims(ring: &[Coord], out: &mut Vec<Prim>) {
-    let n = ring.len();
-    if n == 1 {
-        out.push(Prim::P(ring[0]));
-        return;
+    for w in cs.windows(2) {
+        emit(Prim::S(w[0], w[1]))?;
     }
-    for i in 0..n {
-        out.push(Prim::S(ring[i], ring[(i + 1) % n]));
+    if close && !cs.is_empty() {
+        emit(Prim::S(cs[cs.len() - 1], cs[0]))?;
     }
+    ControlFlow::Continue(())
 }
 
 fn point_seg_dist(p: Coord, a: Coord, b: Coord) -> f64 {
@@ -319,29 +322,53 @@ pub fn distance_checked<E>(
     b: &Geom,
     mut check: impl FnMut() -> Result<(), E>,
 ) -> Result<Option<f64>, E> {
-    let mut pa = Vec::new();
-    let mut pb = Vec::new();
-    collect_prims(a, &mut pa);
-    collect_prims(b, &mut pb);
-    if pa.is_empty() || pb.is_empty() {
-        return Ok(None);
-    }
+    // Stream the left operand and revisit only the right. A point on
+    // either side needs no primitive buffer, including for nested collections.
+    let (left, right) = if matches!(a, Geom::Point(_)) {
+        (b, a)
+    } else {
+        (a, b)
+    };
+    let mut buffer = Vec::new();
+    let point;
+    let primitives = if let Geom::Point(p) = right {
+        point = Prim::P(*p);
+        std::slice::from_ref(&point)
+    } else {
+        let _ = visit_prims(right, &mut |p| {
+            buffer.push(p);
+            ControlFlow::<()>::Continue(())
+        });
+        if buffer.is_empty() {
+            return Ok(None);
+        }
+        buffer.as_slice()
+    };
     let mut best = f64::INFINITY;
     let mut work = 0usize;
-    for x in &pa {
-        for y in &pb {
+    let result = visit_prims(left, &mut |x| {
+        for y in primitives {
             if work % 4096 == 0 {
-                check()?;
+                if let Err(error) = check() {
+                    return ControlFlow::Break(Err(error));
+                }
             }
             work += 1;
-            let d = prim_dist(x, y);
+            let d = prim_dist(&x, y);
             if d < best {
                 best = d;
             }
             if best == 0.0 {
-                return Ok(Some(0.0));
+                return ControlFlow::Break(Ok(Some(0.0)));
             }
         }
+        ControlFlow::Continue(())
+    });
+    if let ControlFlow::Break(result) = result {
+        return result;
+    }
+    if work == 0 {
+        return Ok(None);
     }
     // Full containment (one inside the other's interior, boundaries disjoint).
     // Every disconnected component can lie inside an areal component.

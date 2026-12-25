@@ -1407,3 +1407,177 @@ pub(super) fn try_execute_nested_loop_join_block(
     record_nlj_block_execution(total_eval, total_kept);
     Ok(Some(out))
 }
+
+/// The R-tree can be on either SQL side. Never swap the output schema,
+/// including when a small right input drives a lookup on the left.
+#[derive(Clone, Copy)]
+pub(in crate::engine::executor::select) struct SpatialJoinInputs<'a> {
+    pub outer: &'a PhysicalPlan,
+    pub inner: &'a PhysicalPlan,
+    pub inner_left: bool,
+    pub preserve_outer: bool,
+    pub condition: &'a Expr,
+}
+
+pub(in crate::engine::executor::select) fn spatial_join_inputs(
+    plan: &PhysicalPlan,
+) -> Option<SpatialJoinInputs<'_>> {
+    let PhysicalPlan::NestedLoopJoin {
+        left,
+        right,
+        join_type,
+        condition: Some(condition),
+        ..
+    } = plan
+    else {
+        return None;
+    };
+    let inner_left = planner::is_dependent_spatial_scan(left);
+    let (inner, outer) = if inner_left {
+        (left, right)
+    } else {
+        (right, left)
+    };
+    if !planner::is_dependent_spatial_scan(inner) {
+        return None;
+    }
+    Some(SpatialJoinInputs {
+        outer,
+        inner,
+        inner_left,
+        condition,
+        preserve_outer: matches!(
+            join_type,
+            crate::parser::JoinType::Left | crate::parser::JoinType::Right
+        ),
+    })
+}
+
+pub(super) fn open_spatial_join(
+    db: &Arc<Database>,
+    txn: TxnView,
+    plan: &PhysicalPlan,
+) -> Result<Box<dyn PlanStream>, QueryError> {
+    let inputs = spatial_join_inputs(plan).expect("checked spatial join");
+    let outer = execute_plan_stream(db, txn, inputs.outer)?;
+    Ok(inputs.bind(db, txn, outer))
+}
+
+impl SpatialJoinInputs<'_> {
+    pub(in crate::engine::executor::select) fn bind<'a>(
+        self,
+        db: &Arc<Database>,
+        txn: TxnView,
+        outer: Box<dyn PlanStream + 'a>,
+    ) -> Box<dyn PlanStream + 'a> {
+        record_inlj_per_row_execution();
+        let inner = Box::new(self.inner.clone());
+        super::super::analyze_stats::bind_plan_clone(&inner, self.inner);
+        Box::new(SpatialJoinStream {
+            db: db.clone(),
+            txn,
+            outer,
+            inner,
+            inner_left: self.inner_left,
+            preserve_outer: self.preserve_outer,
+            condition: self.condition.clone(),
+            compiled: None,
+            lookup: new_join_lookup(),
+            eval_ctx: EvalQueryContext::default(),
+            current: None,
+        })
+    }
+}
+
+struct SpatialJoinStream<'a> {
+    db: Arc<Database>,
+    txn: TxnView,
+    outer: Box<dyn PlanStream + 'a>,
+    inner: Box<PhysicalPlan>,
+    inner_left: bool,
+    preserve_outer: bool,
+    condition: Expr,
+    compiled: Option<CompiledPlanPredicate>,
+    lookup: Arc<RowSchema>,
+    eval_ctx: EvalQueryContext,
+    current: Option<(PlanRow, Box<dyn PlanStream>, bool)>,
+}
+
+impl PlanStream for SpatialJoinStream<'_> {
+    fn next(&mut self) -> Result<Option<PlanRow>, QueryError> {
+        loop {
+            crate::engine::cancel::check_cancelled()?;
+            if let Some((outer, candidates, matched)) = &mut self.current {
+                while let Some(inner) = candidates.next()? {
+                    let row = if self.inner_left {
+                        join_rows(&inner, outer, &self.lookup)
+                    } else {
+                        join_rows_with_owned_right(outer, inner, &self.lookup)
+                    };
+                    let compiled = self.compiled.get_or_insert_with(|| {
+                        CompiledPlanPredicate::compile_once(&self.condition, &row)
+                    });
+                    if compiled.eval_bool_with_db(&self.db, self.txn, &row, &mut self.eval_ctx)? {
+                        *matched = true;
+                        return Ok(Some(row));
+                    }
+                }
+                let unmatched = self.preserve_outer && !*matched;
+                let (outer, _, _) = self.current.take().unwrap();
+                if unmatched {
+                    return Ok(Some(if self.inner_left {
+                        null_extend_left(&outer, &self.inner)
+                    } else {
+                        null_extend_right(&outer, &self.inner)
+                    }));
+                }
+            }
+            let Some(outer) = self.outer.next()? else {
+                return Ok(None);
+            };
+            let PhysicalPlan::SpatialScan {
+                table,
+                index,
+                query_probe,
+                filter,
+                projected_columns,
+                ..
+            } = self.inner.as_ref()
+            else {
+                unreachable!("dependent spatial scan")
+            };
+            let analysis = super::super::analyze_stats::plan_key(&self.inner).map(|key| {
+                (
+                    std::time::Instant::now(),
+                    super::super::analyze_stats::recorded_loops_key(key),
+                )
+            });
+            crate::engine::perf_events::record_work(
+                crate::engine::perf_events::WorkField::SelectRangeCheck,
+                1,
+            );
+            let mut candidates = open_spatial_scan(
+                &self.db,
+                self.txn,
+                table,
+                index,
+                query_probe,
+                filter,
+                projected_columns.clone(),
+                Some(&outer),
+            )?;
+            if let Some((started, loops)) = analysis {
+                candidates = Box::new(AnalyzedPlanStream::new(
+                    &self.inner,
+                    started,
+                    Arc::default(),
+                    loops,
+                    None,
+                    None,
+                    candidates,
+                ));
+            }
+            self.current = Some((outer, candidates, false));
+        }
+    }
+}

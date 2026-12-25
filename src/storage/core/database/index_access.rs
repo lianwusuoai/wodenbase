@@ -352,6 +352,18 @@ impl Database {
         })
     }
 
+    pub(crate) fn spatial_knn_cursor(
+        &self,
+        table: &TableSchema,
+        index: &IndexSchema,
+        point: wodenbase_geo::Coord,
+        may_have_empty: bool,
+        txn: TxnView,
+    ) -> Result<spatial_index::SpatialKnnCursor, QueryError> {
+        let cursor = self.spatial_scan_cursor(table, index, crate::engine::geo::Mbr::of_coord(point), txn)?;
+        Ok(spatial_index::SpatialKnnCursor::new(cursor, point, may_have_empty))
+    }
+
     /// Estimate spatial selectivity from persisted R-tree pages.
     pub(crate) fn spatial_estimate_fraction(
         &self,

@@ -608,6 +608,31 @@ pub(in crate::engine::executor::select) fn try_mixed_index_topk(
     Ok(Some(rows))
 }
 
+fn try_ranked_spatial_rows(
+    db: &Arc<Database>,
+    txn: TxnView,
+    input: &PhysicalPlan,
+    order_by: &[OrderBy],
+    k: usize,
+    offset: usize,
+) -> Result<Option<Vec<PlanRow>>, QueryError> {
+    use crate::engine::executor::memory_footprint::AllocatedBytes;
+    let Some(winners) = ranked_rows(db, txn, input, order_by, k)? else {
+        return Ok(None);
+    };
+    let mut charge = crate::engine::executor::mem_budget::ScopedCharge::new(0);
+    let table = winners.table;
+    let columns = winners.columns.clone();
+    let mut rows = Vec::with_capacity(winners.len().saturating_sub(offset));
+    for values in winners.skip(offset) {
+        let row = projected_values_to_plan_row(table, &columns, values)?;
+        charge.add(row.allocated_bytes())?;
+        rows.push(row);
+    }
+    commit_transient_materialization_charge(charge);
+    Ok(Some(rows))
+}
+
 /// Phase B: bounded-memory ORDER BY + LIMIT operator. Maintains a
 /// max-heap of size at most `k` so peak memory is O(k) rather than
 /// O(input_row_count). The result is sorted ascending per `order_by`.
@@ -630,6 +655,9 @@ pub(in crate::engine::executor::select) fn execute_topk(
         return Ok(Vec::new());
     }
 
+    if let Some(rows) = try_ranked_spatial_rows(db, txn, input, order_by, k, 0)? {
+        return Ok(rows);
+    }
     if let Some(rows) = try_mixed_index_topk(db, txn, input, order_by, k)? {
         return Ok(rows);
     }
@@ -1338,6 +1366,9 @@ pub(in crate::engine::executor::select) fn execute_topwindow(
     }
 
     if let Some(k) = limit.checked_add(offset).filter(|_| limit > 0) {
+        if let Some(rows) = try_ranked_spatial_rows(db, txn, input, order_by, k, offset)? {
+            return Ok(rows);
+        }
         if fulltext_stream::Rank::for_order(input, order_by, k).is_some() {
             let winners = execute_topk(db, txn, input, order_by, k)?;
             return Ok(winners.into_iter().skip(offset).take(limit).collect());
