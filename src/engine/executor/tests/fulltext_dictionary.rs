@@ -515,3 +515,135 @@ fn jieba_dictionary_parallel_queries_keep_versions_isolated() {
         }
     });
 }
+
+// More than two baseline transactions within a single overflow document.
+// Distinct row ids or page counts alone cannot bound the number of locks.
+fn setup_large_vocabulary(e: &StorageQueryEngine) {
+    setup(e, "");
+    let words = (0..4500)
+        .map(|i| format!("r{i:07}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    e.execute(&format!(
+        "INSERT INTO t(id,body) VALUES(5,'{words} r0000000')"
+    ))
+    .unwrap();
+}
+
+#[test]
+fn jieba_dictionary_baseline_cancel_with_committed_and_pending_batches() {
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let e = Arc::new(open_strict_test_engine(dir.path()));
+    setup_large_vocabulary(&e);
+    let original = version(&e);
+    let hook = e.database().install_fulltext_copy_statistics_test_hook();
+    let worker = e.clone();
+    let ddl = std::thread::spawn(move || {
+        let mut session = SessionContext::default();
+        session.connection_id = 53410;
+        worker.execute_with_session(&mut session, REBUILD)
+    });
+    let reached = hook.wait_until_reached(Duration::from_secs(30));
+    let mut writer = SessionContext::default();
+    writer.connection_id = 53411;
+    writer.sysvars.lock_wait_timeout = Some(0);
+    let write = e.execute_with_session(
+        &mut writer,
+        "INSERT INTO t(id,body) VALUES(6,'电机过热 r0000000 r0004499')",
+    );
+    let during = version(&e);
+    let cancelled = e
+        .database()
+        .alter_copy_job_snapshots()
+        .into_iter()
+        .find(|job| job.table == "t" && job.state == "INDEX_BUILD")
+        .map(|job| e.database().cancel_ddl_job(job.job_id));
+    hook.release();
+    let result = ddl.join().unwrap();
+    assert!(reached, "{result:?}");
+    write.unwrap();
+    assert_eq!(during, original);
+    cancelled.unwrap().unwrap();
+    assert_eq!(result.unwrap_err().code(), 1317);
+    assert_eq!(version(&e), original);
+    assert_eq!(ids(&e, "t", "电机过热"), ["1", "2", "3", "4", "6"]);
+    oracle(&e);
+    e.shutdown().unwrap();
+    drop(e);
+    let e = open_strict_test_engine(dir.path());
+    assert_eq!(version(&e), original);
+    e.execute(REBUILD).unwrap();
+    assert_ne!(version(&e), original);
+    assert_eq!(ids(&e, "t", "电机过热"), ["1", "6"]);
+    assert_eq!(ids(&e, "t", "r0004499"), ["5", "6"]);
+    oracle(&e);
+}
+
+#[test]
+fn jieba_dictionary_baseline_mvcc_fallback_spans_batches() {
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let e = Arc::new(open_strict_test_engine(dir.path()));
+    setup_large_vocabulary(&e);
+    let hook = e.database().install_ddl_backfill_test_hook();
+    let worker = e.clone();
+    let ddl = std::thread::spawn(move || {
+        let mut session = SessionContext::default();
+        session.connection_id = 53412;
+        worker.execute_with_session(&mut session, REBUILD)
+    });
+    let reached = hook.wait_until_reached(Duration::from_secs(30));
+    // Force the stats scan to follow undo on the same page as the LOB.
+    let update = e.execute("UPDATE t SET body='电机过热 r0000000 r0004499' WHERE id=2");
+    hook.release();
+    let result = ddl.join().unwrap();
+    assert!(reached, "{result:?}");
+    update.unwrap();
+    result.unwrap();
+    assert_eq!(ids(&e, "t", "r0000000"), ["2", "5"]);
+    assert_eq!(ids(&e, "t", "电机过热"), ["1", "2"]);
+    oracle(&e);
+}
+
+#[test]
+fn jieba_dictionary_baseline_crash_child() {
+    let Some(dir) = std::env::var_os("WB_TEST_JIEBA_BATCH_DIR") else {
+        return;
+    };
+    let e = open_strict_test_engine(std::path::Path::new(&dir));
+    setup_large_vocabulary(&e);
+    e.checkpoint().unwrap();
+    e.execute(REBUILD).unwrap();
+    panic!("expected an intermediate baseline commit");
+}
+
+#[test]
+fn jieba_dictionary_baseline_crash_after_first_commit_then_retry() {
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "engine::executor::tests::fulltext_dictionary::jieba_dictionary_baseline_crash_child",
+            "--nocapture",
+        ])
+        .env("WB_TEST_JIEBA_BATCH_DIR", dir.path())
+        .env("WB_FT_TEST_CRASH_AFTER_BASELINE_BATCH", "1")
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(88),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let e = open_strict_test_engine(dir.path());
+    assert_eq!(ids(&e, "t", "电机过热"), ["1", "2", "3", "4"]);
+    oracle(&e);
+    e.execute(REBUILD).unwrap();
+    assert_eq!(ids(&e, "t", "电机过热"), ["1"]);
+    oracle(&e);
+    e.shutdown().unwrap();
+    drop(e);
+    let e = open_strict_test_engine(dir.path());
+    assert_eq!(ids(&e, "t", "r0004499"), ["5"]);
+    oracle(&e);
+}

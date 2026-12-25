@@ -4,6 +4,127 @@
 // may debit a different shard from its insert, while snapshot sums stay exact.
 const FULLTEXT_COUNTER_SHARDS: u64 = 64;
 
+// PostingBuilder flushes at most this many counter rows at a time. This is
+// distinct from the number of reservations retained until transaction end.
+const FULLTEXT_COUNTER_GROUP: usize = 256;
+const FULLTEXT_BASELINE_RESERVATIONS: usize = 2048;
+type FulltextDeltas = std::collections::BTreeMap<String, (i64, i64)>;
+
+/// Only for a new *private* online corpus, never for user DML or COPY.
+/// Each counter insert reserves a unique key. A transaction spanning the
+/// entire vocabulary would release all of them under one LockManager write
+/// guard, blocking unrelated inserts. Bound that work by keys, not pages:
+/// even a single overflow document may generate millions of distinct terms.
+///
+/// The source snapshot remains pinned by build_indexes_online. The reserved
+/// shard is disjoint from concurrent DML. Until catalog publication no public
+/// index can address this family. Cancellation/crash removes the Building
+/// definition and retires its private corpus, including committed batches.
+struct OnlineFulltextBaseline<'a> {
+    db: &'a Database,
+    writer: Option<RollbackTxnGuard<'a, true>>,
+    reservations: usize,
+}
+
+impl<'a> OnlineFulltextBaseline<'a> {
+    fn new(db: &'a Database) -> Self {
+        Self {
+            db,
+            writer: None,
+            reservations: 0,
+        }
+    }
+
+    fn apply(&mut self, prefix: &[Value], deltas: FulltextDeltas) -> Result<(), QueryError> {
+        if deltas.is_empty() {
+            return Ok(());
+        }
+        // The RMW also reserves the shard header, even for a term-only group.
+        debug_assert!(deltas.len() <= FULLTEXT_COUNTER_GROUP);
+        let cost = 1 + deltas.len();
+        if self.reservations + cost > FULLTEXT_BASELINE_RESERVATIONS {
+            self.commit()?;
+            #[cfg(test)]
+            if std::env::var_os("WB_FT_TEST_CRASH_AFTER_BASELINE_BATCH").is_some() {
+                std::process::exit(88);
+            }
+        }
+        crate::engine::cancel::check_cancelled()?;
+        let txn_id = match &self.writer {
+            Some(guard) => guard.txn_id,
+            None => {
+                let txn_id = self.db.begin_txn()?.txn_id;
+                self.writer = Some(RollbackTxnGuard::<true> {
+                    db: self.db,
+                    txn_id,
+                });
+                txn_id
+            }
+        };
+        self.db
+            .apply_fulltext_counter_deltas(txn_id, prefix, deltas, FULLTEXT_COUNTER_SHARDS)?;
+        self.reservations += cost;
+        Ok(())
+    }
+
+    // An invisible version forces the heap scan to fall back to MVCC rows.
+    // Split within a document too. Each term appears once per document.
+    fn apply_rows(
+        &mut self,
+        table: &TableSchema,
+        index: &IndexSchema,
+        prefix: &[Value],
+        rows: &[StoredRow],
+    ) -> Result<(), QueryError> {
+        use crate::engine::executor::mem_budget::ScopedCharge;
+        let mut deltas = FulltextDeltas::new();
+        let mut charge = ScopedCharge::new(0);
+        for row in rows {
+            let (length, terms) = fulltext_document_statistics(table, index, &row.values)?;
+            // The empty term holds the document count and total length.
+            for term in std::iter::once(String::new()).chain(terms) {
+                if !term.is_empty() && !deltas.contains_key(&term) {
+                    charge.add_non_spillable(112usize.saturating_add(term.len()))?;
+                }
+                let header = term.is_empty();
+                let delta = deltas.entry(term).or_default();
+                delta.0 = delta
+                    .0
+                    .checked_add(1)
+                    .ok_or_else(|| fulltext_statistics_error("baseline count overflow"))?;
+                if header {
+                    delta.1 = delta
+                        .1
+                        .checked_add(length)
+                        .ok_or_else(|| fulltext_statistics_error("baseline length overflow"))?;
+                }
+                if deltas.len() >= FULLTEXT_COUNTER_GROUP {
+                    self.apply(prefix, std::mem::take(&mut deltas))?;
+                    charge = ScopedCharge::new(0);
+                }
+            }
+        }
+        self.apply(prefix, deltas)
+    }
+
+    fn commit(&mut self) -> Result<(), QueryError> {
+        if let Some(guard) = self.writer.take() {
+            crate::engine::cancel::check_cancelled()?;
+            #[cfg(test)]
+            {
+                // In legacy mode row locks share the unique-key lock log.
+                let limit = FULLTEXT_BASELINE_RESERVATIONS
+                    * if row_lock_sharding_enabled() { 1 } else { 2 };
+                let locks = self.db.lock_log_presence.len(guard.txn_id);
+                assert!(locks <= limit, "online baseline held {locks} locks");
+            }
+            self.db.commit_txn(guard.txn_id)?;
+            self.reservations = 0;
+        }
+        Ok(())
+    }
+}
+
 fn fulltext_counter_write_latches() -> &'static [parking_lot::Mutex<()>; 64] {
     static LATCHES: std::sync::OnceLock<[parking_lot::Mutex<()>; 64]> = std::sync::OnceLock::new();
     LATCHES.get_or_init(|| std::array::from_fn(|_| parking_lot::Mutex::new(())))
@@ -854,82 +975,42 @@ impl Database {
         if indexes.is_empty() {
             return Ok(());
         }
-        let txn = self.begin_txn()?;
-        let result = (|| {
-            for storage_id in prepared.storage_ids() {
-                let pages = self.with_heap_read(storage_id, |heap| heap.page_count())?;
-                for lo in (0..pages).step_by(16) {
-                    crate::engine::cancel::check_cancelled()?;
-                    let hi = (lo + 16).min(pages);
-                    let mut rows = None;
-                    for index in &indexes {
-                        let prefix = self.fulltext_counter_prefix(prepared, index, storage_id)?;
-                        if self.stream_fulltext_statistics_range(
-                            prepared, index, storage_id, snapshot, txn.txn_id,
-                            FULLTEXT_COUNTER_SHARDS, &prefix, lo, hi,
-                        )? {
-                            #[cfg(test)]
-                            if let Some(hook) = self.fulltext_copy_statistics_test_hook.lock().unwrap().take() {
-                                hook.pause();
-                            }
-                            continue;
-                        }
+        let mut baseline = OnlineFulltextBaseline::new(self);
+        for storage_id in prepared.storage_ids() {
+            let pages = self.with_heap_read(storage_id, |heap| heap.page_count())?;
+            for lo in (0..pages).step_by(16) {
+                crate::engine::cancel::check_cancelled()?;
+                let hi = (lo + 16).min(pages);
+                let mut rows = None;
+                for index in &indexes {
+                    let prefix = self.fulltext_counter_prefix(prepared, index, storage_id)?;
+                    if !self.stream_fulltext_statistics_range(
+                        prepared, index, storage_id, snapshot, lo, hi,
+                        |deltas| baseline.apply(&prefix, deltas),
+                    )? {
                         if rows.is_none() {
                             rows = Some(self.scan_rows_storage_range(prepared, storage_id, snapshot, lo, hi)?);
                         }
-                        let rows = rows.as_ref().expect("fallback rows loaded");
-                        let mut deltas = std::collections::BTreeMap::<String, (i64, i64)>::new();
-                        let mut charge = crate::engine::executor::mem_budget::ScopedCharge::new(0);
-                        for row in rows {
-                            let (length, terms) =
-                                fulltext_document_statistics(prepared, index, &row.values)?;
-                            let header = deltas.entry(String::new()).or_default();
-                            header.0 = header.0.checked_add(1).ok_or_else(|| {
-                                fulltext_statistics_error("baseline count overflow")
-                            })?;
-                            header.1 = header.1.checked_add(length).ok_or_else(|| {
-                                fulltext_statistics_error("baseline length overflow")
-                            })?;
-                            for term in terms {
-                                if !deltas.contains_key(&term) {
-                                    charge
-                                        .add_non_spillable(112usize.saturating_add(term.len()))?;
-                                }
-                                let count = &mut deltas.entry(term).or_default().0;
-                                *count = count.checked_add(1).ok_or_else(|| {
-                                    fulltext_statistics_error("baseline frequency overflow")
-                                })?;
-                            }
-                        }
-                        self.apply_fulltext_counter_deltas(
-                            txn.txn_id,
-                            &prefix,
-                            deltas,
-                            FULLTEXT_COUNTER_SHARDS,
-                        )?;
-                        #[cfg(test)]
-                        if let Some(hook) = self
-                            .fulltext_copy_statistics_test_hook
-                            .lock()
-                            .unwrap()
-                            .take()
-                        {
-                            hook.pause();
-                        }
+                        baseline.apply_rows(prepared, index, &prefix, rows.as_ref().unwrap())?;
+                    }
+                    #[cfg(test)]
+                    if let Some(hook) = self
+                        .fulltext_copy_statistics_test_hook
+                        .lock()
+                        .unwrap()
+                        .take()
+                    {
+                        hook.pause();
                     }
                 }
             }
-            self.commit_txn(txn.txn_id)?;
-            #[cfg(test)]
-            if std::env::var_os("WB_FT_STATISTICS_TEST_CRASH_AFTER_BUILD").is_some() {
-                std::process::exit(87);
-            }
-            Ok(())
-        })();
-        if result.is_err() {
-            let _ = self.rollback_txn(txn.txn_id);
         }
-        result
+        baseline.commit()?;
+        #[cfg(test)]
+        if std::env::var_os("WB_FT_STATISTICS_TEST_CRASH_AFTER_BUILD").is_some() {
+            std::process::exit(87);
+        }
+        Ok(())
     }
 
     // Offline FULLTEXT DDL holds the source write barrier. Initialize once
@@ -995,8 +1076,10 @@ impl Database {
                 for lo in (0..pages).step_by(16) {
                     let hi = (lo + 16).min(pages);
                     if self.stream_fulltext_statistics_range(
-                        table, index, storage_id, build_view, txn.txn_id,
-                        txn.txn_id % FULLTEXT_COUNTER_SHARDS, &prefix, lo, hi,
+                        table, index, storage_id, build_view, lo, hi,
+                        |deltas| self.apply_fulltext_counter_deltas(
+                            txn.txn_id, &prefix, deltas, txn.txn_id % FULLTEXT_COUNTER_SHARDS,
+                        ),
                     )? {
                         continue;
                     }
@@ -1037,11 +1120,9 @@ impl Database {
         index: &IndexSchema,
         storage_id: u64,
         txn: TxnView,
-        writer: u64,
-        shard: u64,
-        prefix: &[Value],
         lo: u64,
         hi: u64,
+        mut emit: impl FnMut(FulltextDeltas) -> Result<(), QueryError>,
     ) -> Result<bool, QueryError> {
         let columns = index
             .columns
@@ -1112,17 +1193,12 @@ impl Database {
             let frequency = i64::try_from(frequency)
                 .map_err(|_| fulltext_statistics_error("baseline frequency overflow"))?;
             deltas.insert(term.into_owned(), (frequency, 0));
-            if deltas.len() >= 256 {
-                self.apply_fulltext_counter_deltas(
-                    writer,
-                    prefix,
-                    std::mem::take(&mut deltas),
-                    shard,
-                )?;
+            if deltas.len() >= FULLTEXT_COUNTER_GROUP {
+                emit(std::mem::take(&mut deltas))?;
             }
             Ok(())
         })?;
-        self.apply_fulltext_counter_deltas(writer, prefix, deltas, shard)?;
+        emit(deltas)?;
         Ok(true)
     }
 }
