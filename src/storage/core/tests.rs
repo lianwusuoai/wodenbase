@@ -26873,13 +26873,18 @@ fn fulltext_recovery_rejects_unsupported_index_versions_before_file_create() {
     use crate::engine::StorageQueryEngine;
     let (base, relative) = fulltext_file_create_crash_image(true);
     // A complete meta page must be checked even when the root never reached disk.
-    for (pages, unsupported_page) in [(1, 0), (2, 0), (2, 1)] {
+    for (pages, unsupported_page, stale_lsn) in
+        [(1, 0, false), (2, 0, false), (2, 1, false), (1, 0, true)]
+    {
         let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
         crate::util::file::copy_fixture_tree(base.path(), dir.path()).unwrap();
         let path = dir.path().join(&relative);
         let mut bytes = fs::read(&path).unwrap();
         bytes.truncate(pages * PAGE_SIZE);
         let page = &mut bytes[unsupported_page * PAGE_SIZE..][..PAGE_SIZE];
+        if stale_lsn {
+            set_page_lsn(page, 0);
+        }
         if unsupported_page == 0 {
             write_u32(page, 20, INDEX_VERSION + 1);
         } else {

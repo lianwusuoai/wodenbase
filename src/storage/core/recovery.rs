@@ -1762,6 +1762,18 @@ fn existing_file_generation_covers_lsn_for_create(
     file.read_exact(&mut page).map_err(io_err)?;
     let lsn = page_lsn(&page);
     if is_btree_index {
+        // A newer FileCreate supersedes an obsolete v9 generation. Recognize
+        // only its known header and verify its checksum before trusting the LSN.
+        // Never open its pages or infer compatibility from version ordering.
+        if lsn < record_lsn
+            && read_u32(&page, 0) == INDEX_META_MAGIC
+            && read_u16(&page, 4) == 6
+            && read_u32(&page, 20) == 9
+            && read_u32(&page, 24) == PAGE_SIZE as u32
+            && recovery_page_valid(&page)
+        {
+            return Ok(false);
+        }
         // Decode every complete meta page before deciding a short file is torn.
         // An unsupported format or unavailable device must never authorize a write.
         let meta = match decode_index_meta(&page) {
