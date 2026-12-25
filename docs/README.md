@@ -126,6 +126,7 @@ For the current release, start with the [1.1.5 release notes](release-notes-1.1.
 
 | Release | Highlights |
 | --- | --- |
+| [wodenbase 1.1.4](release-notes-1.1.4.md) | SQL diagnostics, JSON_TABLE, join and vector search optimizations, time travel and upgrade checks |
 | [wodenbase 1.1.3](release-notes-1.1.3.md) | Query optimization, SQL fixes, retrieval quality, online COPY, security and recovery |
 | [wodenbase 1.1.2](release-notes-1.1.2.md) | Analytical SQL, MyISAM imports, SQL memory limits, online COPY and Windows services |
 | [wodenbase 1.1.1](release-notes-1.1.1.md) | MySQL compatibility, monitoring, DDL, replica retries and backup recovery |
