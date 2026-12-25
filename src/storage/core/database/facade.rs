@@ -374,7 +374,7 @@ impl Database {
         // Drain each file normally, then finish its device barrier before
         // exposing the database. Existing directories retain normal recovery.
         #[cfg(test)]
-        let fixture_sync = if seeded_test_directory && config.durability == DurabilityMode::Strict {
+        let fixture_sync = if seeded_test_directory && config.durability != DurabilityMode::Memory {
             Some(crate::platform::fs::FixtureSyncBatch::new(&data_dir).map_err(io_err)?)
         } else {
             None

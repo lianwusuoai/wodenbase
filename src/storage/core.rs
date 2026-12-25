@@ -5004,6 +5004,10 @@ impl Drop for Database {
         // contract. Flushing here can persist pages from active
         // transactions without a matching durable checkpoint.
         self.buffer_pool.shutdown_flusher();
+        #[cfg(all(test, target_os = "macos"))]
+        if self.config.durability == DurabilityMode::Strict {
+            flush_closing_fixture_indexes(self.index_cache.get_mut());
+        }
         crate::storage::temp_quota::clear_database(&self.data_dir);
     }
 }

@@ -10224,14 +10224,27 @@ impl IndexFile {
     }
 
     fn flush(&self) -> Result<(), QueryError> {
-        self.flush_with_sync(true)
+        self.flush_with_sync(
+            true,
+            #[cfg(all(test, target_os = "macos"))]
+            None,
+        )
     }
 
     fn flush_without_sync(&self) -> Result<(), QueryError> {
-        self.flush_with_sync(false)
+        self.flush_with_sync(
+            false,
+            #[cfg(all(test, target_os = "macos"))]
+            None,
+        )
     }
 
-    fn flush_with_sync(&self, sync: bool) -> Result<(), QueryError> {
+    fn flush_with_sync(
+        &self,
+        sync: bool,
+        #[cfg(all(test, target_os = "macos"))]
+        closing: Option<&mut crate::platform::fs::DeviceSyncBatch>,
+    ) -> Result<(), QueryError> {
         if let Some(spatial) = &self.spatial {
             return if sync {
                 spatial.flush()
@@ -10281,10 +10294,12 @@ impl IndexFile {
             .map_err(io_err)?;
         file.flush().map_err(io_err)?;
         if sync {
-            self.buffer_pool.sync_cached_and_direct_file(
+            self.buffer_pool.sync_cached_and_direct_file_inner(
                 &self.file_key,
                 file,
                 self.durability == DurabilityMode::Strict,
+                #[cfg(all(test, target_os = "macos"))]
+                closing,
             )?;
         }
         self.dirty_meta.store(false, Ordering::Release);
@@ -12836,6 +12851,37 @@ fn btree_two_leaf_in_place_enabled() -> bool {
             .map(|value| !matches!(value.trim(), "0" | "off" | "false" | "no"))
             .unwrap_or(true)
     })
+}
+
+// Only batch the dirty indexes whose last handle is being dropped. Do not
+// flush extra pages, checkpoint the database, or change WAL barriers. Every
+// file is drained as in IndexFile::drop, and the device barrier completes
+// before the fixture releases its directory lock.
+#[cfg(all(test, target_os = "macos"))]
+fn flush_closing_fixture_indexes(cache: &mut IndexCacheMap) {
+    let mut closing = crate::platform::fs::DeviceSyncBatch::new();
+    for (_, handle) in cache.drain() {
+        let Ok(lock) = Arc::try_unwrap(handle) else {
+            continue;
+        };
+        let mut index = lock.into_inner();
+        if index.flush_on_drop {
+            index.flush_on_drop = false;
+            if let Err(err) = index.flush_with_sync(true, Some(&mut closing)) {
+                eprintln!(
+                    "index flush failed for {}: {}",
+                    index.path.display(),
+                    err.message()
+                );
+            }
+        }
+    }
+    if let Err(err) = closing.finish() {
+        if !std::thread::panicking() {
+            panic!("sync closing fixture indexes: {err}");
+        }
+        eprintln!("sync closing fixture indexes: {err}");
+    }
 }
 
 impl Drop for IndexFile {

@@ -4,12 +4,14 @@ use super::*;
 use std::path::Path;
 
 fn fixture(engine: &StorageQueryEngine) {
+    let setup = crate::platform::fs::FixtureSyncBatch::new(engine.database().data_dir()).unwrap();
     engine.execute("CREATE TABLE t(id INT PRIMARY KEY,n INT UNIQUE,b LONGTEXT,v VECTOR(2) NOT NULL,INDEX ix(v) USING HNSW)").unwrap();
     engine
         .execute(
             "INSERT INTO t VALUES(1,10,'base','[1,1]'),(2,20,'base','[2,2]'),(3,30,'base','[3,3]')",
         )
         .unwrap();
+    setup.finish().unwrap();
 }
 #[track_caller]
 fn check(engine: &StorageQueryEngine) {

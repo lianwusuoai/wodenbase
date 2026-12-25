@@ -1,9 +1,11 @@
 use super::*;
+use crate::platform::fs::FixtureSyncBatch;
 
 fn fixture() -> (tempfile::TempDir, Arc<StorageQueryEngine>) {
     std::fs::create_dir_all("/tmp/mydb").unwrap();
     let dir = tempfile::tempdir_in("/tmp/mydb").unwrap();
     let engine = Arc::new(open_strict_test_engine(dir.path()));
+    let setup = FixtureSyncBatch::new(engine.database().data_dir()).unwrap();
     let def = "(id INT PRIMARY KEY,v LONGTEXT,g GEOMETRY NOT NULL,SPATIAL sp(g),INDEX vi(v(8)))";
     engine.execute(&format!("CREATE TABLE t{def} PARTITION BY RANGE(id)(PARTITION p0 VALUES LESS THAN(10),PARTITION p1 VALUES LESS THAN MAXVALUE)")).unwrap();
     engine.execute(&format!("CREATE TABLE o{def}")).unwrap();
@@ -13,6 +15,7 @@ fn fixture() -> (tempfile::TempDir, Arc<StorageQueryEngine>) {
     engine
         .execute("INSERT INTO o VALUES(3,'incoming',POINT(3,3)),(4,'deleted',POINT(4,4))")
         .unwrap();
+    setup.finish().unwrap();
     (dir, engine)
 }
 fn rows(e: &StorageQueryEngine, sql: &str) -> Vec<Vec<Value>> {
@@ -419,6 +422,7 @@ fn exchange_publication_process_child() {
         return;
     };
     let e = open_strict_test_engine(std::path::Path::new(&path));
+    let setup = FixtureSyncBatch::new(e.database().data_dir()).unwrap();
     let def = "(id INT PRIMARY KEY,v LONGTEXT,g GEOMETRY NOT NULL,SPATIAL sp(g),INDEX vi(v(8)))";
     e.execute(&format!("CREATE TABLE t{def} PARTITION BY RANGE(id)(PARTITION p0 VALUES LESS THAN(10),PARTITION p1 VALUES LESS THAN MAXVALUE)")).unwrap();
     e.execute(&format!("CREATE TABLE o{def}")).unwrap();
@@ -427,6 +431,7 @@ fn exchange_publication_process_child() {
     e.execute("INSERT INTO o VALUES(3,REPEAT('b',24000),POINT(3,3))")
         .unwrap();
     e.execute("ANALYZE TABLE t,o").unwrap();
+    setup.finish().unwrap();
     let result = e.execute("ALTER TABLE t EXCHANGE PARTITION p0 WITH TABLE o,LOCK=NONE");
     assert!(
         std::env::var("WB_EXCHANGE_FAIL_STAGE").is_ok(),
@@ -445,7 +450,7 @@ fn exchange_recovers_all_publication_failures_and_abrupt_exits() {
     for crash in [false, true] {
         for phase in 1..=3 {
             let dir = tempfile::tempdir_in("/tmp/mydb").unwrap();
-            let log = std::fs::File::create(dir.path().join("child.log")).unwrap();
+            let (log, log_path) = crash_child_log();
             let status = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact","engine::executor::tests::ddl_exchange_online::exchange_publication_process_child","--nocapture"])
                 .env("WB_EXCHANGE_CHILD_DIR",dir.path())
@@ -455,7 +460,7 @@ fn exchange_recovers_all_publication_failures_and_abrupt_exits() {
                 status.code(),
                 Some(if crash { 86 } else { 0 }),
                 "{}",
-                std::fs::read_to_string(dir.path().join("child.log")).unwrap()
+                std::fs::read_to_string(log_path).unwrap()
             );
             let e = open_strict_test_engine(dir.path());
             assert_eq!(

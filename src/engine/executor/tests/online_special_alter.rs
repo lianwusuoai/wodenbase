@@ -378,6 +378,7 @@ fn special_alter_crash_child() {
     };
     let directory = std::env::var("WB_SPECIAL_ALTER_CRASH_DIR").unwrap();
     let engine = Arc::new(open_strict_test_engine(std::path::Path::new(&directory)));
+    let setup = crate::platform::fs::FixtureSyncBatch::new(engine.database().data_dir()).unwrap();
     if phase.starts_with("batch_partition_") {
         create_mixed_partitioned(&engine);
     } else {
@@ -399,6 +400,7 @@ fn special_alter_crash_child() {
         );
     }
     engine.checkpoint().unwrap();
+    setup.finish().unwrap();
     let hook = if phase == "baseline" {
         engine
             .database()
