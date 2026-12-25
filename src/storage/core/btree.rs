@@ -2931,7 +2931,7 @@ fn with_parallel_bulk_image_writes<T>(
 }
 
 impl IndexFile {
-    fn check_rebuild_marker(path: &Path) -> Result<(), QueryError> {
+    fn check_corruption_marker(path: &Path) -> Result<(), QueryError> {
         if path
             .with_extension("idx.corrupt")
             .try_exists()
@@ -2945,7 +2945,11 @@ impl IndexFile {
                 ),
             ));
         }
+        Ok(())
+    }
 
+    fn check_rebuild_marker(path: &Path) -> Result<(), QueryError> {
+        Self::check_corruption_marker(path)?;
         let marker = path.with_extension("idx.failed");
         if marker.try_exists().map_err(index_read_error)? {
             // Crash recovery plans a heap rebuild instead of replaying a long
@@ -3410,9 +3414,7 @@ impl IndexFile {
             INDEX_META_PAGE,
             remote.as_ref(),
         )?)?;
-        validate_index_page_tree(&mut file, meta.root_page, remote.as_ref())?;
-        validate_index_freelist(&mut file, meta.free_page_head, remote.as_ref())?;
-        Ok(())
+        validate_index_pages(&mut file, &meta, remote.as_ref())
     }
 
     /// Read through the buffer pool so dirty and memory-only pages are checked.
@@ -3553,8 +3555,7 @@ impl IndexFile {
             // split/merge whose parent and leaf-chain views disagree. Validate
             // before publishing any replay mutation; the caller fences failures
             // and rebuilds the derived index from its authoritative heap.
-            validate_index_page_tree(&mut file, meta.root_page, None)?;
-            validate_index_freelist(&mut file, meta.free_page_head, None)?;
+            validate_index_pages(&mut file, &meta, None)?;
         }
         // Data pages can reach disk before the allocation watermark in the
         // meta page. Reusing such a page ID during logical REDO overwrites a
@@ -23233,6 +23234,15 @@ fn decode_validated_index_tree_page(buf: &[u8]) -> Result<IndexPage, QueryError>
             "corrupt index: unknown page type",
         )),
     }
+}
+
+fn validate_index_pages(
+    file: &mut File,
+    meta: &IndexMeta,
+    remote: Option<&crate::storage::image_io::RemoteImageFile>,
+) -> Result<(), QueryError> {
+    validate_index_page_tree(file, meta.root_page, remote)?;
+    validate_index_freelist(file, meta.free_page_head, remote)
 }
 
 fn validate_index_freelist(

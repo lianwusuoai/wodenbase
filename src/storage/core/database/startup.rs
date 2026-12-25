@@ -290,8 +290,8 @@ impl Database {
                 recovery.checked_heap_files += heap.checked_files;
                 recovery.checked_heap_pages += heap.checked_pages;
                 if self.config.startup_validate_indexes || force_index_rebuild {
-                    let index_validation =
-                        self.validate_or_rebuild_indexes(IndexValidation::Full)?;
+                    let index_validation = self
+                        .validate_or_rebuild_indexes_with_heap_state(IndexValidation::Full, true)?;
                     recovery.repaired_indexes += index_validation.repaired_indexes;
                     recovery.checked_index_files += index_validation.checked_index_files;
                     recovery.quick_checked_index_files +=
@@ -359,6 +359,14 @@ impl Database {
     fn validate_or_rebuild_indexes(
         &self,
         validation: IndexValidation,
+    ) -> Result<IndexValidationSummary, QueryError> {
+        self.validate_or_rebuild_indexes_with_heap_state(validation, false)
+    }
+
+    fn validate_or_rebuild_indexes_with_heap_state(
+        &self,
+        validation: IndexValidation,
+        heaps_validated: bool,
     ) -> Result<IndexValidationSummary, QueryError> {
         let mut summary = IndexValidationSummary::default();
         // File validation needs only object headers and persisted index IDs.
@@ -523,18 +531,42 @@ impl Database {
         }
         for path in important_paths {
             let marker = path.with_extension("idx.failed");
-            // A structural-redo failure fences a derived tree for the same
-            // heap rebuild as a planned logical redo. Persistent posting
-            // corruption is still rejected by the idx.corrupt fence above.
+            // A crash-torn structural flush may never have been opened by index
+            // REDO and therefore carries no `.idx.failed` marker. Fence any
+            // rebuildable structural damage for a verified-heap rebuild instead
+            // of aborting startup, while still rejecting non-rebuildable format
+            // or read-availability errors; persistent posting corruption is
+            // already rejected by the `.idx.corrupt` fence above.
             if !marker.try_exists().map_err(io_err)? && path.try_exists().map_err(io_err)? {
-                validation.validate(path.clone()).map_err(|err| {
-                    err.map_message(|message| {
-                        format!(
-                            "important FULLTEXT index validation failed ({}): {message}",
-                            path.display()
-                        )
-                    })
-                })?;
+                match validation.validate(path.clone()) {
+                    Ok(()) => {}
+                    Err(err) if is_rebuildable_index_redo_error(&err) => {
+                        crate::util::logging::log_message(format_args!(
+                            "FULLTEXT index startup rebuild required at {}: {}",
+                            path.display(),
+                            err.message()
+                        ));
+                        self.ensure_writable().map_err(|write_err| {
+                            write_err.map_message(|message| {
+                                format!(
+                                    "{message}; FULLTEXT startup repair required for {}",
+                                    path.display()
+                                )
+                            })
+                        })?;
+                        if self.config.durability != DurabilityMode::Memory {
+                            IndexFile::persist_rebuild_marker(&path)?;
+                        }
+                    }
+                    Err(err) => {
+                        return Err(err.map_message(|message| {
+                            format!(
+                                "important FULLTEXT index validation failed ({}): {message}",
+                                path.display()
+                            )
+                        }));
+                    }
+                }
             }
         }
         let failed_markers = tasks
@@ -597,6 +629,16 @@ impl Database {
                     })
                 })?;
                 let storage_ids = needs_rebuild[idx].iter().copied().collect::<Vec<_>>();
+                if !heaps_validated && self.config.durability != DurabilityMode::Memory {
+                    // Rebuilding a derived index (especially FULLTEXT postings)
+                    // trusts the heap as the sole source of truth. Verify the
+                    // target heap files whenever startup skipped the full up-front
+                    // heap validation pass.
+                    let max_lsn = self.log.lock().next_lsn().saturating_sub(1);
+                    for &storage_id in &storage_ids {
+                        HeapFile::validate(self.table_path(storage_id), storage_id, max_lsn)?;
+                    }
+                }
                 let table = self
                     .load_table_descriptor_from_dd(table.id)?
                     .ok_or_else(|| {
@@ -615,6 +657,9 @@ impl Database {
                 for (position, storage_id, marker) in &failed_markers {
                     if *position == idx && storage_ids.contains(storage_id) {
                         fs::remove_file(marker).map_err(io_err)?;
+                        if let Some(parent) = marker.parent() {
+                            crate::platform::fs::sync_path(parent).map_err(io_err)?;
+                        }
                     }
                 }
                 let repaired = storage_ids.len().saturating_mul(table.indexes.len());

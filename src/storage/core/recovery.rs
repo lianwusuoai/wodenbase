@@ -1449,10 +1449,11 @@ fn apply_redo_record_inner(
             // local tree. Same rule as the online applier.
             if !((physical_replica || state.context.continuation_base.is_some())
                 && is_index_object_path(path))
-                && !existing_file_generation_covers_lsn_with_context(
+                && !existing_file_generation_covers_lsn_for_create(
                     data_dir,
                     path,
                     record.lsn,
+                    after.len(),
                     state.context,
                 )?
             {
@@ -1726,24 +1727,11 @@ fn apply_redo_record_inner(
 /// CREATE/TRUNCATE partitions exclude all records before their last eligible
 /// reset, so an already-published new generation cannot be extended by redo
 /// from the old incarnation before this check.
-#[cfg(test)]
-fn existing_file_generation_covers_lsn(
+fn existing_file_generation_covers_lsn_for_create(
     data_dir: &Path,
     relative: &str,
     record_lsn: u64,
-) -> Result<bool, QueryError> {
-    existing_file_generation_covers_lsn_with_context(
-        data_dir,
-        relative,
-        record_lsn,
-        RecoveryContext::default(),
-    )
-}
-
-fn existing_file_generation_covers_lsn_with_context(
-    data_dir: &Path,
-    relative: &str,
-    record_lsn: u64,
+    expected_len: usize,
     context: RecoveryContext,
 ) -> Result<bool, QueryError> {
     // XA intent chunks are logical byte streams, not standard pages. Their
@@ -1751,33 +1739,73 @@ fn existing_file_generation_covers_lsn_with_context(
     if relative.starts_with("system/xa-binlog/") {
         return Ok(false);
     }
+    let path = data_dir.join(relative);
+    let is_btree_index = is_index_object_path(relative);
+    if is_btree_index {
+        // A posting-corruption fence protects even a missing or truncated file.
+        // A planned heap rebuild (.idx.failed) is a separate recovery obligation.
+        IndexFile::check_corruption_marker(&path)?;
+    }
     if context.must_redo(record_lsn) {
         return Ok(false);
     }
-    let path = data_dir.join(relative);
-    let mut file = match File::open(path) {
+    let mut file = match File::open(&path) {
         Ok(file) => file,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(err) => return Err(io_err(err)),
     };
-    if file.metadata().map_err(io_err)?.len() < PAGE_SIZE as u64 {
+    let file_len = file.metadata().map_err(io_err)?.len();
+    if file_len < PAGE_SIZE as u64 {
         return Ok(false);
     }
+    let mut page = vec![0; PAGE_SIZE];
+    file.read_exact(&mut page).map_err(io_err)?;
+    let lsn = page_lsn(&page);
+    if is_btree_index {
+        // A newer FileCreate supersedes an obsolete v9 generation. Recognize
+        // only its known header and verify its checksum before trusting the LSN.
+        // Never open its pages or infer compatibility from version ordering.
+        if lsn < record_lsn
+            && read_u32(&page, 0) == INDEX_META_MAGIC
+            && read_u16(&page, 4) == 6
+            && read_u32(&page, 20) == 9
+            && read_u32(&page, 24) == PAGE_SIZE as u32
+            && recovery_page_valid(&page)
+        {
+            return Ok(false);
+        }
+        // Decode every complete meta page before deciding a short file is torn.
+        // An unsupported format or unavailable device must never authorize a write.
+        let meta = match decode_index_meta(&page) {
+            Ok(meta) => meta,
+            Err(err) if is_rebuildable_index_redo_error(&err) => return Ok(false),
+            Err(err) => return Err(err),
+        };
+        if lsn != record_lsn {
+            return Ok(lsn > record_lsn);
+        }
+        // Independent buffer-pool flushes can leave only page 0, or a
+        // full-length file with a torn root. Reuse the open file and decoded
+        // metadata so validation cannot mistake a rebuild marker for damage.
+        if file_len < expected_len as u64 {
+            return Ok(false);
+        }
+        return match validate_index_pages(&mut file, &meta, None) {
+            Ok(()) => Ok(true),
+            Err(err) if is_rebuildable_index_redo_error(&err) => Ok(false),
+            Err(err) => Err(err),
+        };
+    }
+    let covers_create = lsn > record_lsn || (lsn == record_lsn && file_len >= expected_len as u64);
     if relative.ends_with(".zm") {
-        let mut page = vec![0; PAGE_SIZE];
-        file.read_exact(&mut page).map_err(io_err)?;
         let identity = zone_map_page::Identity {
             storage: read_u64(&page, 24),
             generation: read_u64(&page, 32),
             page: 0,
         };
-        return Ok(
-            zone_map_page::View::open(&page, identity).is_ok() && page_lsn(&page) >= record_lsn
-        );
+        return Ok(zone_map_page::View::open(&page, identity).is_ok() && covers_create);
     }
-    let mut page = vec![0; PAGE_SIZE];
-    file.read_exact(&mut page).map_err(io_err)?;
-    Ok(recovery_page_valid(&page) && page_lsn(&page) >= record_lsn)
+    Ok(recovery_page_valid(&page) && covers_create)
 }
 
 // Leave half of unowned admission capacity for WAL decoding, coordinator
@@ -3043,10 +3071,11 @@ mod zone_map_physical_redo_tests {
         set_page_lsn_if_formatted(&mut page, 999);
         fs::write(&path, page).unwrap();
         let restore = RecoveryContext::restore(10, 100).unwrap();
-        assert!(!existing_file_generation_covers_lsn_with_context(
+        assert!(!existing_file_generation_covers_lsn_for_create(
             dir.path(),
             relative,
             77,
+            PAGE_SIZE,
             restore
         )
         .unwrap());
@@ -3054,7 +3083,14 @@ mod zone_map_physical_redo_tests {
             scope
                 .spawn(|| {
                     assert!(
-                        existing_file_generation_covers_lsn(dir.path(), relative, 77).unwrap(),
+                        existing_file_generation_covers_lsn_for_create(
+                            dir.path(),
+                            relative,
+                            77,
+                            PAGE_SIZE,
+                            RecoveryContext::default(),
+                        )
+                        .unwrap(),
                         "an unrelated database must retain its normal page-LSN semantics"
                     );
                 })
