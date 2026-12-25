@@ -39,6 +39,8 @@ thread_local! {
         std::cell::RefCell::new(None);
     static HEAP_EXTENT_BASELINE_PREPARE_TEST_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         std::cell::RefCell::new(None);
+    static HEAP_EXTENT_PUBLISHED_TEST_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        std::cell::RefCell::new(None);
     static HEAP_BATCH_HEADER_SLOTS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static HEAP_CAPTURED_PATCH_PREPARATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -1052,11 +1054,13 @@ impl HeapFile {
             self.file
                 .set_len(new_count * PAGE_SIZE as u64)
                 .map_err(io_err)?;
-            self.set_page_count(new_count)?;
+            // Latch the new page before advertising it. A tail writer that gets
+            // in between would have its row overwritten by the page image below.
             let _page_guard = self
                 .page_latch(new_page_id)
                 .lock()
                 .map_err(|_| error(crate::error::catalog::ER_GET_ERRNO, "page latch poisoned"))?;
+            self.set_page_count(new_count)?;
             drop(extend_guard);
             let mut page = Page::new();
             let slot_id = page
@@ -3893,15 +3897,14 @@ impl HeapFile {
             self.file
                 .set_len(new_count * PAGE_SIZE as u64)
                 .map_err(io_err)?;
-            self.set_page_count(new_count)?;
-            // Acquire the new page's latch before dropping the extend
-            // mutex so a racing reader pinning the page goes through
-            // the buffer pool's normal load path (it's empty on disk;
-            // their reads see no data, our store will install bytes).
+            // Latch the new page before advertising it. Readers may see it
+            // empty, but a tail writer that gets in before our store would have
+            // its row overwritten by the page image below.
             let _page_guard = self
                 .page_latch(new_page_id)
                 .lock()
                 .map_err(|_| error(crate::error::catalog::ER_GET_ERRNO, "page latch poisoned"))?;
+            self.set_page_count(new_count)?;
             drop(extend_guard);
             let mut page = Page::new();
             let slot_id = page
@@ -5356,6 +5359,12 @@ impl HeapFile {
             },
         )?;
         self.page_count.store(n, Ordering::Release);
+        #[cfg(test)]
+        HEAP_EXTENT_PUBLISHED_TEST_HOOK.with(|hook| {
+            if let Some(hook) = hook.borrow_mut().take() {
+                hook();
+            }
+        });
         Ok(())
     }
 
