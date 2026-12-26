@@ -867,7 +867,18 @@ impl HeapFile {
             verified_direct_checksums,
             log,
             extend_mutex: Mutex::new(()),
-            free_pages: HeapFreePages::default(),
+            free_pages: HeapFreePages {
+                next_probe: AtomicU64::new(1),
+                probe_end: if durability == DurabilityMode::Memory
+                    || crate::storage::data_dictionary::is_dd_table_id(table_id)
+                    || is_temp_table_id(table_id)
+                {
+                    0
+                } else {
+                    page_count.saturating_sub(1)
+                },
+                ..Default::default()
+            },
             page_latches,
             page_latch_mask,
             rel_path,
@@ -995,12 +1006,15 @@ impl HeapFile {
         header: RowHeader,
         values: &[Value],
     ) -> Result<RowId, QueryError> {
-        let payload = encode_mvcc_row(header, values, &self.codec, &[])?;
+        let mut payload = encode_mvcc_row(header, values, &self.codec, &[])?;
         if payload.len() + PAGE_HEADER_SIZE + SLOT_SIZE > PAGE_SIZE {
             return Err(error(
                 crate::error::catalog::ER_TOO_BIG_ROWSIZE,
                 "row size is larger than one heap page",
             ));
+        }
+        if let Some(id) = self.try_insert_into_free_page(txn_id, header, &mut payload)? {
+            return Ok(id);
         }
         loop {
             let page_count = self.page_count()?;
@@ -1026,6 +1040,10 @@ impl HeapFile {
                     )?;
                     return Ok(row_id);
                 }
+            }
+            self.discover_free_pages(1, payload.len())?;
+            if let Some(id) = self.try_insert_into_free_page(txn_id, header, &mut payload)? {
+                return Ok(id);
             }
             // Tail page didn't fit (or table is empty): serialise file
             // extension and retry. The `extend_mutex` is per heap, so
@@ -1075,6 +1093,74 @@ impl HeapFile {
         }
     }
 
+    /// Rediscover durable FREE slots on demand, outside the extension and
+    /// page latches. The cursor only distributes work between writers. A
+    /// concurrent change can make a hint stale, so placement still uses the
+    /// normal latched insert plan and WAL path. Never infer reclaimability
+    /// from a tombstone, an undo pointer or a page's apparent free bytes.
+    fn discover_free_pages(&self, rows: usize, payload_bytes: usize) -> Result<(), QueryError> {
+        let hints = &self.free_pages;
+        if hints.next_probe.load(Ordering::Relaxed) >= hints.probe_end {
+            return Ok(());
+        }
+        // Bound cold reads even on a full heap. Allow for partially empty
+        // pages, and stop early when enough slots have been found.
+        let pages = payload_bytes
+            .div_ceil(PAGE_SIZE - PAGE_HEADER_SIZE - self.update_reserve_bytes)
+            .max(1);
+        const MAX_PROBES: usize = 256;
+        let budget = pages.saturating_mul(4).min(MAX_PROBES);
+        // Queue length is not available capacity. Partially reused pages
+        // may each have just one free slot left. Limit lookahead without
+        // assuming a small backlog can satisfy an entire batch.
+        if hints.len.load(Ordering::Relaxed) >= MAX_PROBES {
+            return Ok(());
+        }
+        let mut found = 0;
+        for _ in 0..budget {
+            crate::engine::cancel::check_cancelled()?;
+            let Ok(id) =
+                hints
+                    .next_probe
+                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
+                        (next < hints.probe_end).then_some(next + 1)
+                    })
+            else {
+                break;
+            };
+            let free = {
+                let pinned = self
+                    .buffer_pool
+                    .pin_page_with_intent_ref(self.page_key_ref(id), AccessIntent::Maintenance)?;
+                pinned.with_heap_raw_bytes_cached(
+                    self.verified_direct_checksums.as_ref(),
+                    |page| {
+                        let page = page.ok_or_else(|| {
+                            error(
+                                crate::error::catalog::ER_GET_ERRNO,
+                                "allocated heap page is missing",
+                            )
+                        })?;
+                        Ok((0..page.slot_count)
+                            .filter(|i| {
+                                page.bytes[PAGE_HEADER_SIZE + i * SLOT_SIZE + 4] & ROW_FLAG_FREE
+                                    != 0
+                            })
+                            .count())
+                    },
+                )?
+            };
+            if free != 0 {
+                hints.offer(id as u32);
+                found += free;
+                if found >= rows {
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Place one row into a page whose slots were reclaimed after DELETE /
     /// UPDATE purge instead of appending at the tail. Without this, a table
     /// under steady delete+insert churn grows by every inserted row forever,
@@ -1088,6 +1174,13 @@ impl HeapFile {
         payload: &mut Vec<u8>,
     ) -> Result<Option<RowId>, QueryError> {
         const MAX_PROBES: usize = 4;
+        // Give the first writer a chance to reuse a slot even if the tail
+        // fits. On full heaps, defer further probes until extension.
+        if self.free_pages.probe_end > 1
+            && self.free_pages.next_probe.load(Ordering::Relaxed) == 1
+        {
+            self.discover_free_pages(1, payload.len())?;
+        }
         if self.free_pages.is_empty() {
             return Ok(None);
         }
@@ -1288,6 +1381,7 @@ impl HeapFile {
                 payload_bytes = payload_bytes.saturating_add(payload.len() + SLOT_SIZE);
                 payloads.push(payload);
             }
+            self.discover_free_pages(rows.len(), payload_bytes)?;
             // Bound tail-page waste by choosing private ranges only for
             // substantial byte batches. Tiny inserts continue to fill the
             // existing tail, independent of SQL shape or table/index types.
@@ -1300,6 +1394,8 @@ impl HeapFile {
                 );
             }
             prepared = Some(payloads.into_iter());
+        } else {
+            self.discover_free_pages(rows.len(), 0)?;
         }
         let _payload_charge = payload_charge;
 
@@ -1380,6 +1476,14 @@ impl HeapFile {
             } {
                 Some(slot_id) => slot_id,
                 None => {
+                    // A page exhausted by this batch should not crowd out
+                    // usable hints on the next one. Keep any remaining FREE
+                    // slots advertised for smaller rows.
+                    if reused_pages.last() == Some(&(page_id as u32))
+                        && !page.slots.iter().any(|slot| slot.flags & ROW_FLAG_FREE != 0)
+                    {
+                        reused_pages.pop();
+                    }
                     touched_pages.insert(page_id, page);
                     loop {
                         // Reclaimed slots are useful to multi-row INSERT too.
@@ -1401,7 +1505,8 @@ impl HeapFile {
                                 reused_pages.push(page_id as u32);
                                 break slot;
                             }
-                            touched_pages.insert(page_id, page);
+                            // A stale hint did not accept a row. Discard the
+                            // scratch image instead of logging a clean page.
                             continue;
                         }
                         let next_count = page_count
@@ -8085,29 +8190,23 @@ impl Page {
     }
 
     fn compact(&mut self) {
-        let mut rows = Vec::new();
-        for (idx, slot) in self.slots.iter().enumerate() {
-            if slot.flags & (ROW_FLAG_DELETED | ROW_FLAG_FREE) == 0 && slot.len > 0 {
-                rows.push((
-                    idx,
-                    *slot,
-                    self.data[slot.offset as usize..slot.offset as usize + slot.len as usize]
-                        .to_vec(),
-                ));
-            }
-        }
         let mut data = vec![0; PAGE_SIZE];
         // Compaction moves row bodies, not the page's WAL identity. Preserving
         // the header also distinguishes initialized pages from new zero pages.
         data[..PAGE_HEADER_SIZE].copy_from_slice(&self.data[..PAGE_HEADER_SIZE]);
         let mut free_end = PAGE_SIZE as u16;
-        for (idx, slot, payload) in rows {
-            free_end -= payload.len() as u16;
-            data[free_end as usize..free_end as usize + payload.len()].copy_from_slice(&payload);
-            self.slots[idx] = Slot {
-                offset: free_end,
-                ..slot
-            };
+        // Reclaimed pages often need compaction on first reuse. Copy each
+        // live body directly from the old image without allocating per row.
+        for slot in &mut self.slots {
+            if slot.flags & (ROW_FLAG_DELETED | ROW_FLAG_FREE) != 0 || slot.len == 0 {
+                continue;
+            }
+            let src = slot.offset as usize;
+            free_end -= slot.len;
+            let dst = free_end as usize;
+            data[dst..dst + slot.len as usize]
+                .copy_from_slice(&self.data[src..src + slot.len as usize]);
+            slot.offset = free_end;
         }
         self.data = data;
         self.free_start = (PAGE_HEADER_SIZE + self.slots.len() * SLOT_SIZE) as u16;
