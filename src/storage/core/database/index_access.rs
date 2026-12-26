@@ -3234,6 +3234,42 @@ impl Database {
         })
     }
 
+    /// A physical page limit is not a snapshot. A split can move visible
+    /// keys above it, and a merge can move keys between workers even when
+    /// the limit does not change. Only publish partials from one stable
+    /// index generation. Keep the handle alive, but hold no latch while
+    /// spawning or joining workers. On conflict the caller uses leased
+    /// logical leaves and snapshot repairs, never an unbounded retry loop.
+    pub(crate) fn try_index_page_sweep<T>(
+        &self,
+        table: &TableSchema,
+        index: &IndexSchema,
+        scan: impl FnOnce(u64) -> Result<T, QueryError>,
+    ) -> Result<Option<T>, QueryError> {
+        let repairs = self.index_repair_scope_version(table.id, &index.name);
+        if self.aggregate_needs_index_repairs(table.id, &index.name) {
+            return Ok(None);
+        }
+        let handle = self.index_handle(table.id, &index.name)?;
+        let (generation, upper) = {
+            let file = handle.read();
+            let _structure = file.structure_lock.read();
+            file.ensure_healthy()?;
+            let Some(generation) = file.stable_generation() else {
+                return Ok(None);
+            };
+            (generation, file.next_page_id())
+        };
+        let partials = scan(upper)?;
+        if handle.read().stable_generation() != Some(generation)
+            || self.index_repair_scope_version(table.id, &index.name) != repairs
+            || self.aggregate_needs_index_repairs(table.id, &index.name)
+        {
+            return Ok(None);
+        }
+        Ok(Some(partials))
+    }
+
     pub(crate) fn index_page_id_upper_bound(
         &self,
         table: &TableSchema,
@@ -3716,6 +3752,10 @@ impl Database {
             return Ok(());
         }
         self.with_index_read(table.id, &index.name, |index_file| {
+            // Like the raw count and numeric prefix readers, keep this
+            // slice structurally valid. The sweep validates across slices.
+            let _structure = index_file.structure_lock.read_recursive();
+            index_file.ensure_healthy()?;
             let upper = index_file.next_page_id();
             let page_lo = page_lo.max(INDEX_EMPTY_ROOT).min(upper);
             let page_hi = page_hi.max(page_lo).min(upper);
@@ -3739,6 +3779,7 @@ impl Database {
                 index_file.prefetch_page_range(page_lo, page_hi);
             }
             for page_id in page_lo..page_hi {
+                crate::engine::cancel::check_cancelled()?;
                 // Keep the prefetch cursor `window` pages ahead of the
                 // read cursor.
                 if window > 0 {
