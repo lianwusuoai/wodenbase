@@ -3659,6 +3659,19 @@ impl IndexFile {
         })
     }
 
+    fn create_rebuilt_spatial(
+        path: PathBuf,
+        log: Arc<crate::wal::LogMutex>,
+        durability: DurabilityMode,
+        buffer_pool: Arc<BufferPool>,
+        build: impl FnOnce(&spatial_index::SpatialIndexFile) -> Result<(), QueryError>,
+    ) -> Result<Self, QueryError> {
+        Self::persist_spatial_rebuild_marker(&path, durability)?;
+        let index = Self::open_spatial(path, log, durability, buffer_pool, true)?;
+        build(index.spatial.as_ref().unwrap())?;
+        index.finish_rebuilt_index()
+    }
+
     fn create_rebuilt_from_sorted_with_durability(
         path: PathBuf,
         entries: Vec<IndexEntry>,
@@ -3667,14 +3680,9 @@ impl IndexFile {
         buffer_pool: Arc<BufferPool>,
     ) -> Result<Self, QueryError> {
         if path.extension().is_some_and(|e| e == "rtree") {
-            Self::persist_spatial_rebuild_marker(&path, durability)?;
-            let index = Self::open_spatial(path, log, durability, buffer_pool, true)?;
-            index
-                .spatial
-                .as_ref()
-                .unwrap()
-                .build_sorted(entries.into_iter().map(Ok))?;
-            return index.finish_rebuilt_index();
+            return Self::create_rebuilt_spatial(path, log, durability, buffer_pool, |tree| {
+                tree.build_sorted(entries.into_iter().map(Ok))
+            });
         }
         let index = Self::open_rebuilt_with_durability(path, log, durability, buffer_pool)?;
         if entries.is_empty() {
@@ -3710,10 +3718,9 @@ impl IndexFile {
         I: Iterator<Item = Result<IndexEntry, QueryError>>,
     {
         if path.extension().is_some_and(|e| e == "rtree") {
-            Self::persist_spatial_rebuild_marker(&path, durability)?;
-            let index = Self::open_spatial(path, log, durability, buffer_pool, true)?;
-            index.spatial.as_ref().unwrap().build_sorted(entries)?;
-            return index.finish_rebuilt_index();
+            return Self::create_rebuilt_spatial(path, log, durability, buffer_pool, |tree| {
+                tree.build_sorted(entries)
+            });
         }
 
         let index = Self::open_rebuilt_with_durability(path, log, durability, buffer_pool)?;
@@ -4331,7 +4338,7 @@ impl IndexFile {
                 return Ok(());
             }
             let _mutation = self.begin_mutation();
-            return spatial.apply(txn_id, entries);
+            return spatial.apply_batch(txn_id, &entries);
         }
         validate_btree_batch_inserts(&entries)?;
         if let Some(log) = &self.online_build_log {
@@ -4359,6 +4366,9 @@ impl IndexFile {
                 return Ok(());
             }
             let _mutation = self.begin_mutation();
+            if entries.len() == 2 {
+                return spatial.apply_batch(txn_id, &entries);
+            }
             return spatial.apply(txn_id, entries);
         }
         validate_btree_batch_inserts(&entries)?;

@@ -5900,7 +5900,13 @@ impl TableSchema {
             )
         })?;
         let idx = self.column_index(col)?;
-        let mbr = match values.get(idx) {
+        Ok(Self::spatial_key_from_bounds(Self::spatial_key_bounds(
+            values.get(idx),
+        )?))
+    }
+
+    pub(super) fn spatial_key_bounds(value: Option<&Value>) -> Result<[u64; 4], QueryError> {
+        let mbr = match value {
             Some(Value::Geometry(b)) => crate::engine::geo::mbr_of(b)?,
             _ => return Err(crate::engine::geo::invalid_gis_data("spatial index")),
         };
@@ -5910,12 +5916,11 @@ impl TableSchema {
             .map(|m| (m.minx, m.miny, m.maxx, m.maxy))
             .unwrap_or((0.0, 0.0, 0.0, 0.0));
         let enc = crate::storage::core::f64_to_order_u64;
-        Ok(IndexKey::from(vec![
-            KeyPart::Float64(enc(minx)),
-            KeyPart::Float64(enc(miny)),
-            KeyPart::Float64(enc(maxx)),
-            KeyPart::Float64(enc(maxy)),
-        ]))
+        Ok([enc(minx), enc(miny), enc(maxx), enc(maxy)])
+    }
+
+    pub(super) fn spatial_key_from_bounds(bounds: [u64; 4]) -> IndexKey {
+        IndexKey(SmallVec::from_buf(bounds.map(KeyPart::Float64)))
     }
 
     /// Evaluate a functional index expression on a row's value array.

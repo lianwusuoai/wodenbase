@@ -488,9 +488,26 @@ impl Database {
             }
             return Err(err);
         }
+        let mut released = 0usize;
         for (key, table) in &sources {
             self.catalog.forget_dropped_table(key, table);
             self.table_write_epochs.write().remove(&table.id);
+            // Never open a cold handle or wait for an active reader just to
+            // release a hint. Keep all dirty pages and file bindings intact.
+            for index in table.indexes.iter().filter(|index| index.is_spatial()) {
+                for id in table.storage_ids() {
+                    let key = (id, normalize_name(&index.name));
+                    let handle = self.index_cache.read().get(&key).cloned();
+                    if let Some(file) = handle.as_ref().and_then(|h| h.try_read()) {
+                        if let Some(tree) = &file.spatial {
+                            released = released.saturating_add(tree.release_idle_locator());
+                        }
+                    };
+                }
+            }
+        }
+        if released >= 1024 * 1024 {
+            crate::engine::memory_reclaimer::request_idle_allocator_reclaim();
         }
         Ok(())
     }

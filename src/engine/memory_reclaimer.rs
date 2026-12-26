@@ -2130,11 +2130,24 @@ fn read_cgroup_u64(path: &std::path::Path) -> Option<u64> {
     std::fs::read_to_string(path).ok()?.trim().parse().ok()
 }
 
+// Large bursts can leave most of their allocations on parked workers
+// even below the pressure threshold. Coalesce hints until the ordinary
+// idle boundary. The foreground never collects or waits for workers.
+static IDLE_ALLOCATOR_PENDING: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn request_idle_allocator_reclaim() {
+    if enabled() && !IDLE_ALLOCATOR_PENDING.swap(true, Ordering::Release) {
+        notify();
+    }
+}
+
 fn try_reclaim() {
-    if !above_trigger() || ACTIVE_STATEMENTS.load(Ordering::Acquire) != 0 {
+    if ACTIVE_STATEMENTS.load(Ordering::Acquire) != 0 {
         return;
     }
-    reclaim_using(release_allocator_cached_memory);
+    if IDLE_ALLOCATOR_PENDING.swap(false, Ordering::AcqRel) || above_trigger() {
+        reclaim_using(release_allocator_cached_memory);
+    }
 }
 
 fn reclaim_now() -> u64 {
