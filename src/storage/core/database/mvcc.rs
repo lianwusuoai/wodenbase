@@ -14,8 +14,26 @@ const ROLLBACK_BATCH_RECORDS: usize = 4096;
 const ROLLBACK_BATCH_BYTES: usize = 4 * 1024 * 1024;
 const ROLLBACK_DELETE_BATCH_ROWS: usize = 256;
 const ROLLBACK_DELETE_BATCH_BYTES: usize = 256 * 1024;
+// Scatter across many leaves needs more rows to expose page reuse. Keep
+// the byte ceiling and progress boundaries independent of that row limit.
+const SPATIAL_ROLLBACK_ROWS: usize = 1024;
+const SPATIAL_ROLLBACK_EXTRA: usize =
+    SPATIAL_ROLLBACK_ROWS * (2 * std::mem::size_of::<IndexBatchEntry>() + 128);
+
+// Only inline rows whose other indexes do not change can cross the
+// index/heap boundary together. The stored header is the restore target.
+struct SpatialUpdateRollback {
+    table: Arc<TableSchema>,
+    rows: Vec<DmlUpdate>,
+    row_ids: HashSet<RowId>,
+    bytes: usize,
+    _scratch: crate::engine::executor::mem_budget::ControlledMemoryCharge,
+}
 
 struct RollbackDeleteBatch {
+    header_only: bool,
+    row_limit: usize,
+    byte_limit: usize,
     storage_id: u64,
     table: Arc<TableSchema>,
     rows: Vec<(u64, MvccStoredRow)>,
@@ -1676,6 +1694,7 @@ impl Database {
         let mut touched_tables = HashSet::new();
         let mut expression_compensation = None;
         let mut delete_batch: Option<RollbackDeleteBatch> = None;
+        let mut updates: Option<SpatialUpdateRollback> = None;
         let mut compensated = Vec::new();
         let mut sync_compensation = false;
         let mut walk = UndoChainWalk::default();
@@ -1744,10 +1763,25 @@ impl Database {
             );
             let retained_index_entries =
                 matches!(&record.kind, UndoKind::DeleteHeaderRetained) && !prepared;
-            // Only consecutive deletes of distinct rows in one physical
-            // heap may move their index work ahead of their heap restores.
+            // Repeated rows must observe the previous heap restore, including
+            // while materializing a delta or a forwarded row.
+            if updates.as_ref().is_some_and(|batch| {
+                !matches!(record.kind, UndoKind::Update | UndoKind::UpdateDelta { .. })
+                    || batch.table.id != record.table_id
+                    || batch.row_ids.contains(&record.row_id)
+            }) {
+                self.flush_spatial_updates(&mut updates)?;
+            }
+            // Restoring an earlier update can leave a compact header without
+            // a reserved undo slot. Its next delete has an inline before-image.
+            // Such rows can share index work but still need full heap writes.
+            let inline_delete = matches!(&record.kind, UndoKind::Delete)
+                && !prepared
+                && record.before_external.is_empty()
+                && record.borrowed_external.is_empty();
             if delete_batch.as_ref().is_some_and(|batch| {
-                !header_only_delete
+                !(header_only_delete || inline_delete)
+                    || batch.header_only != header_only_delete
                     || batch.retained_index_entries != retained_index_entries
                     || batch.storage_id != record.table_id
                     || batch.row_ids.contains(&record.row_id)
@@ -1771,7 +1805,7 @@ impl Database {
                         self.rollback_inserted_rows(record.txn_id, record.table_id, rows)?;
                     }
                 }
-                UndoKind::Update => {
+                UndoKind::Update => 'restore: {
                     let (Some(header), Some(values)) = (record.before_header, record.before_values)
                     else {
                         return Err(error(crate::error::catalog::ER_WARNING_NOT_COMPLETE_ROLLBACK,
@@ -1786,6 +1820,22 @@ impl Database {
                     let mut old_external = record.before_external;
                     old_external.extend(record.borrowed_external);
                     if let Some(table) = self.table_by_id(record.table_id) {
+                        if !prepared
+                            && current_external.is_empty()
+                            && old_external.is_empty()
+                            && table.id == record.table_id
+                            && self.queue_spatial_update(
+                                &mut updates,
+                                &table,
+                                record.row_id,
+                                header,
+                                &current_values,
+                                &values,
+                            )?
+                        {
+                            break 'restore;
+                        }
+                        self.flush_spatial_updates(&mut updates)?;
                         let current_keys = self.rollback_index_values(
                             &table,
                             record.table_id,
@@ -1864,12 +1914,14 @@ impl Database {
                         values,
                     };
                     let row = match table.as_ref() {
-                        Some(table) if header_only_delete => self.queue_rollback_delete(
+                        Some(table) if header_only_delete || (inline_delete
+                            && table.indexes.iter().any(|index| index.is_spatial())) => self.queue_rollback_delete(
                             txn_id,
                             &mut delete_batch,
                             record.table_id,
                             table,
                             (record.id, row),
+                            header_only_delete,
                             retained_index_entries,
                         )?,
                         _ => Some(row),
@@ -1910,7 +1962,7 @@ impl Database {
                         })?;
                     }
                 }
-                UndoKind::UpdateDelta { before_cols } => {
+                UndoKind::UpdateDelta { before_cols } => 'restore: {
                     // Reconstruct the old row by reading the current
                     // heap version and splicing in the before-values
                     // for the patched columns. The full-row write
@@ -1976,6 +2028,22 @@ impl Database {
                         }
                     }
                     if let Some(table) = self.table_by_id(record.table_id) {
+                        if !prepared
+                            && current_external.is_empty()
+                            && old_external.is_empty()
+                            && table.id == record.table_id
+                            && self.queue_spatial_update(
+                                &mut updates,
+                                &table,
+                                record.row_id,
+                                header,
+                                &current_values,
+                                &reverted,
+                            )?
+                        {
+                            break 'restore;
+                        }
+                        self.flush_spatial_updates(&mut updates)?;
                         let current_keys = self.rollback_index_values(
                             &table,
                             record.table_id,
@@ -2031,6 +2099,7 @@ impl Database {
                 && undo_ptr.is_some()
                 && !self.undo_boundary_matches(undo_ptr, stop_at)
             {
+                self.flush_spatial_updates(&mut updates)?;
                 self.flush_rollback_deletes(txn_id, &mut delete_batch)?;
                 self.persist_rollback_progress(
                     txn_id,
@@ -2054,6 +2123,7 @@ impl Database {
             ));
         }
         if batch_records != 0 {
+            self.flush_spatial_updates(&mut updates)?;
             self.flush_rollback_deletes(txn_id, &mut delete_batch)?;
             self.persist_rollback_progress(
                 txn_id,
@@ -2068,6 +2138,124 @@ impl Database {
         Ok(touched_tables)
     }
 
+    fn queue_spatial_update(
+        &self,
+        pending: &mut Option<SpatialUpdateRollback>,
+        table: &Arc<TableSchema>,
+        row_id: RowId,
+        header: RowHeader,
+        current: &[Value],
+        restored: &[Value],
+    ) -> Result<bool, QueryError> {
+        use crate::engine::executor::mem_budget::{
+            estimate_row_bytes, ControlledMemoryCategory, ControlledMemoryCharge,
+        };
+        #[cfg(test)]
+        if ROLLBACK_RECORD_TEST_HOOK.with(|hook| hook.borrow().is_some()) {
+            return Ok(false);
+        }
+        if !table.indexes.iter().any(|i| i.is_spatial()) {
+            return Ok(false);
+        }
+        // Never reorder uniqueness checks, expression evaluation, online
+        // changes, or partial-index membership transitions.
+        for index in &table.indexes {
+            if index.state != crate::storage::schema::IndexState::Public
+                || index.is_global()
+                || index.predicate.is_some()
+                || index.has_expression_parts()
+                || index.has_multi_valued_parts()
+            {
+                return Ok(false);
+            }
+            if !index.is_spatial()
+                && (!index.index_type.eq_ignore_ascii_case("BTREE")
+                    || !table
+                        .stored_index_key(index, current)?
+                        .same_stored_value(&table.index_key(index, restored)?))
+            {
+                return Ok(false);
+            }
+        }
+        let bytes = estimate_row_bytes(current).saturating_add(estimate_row_bytes(restored));
+        if bytes > ROLLBACK_DELETE_BATCH_BYTES {
+            return Ok(false);
+        }
+        if pending.as_ref().is_some_and(|batch| {
+            !Arc::ptr_eq(&batch.table, table)
+                || batch.rows.len() == SPATIAL_ROLLBACK_ROWS
+                || batch.bytes + bytes > ROLLBACK_DELETE_BATCH_BYTES
+        }) {
+            self.flush_spatial_updates(pending)?;
+        }
+        if pending.is_none() {
+            let Some(scratch) = ControlledMemoryCharge::try_new_optional(
+                ControlledMemoryCategory::StorageScratch,
+                3 * ROLLBACK_DELETE_BATCH_BYTES + SPATIAL_ROLLBACK_EXTRA,
+            ) else {
+                return Ok(false);
+            };
+            *pending = Some(SpatialUpdateRollback {
+                table: table.clone(),
+                rows: Vec::new(),
+                row_ids: HashSet::new(),
+                bytes: 0,
+                _scratch: scratch,
+            });
+        }
+        let batch = pending.as_mut().expect("spatial update batch admitted");
+        batch.row_ids.insert(row_id);
+        batch.bytes += bytes;
+        batch.rows.push(DmlUpdate {
+            row_id,
+            header,
+            old_values: current.to_vec(),
+            new_values: restored.to_vec(),
+        });
+        Ok(true)
+    }
+
+    fn flush_spatial_updates(
+        &self,
+        pending: &mut Option<SpatialUpdateRollback>,
+    ) -> Result<(), QueryError> {
+        let Some(batch) = pending.take() else {
+            return Ok(());
+        };
+        let maintenance = txn_id_for_ddl();
+        // Retain row locks and repair entries until every index has redo
+        // for the restored keys. Heap redo must precede rollback progress.
+        for index in batch.table.indexes.iter().filter(|i| i.is_spatial()) {
+            let mut entries = Vec::with_capacity(batch.rows.len() * 2);
+            for row in &batch.rows {
+                let old = batch.table.stored_index_key(index, &row.old_values)?;
+                let new = batch.table.index_key(index, &row.new_values)?;
+                if !old.same_stored_value(&new) {
+                    for (kind, key) in
+                        [(WalIndexOpKind::Delete, old), (WalIndexOpKind::Insert, new)]
+                    {
+                        entries.push(IndexBatchEntry {
+                            kind,
+                            key,
+                            row_id: row.row_id,
+                        });
+                    }
+                }
+            }
+            if !entries.is_empty() {
+                self.with_index_dml(batch.table.id, &index.name, |file| {
+                    file.apply_batch_deferred(maintenance, entries, Some(self))
+                })?;
+            }
+        }
+        self.with_heap_mut(batch.table.id, |heap| {
+            for row in batch.rows {
+                heap.write_mvcc_ext(maintenance, row.row_id, row.header, &row.new_values, &[])?;
+            }
+            Ok(())
+        })
+    }
+
     fn queue_rollback_delete(
         &self,
         txn_id: u64,
@@ -2075,6 +2263,7 @@ impl Database {
         storage_id: u64,
         table: &Arc<TableSchema>,
         entry: (u64, MvccStoredRow),
+        header_only: bool,
         retained_index_entries: bool,
     ) -> Result<Option<MvccStoredRow>, QueryError> {
         use crate::engine::executor::mem_budget::{
@@ -2088,10 +2277,28 @@ impl Database {
             return Ok(Some(entry.1));
         }
         let row_bytes = estimate_row_bytes(&entry.1.values);
+        // Larger windows reduce repeat leaf writes for scattered deletes.
+        // Grow only a full spatial batch, never a small rollback. A denied
+        // reservation keeps the existing flush boundary. Durable progress,
+        // savepoints and repeated-row barriers still take precedence.
+        if let Some(batch) = pending.as_mut() {
+            if batch.row_limit == SPATIAL_ROLLBACK_ROWS
+                && Arc::ptr_eq(&batch.table, table)
+                && row_bytes <= ROLLBACK_DELETE_BATCH_BYTES
+                && (batch.rows.len() == batch.row_limit
+                    || batch.row_bytes.saturating_add(row_bytes) > batch.byte_limit)
+                && batch._scratch.try_grow_optional(
+                    3 * (3 * ROLLBACK_DELETE_BATCH_BYTES + SPATIAL_ROLLBACK_EXTRA),
+                )
+            {
+                batch.row_limit *= 4;
+                batch.byte_limit *= 4;
+            }
+        }
         if pending.as_ref().is_some_and(|batch| {
             !Arc::ptr_eq(&batch.table, table)
-                || batch.rows.len() == ROLLBACK_DELETE_BATCH_ROWS
-                || batch.row_bytes.saturating_add(row_bytes) > ROLLBACK_DELETE_BATCH_BYTES
+                || batch.rows.len() == batch.row_limit
+                || batch.row_bytes.saturating_add(row_bytes) > batch.byte_limit
         }) {
             self.flush_rollback_deletes(txn_id, pending)?;
         }
@@ -2099,7 +2306,7 @@ impl Database {
             if row_bytes > ROLLBACK_DELETE_BATCH_BYTES
                 || table.indexes.is_empty()
                 || table.indexes.iter().any(|index| {
-                    !index.index_type.eq_ignore_ascii_case("BTREE")
+                    (!index.index_type.eq_ignore_ascii_case("BTREE") && !index.is_spatial())
                         || index.has_expression_parts()
                         || index.state != crate::storage::schema::IndexState::Public
                 })
@@ -2114,7 +2321,18 @@ impl Database {
             ) else {
                 return Ok(Some(entry.1));
             };
+            let mut scratch = scratch;
+            let row_limit = if table.indexes.iter().any(|index| index.is_spatial())
+                && scratch.try_grow_optional(SPATIAL_ROLLBACK_EXTRA)
+            {
+                SPATIAL_ROLLBACK_ROWS
+            } else {
+                ROLLBACK_DELETE_BATCH_ROWS
+            };
             *pending = Some(RollbackDeleteBatch {
+                header_only,
+                row_limit,
+                byte_limit: ROLLBACK_DELETE_BATCH_BYTES,
                 storage_id,
                 table: table.clone(),
                 rows: Vec::new(),
@@ -2171,14 +2389,29 @@ impl Database {
                         });
                     }
                 }
-                entries.sort_unstable();
+                // Spatial compensation groups by destination page below.
+                if !index.is_spatial() {
+                    entries.sort_unstable();
+                }
                 let owner = if index.is_global() {
                     batch.table.id
                 } else {
                     batch.storage_id
                 };
                 self.with_index_dml(owner, &index.name, |file| {
-                    file.insert_entries_logged(maintenance, entries, false, Some(self))
+                    if index.is_spatial() {
+                        // Route through the ordinary spatial batch writer. It
+                        // bounds tree edits and logs redo-only page images for
+                        // compensation before any heap header becomes visible.
+                        file.insert_batch_deferred(
+                            maintenance,
+                            entries.into_iter().map(|e| (e.key, e.row_id)).collect(),
+                            false,
+                            Some(self),
+                        )
+                    } else {
+                        file.insert_entries_logged(maintenance, entries, false, Some(self))
+                    }
                 })?;
                 #[cfg(test)]
                 ROLLBACK_DELETE_INDEX_TEST_HOOK.with(|hook| {
@@ -2190,7 +2423,9 @@ impl Database {
         }
         self.with_heap_mut(batch.storage_id, |heap| {
             for (undo_id, row) in batch.rows {
-                if !heap.try_restore_delete_header(txn_id, undo_id, row.row_id, row.header)? {
+                if !batch.header_only
+                    || !heap.try_restore_delete_header(txn_id, undo_id, row.row_id, row.header)?
+                {
                     heap.write_mvcc_ext(maintenance, row.row_id, row.header, &row.values, &[])?;
                     continue;
                 }

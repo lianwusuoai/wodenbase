@@ -164,3 +164,42 @@ fn wkb_rejects_nan_coordinates_in_both_byte_orders_and_nested_geometries() {
     infinite[5..13].copy_from_slice(&f64::NEG_INFINITY.to_le_bytes());
     assert!(read_wkb(&infinite).is_err());
 }
+
+#[test]
+fn spatial_point_bounds_match_full_codec_and_srs_validation() {
+    let reference = |bytes: &[u8]| -> Result<Option<Mbr>, QueryError> {
+        let geometry = read_geometry(bytes)?;
+        sql::validate_geometry_srs(&geometry, "spatial index")?;
+        Ok(geometry.geom.mbr())
+    };
+    let check = |bytes: &[u8]| match (mbr_of(bytes), reference(bytes)) {
+        (Ok(a), Ok(b)) => assert_eq!(a, b),
+        (Err(a), Err(b)) => {
+            assert_eq!(a.code(), b.code());
+            assert_eq!(a.message(), b.message());
+        }
+        pair => panic!("inconsistent spatial point bounds {pair:?}"),
+    };
+    for srid in [0u32, 3857, 4326, u32::MAX] {
+        for (x, y) in [
+            (-0.0f64, 3.25f64),
+            (-185.0, 91.0),
+            (f64::INFINITY, 0.0),
+            (0.0, f64::NAN),
+        ] {
+            let mut bytes = srid.to_le_bytes().to_vec();
+            bytes.extend_from_slice(&[1, 1, 0, 0, 0]);
+            bytes.extend_from_slice(&x.to_le_bytes());
+            bytes.extend_from_slice(&y.to_le_bytes());
+            check(&bytes);
+            check(&bytes[..24]);
+            bytes.push(0);
+            check(&bytes);
+            let mut big = srid.to_le_bytes().to_vec();
+            big.extend_from_slice(&[0, 0, 0, 0, 1]);
+            big.extend_from_slice(&x.to_be_bytes());
+            big.extend_from_slice(&y.to_be_bytes());
+            check(&big);
+        }
+    }
+}

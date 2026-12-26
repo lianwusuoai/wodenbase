@@ -81,6 +81,25 @@ fn main() -> std::io::Result<()> {
         }
         return Ok(());
     }
+    // macOS counts reusable arena pages in resident size even after an
+    // idle collection. Let large transient buffers use direct mappings
+    // which mimalloc can unmap when released. Keep smaller pages pooled.
+    #[cfg(all(target_os = "macos", feature = "fast-alloc"))]
+    {
+        // libmimalloc-sys exposes the option API but not these two names.
+        // SAFETY: the option numbers and KiB units are specific to the
+        // linked 3.3.2 header. Set defaults before starting any workers,
+        // respecting explicit allocator settings and arena-only deployments.
+        unsafe {
+            const DISALLOW_OS_ALLOC: libmimalloc_sys::mi_option_t = 17;
+            const ARENA_MAX_OBJECT_SIZE: libmimalloc_sys::mi_option_t = 45;
+            if libmimalloc_sys::mi_version() == 30302
+                && !libmimalloc_sys::mi_option_is_enabled(DISALLOW_OS_ALLOC)
+            {
+                libmimalloc_sys::mi_option_set_default(ARENA_MAX_OBJECT_SIZE, 1024);
+            }
+        }
+    }
     wodenbase::util::system_memory::configure_allocator_page_policy();
     wodenbase::engine::initialize_server_status_clock();
     // Snapshot argv / exe path up front so a later `RESTART` can re-exec

@@ -584,10 +584,23 @@ transactional DD by object ID when a table is first resolved.
 `information_schema.WB_ENGINE_STATUS` exposes `catalog_cache_limit_bytes`, the catalog epoch,
 and the counts of transaction commits/rollbacks and DD mutation rows.
 
+On macOS, server builds using mimalloc 3.3.2 default to a 1 MiB arena
+object limit. Larger transient allocations can use direct OS mappings,
+so releasing them can reduce resident size even when workers remain parked.
+This is a process-wide allocator policy independent of the memory budget
+and idle collection. It can increase mapping calls for large allocations.
+An explicit `MIMALLOC_ARENA_MAX_OBJECT_SIZE` takes precedence (for example,
+`2G` restores the allocator's 64-bit default). Arena-only configurations
+retain their allocator settings.
+
 `idle_memory_reclaim` / `WB_IDLE_MEMORY_RECLAIM` is enabled by default. After
 all client SQL execution and result sending have been idle for 250 ms, if macOS
 `phys_footprint` or Linux private RSS exceeds 110% of `WB_MEMORY_TARGET`, a
-background thread releases pages the allocator has already freed. This idle
+background thread releases pages the allocator has already freed. A large
+spatial compensation batch or the release of a substantial spatial locator
+when recycling a table can also request one coalesced allocator sweep at the
+same idle boundary, even below the pressure threshold. The locator is a
+derived cache and is rebuilt on demand after table restoration. This idle
 allocator policy does not purge query threads or evict valid raw buffer pages
 just to meet its threshold. The `process_private_footprint` row of `SHOW WB MEMORY` and the
 `idle_memory_reclaim_*` metrics in `information_schema.WB_ENGINE_STATUS` can be used to

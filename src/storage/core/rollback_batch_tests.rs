@@ -641,6 +641,196 @@ fn rollback_chain_walk_accepts_millions_and_detects_long_cycles() {
 }
 
 #[test]
+fn spatial_update_rollback_distinct_rows_repeated_delta_and_savepoint() {
+    let _limit = BatchRecordLimit::scoped(73);
+    let dir = test_dir();
+    {
+        let engine = open_engine(dir.path(), DurabilityMode::Strict);
+        engine
+            .execute(
+                "CREATE TABLE rb(id INT PRIMARY KEY,g POINT NOT NULL SRID 0,SPATIAL INDEX sp(g))",
+            )
+            .unwrap();
+        let values = (0..550)
+            .map(|i| format!("({i},POINT({i},7))"))
+            .collect::<Vec<_>>()
+            .join(",");
+        engine
+            .execute(&format!("INSERT INTO rb VALUES {values}"))
+            .unwrap();
+        let db = engine.database();
+        db.checkpoint().unwrap();
+        let mut session = crate::engine::SessionContext::default();
+        let run = |session: &mut crate::engine::SessionContext, sql: &str| {
+            engine.execute_with_session(session, sql).unwrap();
+        };
+        let check = |session: &mut crate::engine::SessionContext, delta: i64| {
+            let sql = format!("SELECT id FROM rb FORCE INDEX(sp) WHERE MBRIntersects(g,ST_GeomFromText('LINESTRING({delta} 7,{} 7)')) AND ST_X(g)=id+{delta} ORDER BY id", delta+549);
+            let crate::engine::QueryResponse::ResultSet(result) = engine
+                .execute_with_session(session, &sql)
+                .unwrap()
+                .materialize()
+                .unwrap()
+            else {
+                panic!("expected rows")
+            };
+            assert_eq!(
+                result.rows,
+                (0..550).map(|i| vec![Value::Int(i)]).collect::<Vec<_>>()
+            );
+        };
+        run(&mut session, "BEGIN");
+        run(&mut session, "UPDATE rb SET g=POINT(id+1000,7)");
+        run(&mut session, "SAVEPOINT s");
+        run(&mut session, "UPDATE rb SET g=POINT(9000,7)");
+        run(&mut session, "UPDATE rb SET g=POINT(9100,7) WHERE id=549");
+        run(&mut session, "UPDATE rb SET g=POINT(9200,7) WHERE id=549");
+        run(&mut session, "ROLLBACK TO SAVEPOINT s");
+        check(&mut session, 1000);
+        run(&mut session, "ROLLBACK");
+        check(&mut session, 0);
+        // The update restore writes a compact header. A subsequent delete
+        // now owns the inline row image, not just a header undo record.
+        let table = db.table("test.rb").unwrap();
+        let txn = db.begin_txn().unwrap();
+        let row = db.scan_rows("test.rb", txn).unwrap()[0].row_id;
+        assert!(!db.with_heap_read(table.id, |heap| heap.has_reserved_undo_slot(row)).unwrap());
+        assert_eq!(db.delete_rows(txn, "test.rb", None, |_| Ok(true)).unwrap(), 550);
+        let observed = Arc::new(AtomicBool::new(false));
+        let flag = observed.clone();
+        ROLLBACK_DELETE_INDEX_TEST_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || flag.store(true, Ordering::Relaxed)));
+        });
+        db.rollback_txn(txn.txn_id).unwrap();
+        ROLLBACK_DELETE_INDEX_TEST_HOOK.with(|hook| *hook.borrow_mut() = None);
+        assert!(observed.load(Ordering::Relaxed), "inline deletes bypassed batch compensation");
+        check(&mut session, 0);
+        assert_physical_versions_match_visible(db);
+        db.check_consistency().unwrap();
+        db.checkpoint().unwrap();
+    }
+    let engine = open_engine(dir.path(), DurabilityMode::Strict);
+    let db = engine.database();
+    let table = db.table("test.rb").unwrap();
+    db.with_index_read(table.id, "sp", |file| {
+        file.validate_structure()?;
+        assert_eq!(file.entries()?.len(), 550);
+        Ok(())
+    })
+    .unwrap();
+    db.check_consistency().unwrap();
+}
+
+#[test]
+fn spatial_recycled_locator_rebuilds_after_flashback() {
+    let dir = test_dir();
+    let engine = open_engine(dir.path(), DurabilityMode::Strict);
+    engine
+        .execute("CREATE TABLE rb(id INT PRIMARY KEY, g POINT NOT NULL SRID 0, SPATIAL KEY sp(g))")
+        .unwrap();
+    engine
+        .execute("INSERT INTO rb VALUES (1,POINT(1,1)),(2,POINT(2,2))")
+        .unwrap();
+    let db = engine.database();
+    let table = db.table("test.rb").unwrap();
+    let handle = db.cached_index_handle(table.id, "sp").unwrap();
+    let release = || handle.read().spatial.as_ref().unwrap().release_idle_locator();
+    assert!(release() > 0);
+    engine.execute("INSERT INTO rb VALUES (3,POINT(3,3))").unwrap();
+    db.drop_table("test.rb").unwrap();
+    assert_eq!(release(), 0);
+    let candidate = db.recyclebin_entries().unwrap().pop().unwrap();
+    db.restore_recycled_table(&candidate.name(), None).unwrap();
+    engine.execute("DELETE FROM rb WHERE id=2").unwrap();
+    engine.execute("INSERT INTO rb VALUES (4,POINT(4,4))").unwrap();
+    db.with_index_read(table.id, "sp", |file| {
+        file.validate_structure()?;
+        assert_eq!(file.entries()?.len(), 3);
+        Ok(())
+    })
+    .unwrap();
+    db.check_consistency().unwrap();
+}
+
+#[test]
+fn spatial_delete_batch_rollback_restores_exact_membership_across_savepoint_and_restart() {
+    let _limit = BatchRecordLimit::scoped(97);
+    let dir = test_dir();
+    {
+        let engine = open_engine(dir.path(), DurabilityMode::Strict);
+        engine
+            .execute(
+                "CREATE TABLE rb(id INT PRIMARY KEY, g POINT NOT NULL SRID 0, SPATIAL KEY sp(g))",
+            )
+            .unwrap();
+        let values = (0..640)
+            .map(|i| format!("({i},POINT({},{}))", i % 7, i % 11))
+            .collect::<Vec<_>>()
+            .join(",");
+        engine
+            .execute(&format!("INSERT INTO rb VALUES {values}"))
+            .unwrap();
+        let db = engine.database();
+        db.checkpoint().unwrap();
+        let writer = db.begin_txn().unwrap();
+        db.delete_rows(writer, "test.rb", None, |row| Ok(row[0] == Value::Int(0)))
+            .unwrap();
+        let savepoint = db.statement_savepoint(writer.txn_id).unwrap();
+        assert_eq!(
+            db.delete_rows(writer, "test.rb", None, |_| Ok(true))
+                .unwrap(),
+            639
+        );
+        let observed = Arc::new(AtomicBool::new(false));
+        let flag = observed.clone();
+        ROLLBACK_DELETE_INDEX_TEST_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || flag.store(true, Ordering::Relaxed)));
+        });
+        db.rollback_to_statement_savepoint(writer.txn_id, savepoint)
+            .unwrap();
+        ROLLBACK_DELETE_INDEX_TEST_HOOK.with(|hook| *hook.borrow_mut() = None);
+        assert!(
+            observed.load(Ordering::Relaxed),
+            "did not enter batched compensation"
+        );
+        let table = db.table("test.rb").unwrap();
+        let index = table.indexes.iter().find(|i| i.is_spatial()).unwrap();
+        let mut expected = db
+            .scan_rows("test.rb", writer)
+            .unwrap()
+            .into_iter()
+            .map(|row| {
+                assert_ne!(row.values[0], Value::Int(0));
+                (table.index_key(index, &row.values).unwrap(), row.row_id)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(expected.len(), 639);
+        expected.sort();
+        db.with_index_read(table.id, "sp", |file| {
+            file.validate_structure()?;
+            let mut actual = file.entries()?;
+            actual.sort();
+            assert_eq!(actual, expected);
+            Ok(())
+        })
+        .unwrap();
+        db.rollback_txn(writer.txn_id).unwrap();
+        db.check_consistency().unwrap();
+        db.checkpoint().unwrap();
+    }
+    let engine = open_engine(dir.path(), DurabilityMode::Strict);
+    let db = engine.database();
+    let table = db.table("test.rb").unwrap();
+    db.with_index_read(table.id, "sp", |file| {
+        file.validate_structure()?;
+        assert_eq!(file.entries()?.len(), 640);
+        Ok(())
+    })
+    .unwrap();
+    db.check_consistency().unwrap();
+}
+
+#[test]
 fn rollback_delete_batches_preserve_snapshot_and_other_writers_repairs() {
     let _limit = BatchRecordLimit::scoped(64);
     let dir = test_dir();

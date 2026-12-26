@@ -3284,6 +3284,53 @@ fn secondary_index_rowid_reads_migrated_heap_row() {
 }
 
 #[test]
+fn spatial_online_compact_order_matches_general_sort_including_spill() {
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let db = open_relaxed_test_db(dir.path());
+    db.create_table(
+        "bounds",
+        vec![
+            primary_column("id", DataType::Int),
+            required_column(
+                "loc",
+                DataType::Geometry(crate::storage::schema::GeometrySubtype::Geometry, None),
+            ),
+        ],
+        vec!["id".into()],
+        vec![],
+    )
+    .unwrap();
+    let shapes = [
+        "POINT(-0 0)",
+        "POINT(-2.5 3.25)",
+        "LINESTRING(-2.5 3.25,2 7)",
+        "GEOMETRYCOLLECTION EMPTY",
+        "POLYGON((0 0,5 0,5 5,0 0))",
+    ]
+    .map(|wkt| Value::Geometry(crate::engine::geo::parse_wkt_internal(wkt, 0).unwrap()));
+    let txn = db.begin_txn().unwrap();
+    for start in (0..27000).step_by(1000) {
+        let rows = (start..start + 1000)
+            .map(|i| vec![Value::Int(i), shapes[i as usize % shapes.len()].clone()])
+            .collect();
+        db.insert_rows(txn, "test.bounds", rows).unwrap();
+    }
+    db.commit_txn(txn.txn_id).unwrap();
+    let table = db.table("test.bounds").unwrap();
+    let index = test_index("sp", &["loc"], "SPATIAL");
+    let stream = |mib: usize| {
+        db.online_index_entry_stream(&table, &index, 1, mib * 1024 * 1024)
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    };
+    let general = stream(1);
+    assert_eq!(general.len(), 27000);
+    assert_eq!(stream(2), general);
+    assert_eq!(stream(8), general);
+}
+
+#[test]
 fn spatial_index_search_over_persistent_pages() {
     let dir = tempfile::tempdir().unwrap();
     let db = Database::open(dir.path()).unwrap();
@@ -27568,6 +27615,23 @@ fn spatial_index_replica_replays_pages_and_preserves_old_snapshot() {
     master
         .execute("INSERT INTO spatial_repl VALUES(1,ST_GeomFromText('POINT(1 1)'))")
         .unwrap();
+    let values = (2..=33)
+        .map(|i| format!("({i},POINT(11,11))"))
+        .collect::<Vec<_>>()
+        .join(",");
+    master
+        .execute(&format!("INSERT INTO spatial_repl VALUES {values}"))
+        .unwrap();
+    let old_ids = |engine: &StorageQueryEngine, session: &mut SessionContext| {
+        let result = engine.execute_with_session(session,
+            "SELECT id FROM spatial_repl FORCE INDEX(sp) WHERE MBRIntersects(g,POINT(11,11)) ORDER BY id"
+        ).unwrap().materialize().unwrap();
+        let QueryResponse::ResultSet(rs) = result else {
+            panic!("expected ids")
+        };
+        rs.rows
+    };
+    let expected_ids = (2..=33).map(|i| vec![Value::Int(i)]).collect::<Vec<_>>();
     source.checkpoint().unwrap();
     copy_tree(master_dir.path(), replica_dir.path());
     let mut role = crate::repl::role::RoleState::new_standalone();
@@ -27608,6 +27672,12 @@ fn spatial_index_replica_replays_pages_and_preserves_old_snapshot() {
             "UPDATE spatial_repl SET g=ST_GeomFromText('POINT(10 10)') WHERE id=1",
         )
         .unwrap();
+    master
+        .execute_with_session(
+            &mut writer,
+            "DELETE FROM spatial_repl WHERE id BETWEEN 2 AND 33",
+        )
+        .unwrap();
     let mut applier = crate::repl::replica::applier::Applier::with_database(
         replica_dir.path(),
         target.wal_log(),
@@ -27625,11 +27695,13 @@ fn spatial_index_replica_replays_pages_and_preserves_old_snapshot() {
             applier.apply_chunk(&chunk, &role.node_uuid, 1).unwrap();
         }
         start = safe + 1;
+        assert_eq!(old_ids(&replica, &mut reader_session), expected_ids);
         assert_eq!(count(&replica, &mut reader_session), "1");
     }
     replica
         .execute_with_session(&mut reader_session, "COMMIT")
         .unwrap();
+    assert!(old_ids(&replica, &mut reader_session).is_empty());
     assert_eq!(count(&replica, &mut reader_session), "0");
     let result=replica.execute("SELECT id FROM spatial_repl_ddl FORCE INDEX(sp) WHERE MBRIntersects(g,ST_GeomFromText('POINT(1 1)'))").unwrap().materialize().unwrap();
     let QueryResponse::ResultSet(rs) = result else {

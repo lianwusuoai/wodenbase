@@ -8,6 +8,25 @@ static ONLINE_INDEX_TAIL_BYTES_PEAK: AtomicU64 = AtomicU64::new(0);
 static ONLINE_INDEX_LOG_BYTES_PEAK: AtomicU64 = AtomicU64::new(0);
 static ONLINE_INDEX_WRITE_DRAIN_US: AtomicU64 = AtomicU64::new(0);
 
+enum OnlineIndexStream {
+    General(Box<dyn Iterator<Item = Result<IndexEntry, QueryError>>>),
+    Bounds(std::vec::IntoIter<([u64; 4], RowId)>),
+}
+
+impl Iterator for OnlineIndexStream {
+    type Item = Result<IndexEntry, QueryError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::General(iter) => iter.next(),
+            Self::Bounds(iter) => iter.next().map(|(bounds, row_id)| Ok(IndexEntry {
+                key: TableSchema::spatial_key_from_bounds(bounds),
+                row_id,
+            })),
+        }
+    }
+}
+
 struct OnlineIndexTimer<'a>(&'a AtomicU64, Instant);
 impl Drop for OnlineIndexTimer<'_> {
     fn drop(&mut self) {
@@ -2382,6 +2401,69 @@ impl Database {
         }
     }
 
+    fn online_index_entry_stream(
+        &self,
+        table: &TableSchema,
+        index: &IndexSchema,
+        degree: usize,
+        scratch: usize,
+    ) -> Result<OnlineIndexStream, QueryError> {
+        // The four order-preserving coordinates and RowId compare exactly
+        // like the expanded key. Keep the online log, MVCC scan and final
+        // R-tree writer shared with the ordinary backfill.
+        let sorted = if index.is_spatial() && !index.is_global()
+            && index.predicate.is_none() && !index.has_expression_parts()
+            && index.columns.len() == 1 && scratch >= 2 * 1024 * 1024
+        {
+            type BoundsRow = ([u64; 4], RowId);
+            let expand = |(bounds, row_id): BoundsRow| IndexEntry {
+                key: TableSchema::spatial_key_from_bounds(bounds),
+                row_id,
+            };
+            let column = table.column_index(&index.columns[0])?;
+            let data_dir = self.data_dir();
+            // Reserve half for either parallel merge or the spill sorter.
+            // Drain the compact prefix on overflow without restarting the
+            // physical scan (which can race concurrent writes).
+            let limit = scratch / 2 / std::mem::size_of::<BoundsRow>();
+            let mut rows = Vec::with_capacity(limit);
+            let mut spill = None;
+            self.with_heap_read(table.id, |heap| {
+                heap.scan_mvcc_columns_until(&[column], &mut |row: ProjectedMvccStoredRow<'_>| {
+                    if !row.header.is_deleted() {
+                        let entry = (TableSchema::spatial_key_bounds(row.values.first())?, row.row_id);
+                        if spill.is_none() && rows.len() == limit {
+                            let mut sorter = IndexEntryExternalSorter::with_exact_run_bytes(scratch / 2);
+                            for item in std::mem::take(&mut rows) {
+                                sorter.push(data_dir, expand(item))?;
+                            }
+                            spill = Some(sorter);
+                        }
+                        if let Some(sorter) = &mut spill {
+                            sorter.push(data_dir, expand(entry))?;
+                        } else {
+                            rows.push(entry);
+                        }
+                    }
+                    Ok(false)
+                })
+            })?;
+            if let Some(sorter) = spill {
+                sorter.finish_with_degree(data_dir, degree)?
+            } else {
+                let _timer = IndexBuildSortTimer::start();
+                crate::util::par_sort::parallel_sort_unstable_dedup(&mut rows, degree);
+                return Ok(OnlineIndexStream::Bounds(rows.into_iter()));
+            }
+        } else {
+            self.collect_sorted_index_entries_with_degree(table, index, degree, scratch)?
+        };
+        Ok(OnlineIndexStream::General(match sorted {
+            SortedIndexEntries::Memory(entries) => Box::new(entries.into_iter().map(Ok)),
+            SortedIndexEntries::Spilled(runs) => Box::new(runs.into_merger()?),
+        }))
+    }
+
     fn build_online_index_targets(
         &self,
         targets: &mut [OnlineIndexTarget],
@@ -2469,29 +2551,31 @@ impl Database {
                     crate::engine::executor::mem_budget::query_mem_limit_bytes().max(minimum),
                     minimum,
                 )?;
-                let entries = self.collect_sorted_index_entries_with_degree(
+                let stream = self.online_index_entry_stream(
                     &table,
                     index,
                     options.effective_degree,
                     scratch,
                 )?;
                 let path = self.index_path_for_table_schema(&table, storage_id, &index.name);
-                let stream: Box<dyn Iterator<Item = Result<IndexEntry, QueryError>>> =
-                    match entries {
-                        SortedIndexEntries::Memory(entries) => {
-                            Box::new(entries.into_iter().map(Ok))
-                        }
-                        SortedIndexEntries::Spilled(runs) => Box::new(runs.into_merger()?),
-                    };
                 let _generation =
                     btree_logical_wal::LsnScope::new(Some(self.log.lock().last_lsn()));
-                let file = IndexFile::create_rebuilt_from_sorted_stream_with_durability(
-                    path,
-                    stream,
-                    self.log.clone(),
-                    self.config.durability,
-                    self.buffer_pool.clone(),
-                )?;
+                let file = match stream {
+                    OnlineIndexStream::Bounds(rows) => IndexFile::create_rebuilt_spatial(
+                        path,
+                        self.log.clone(),
+                        self.config.durability,
+                        self.buffer_pool.clone(),
+                        |tree| tree.build_compact(rows),
+                    )?,
+                    OnlineIndexStream::General(entries) => IndexFile::create_rebuilt_from_sorted_stream_with_durability(
+                        path,
+                        entries,
+                        self.log.clone(),
+                        self.config.durability,
+                        self.buffer_pool.clone(),
+                    )?,
+                };
                 file.flush()?;
                 target.file = Some(file);
             }

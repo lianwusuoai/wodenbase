@@ -205,6 +205,20 @@ pub(crate) fn to_text(internal: &[u8]) -> String {
 /// Only a valid empty geometry lacks an extent. A decode failure must
 /// abort maintenance instead of silently installing the empty sentinel.
 pub(crate) fn mbr_of(internal: &[u8]) -> Result<Option<Mbr>, QueryError> {
+    // A canonical, finite 2-D WKB point has no nested shape to validate.
+    // Keep the full codec for invalid inputs, other byte orders and SRIDs
+    // requiring axis or range checks, including their diagnostic ordering.
+    if internal.len() == 25 && internal[4..9] == [1, 1, 0, 0, 0] {
+        let x = f64::from_le_bytes(internal[9..17].try_into().unwrap());
+        let y = f64::from_le_bytes(internal[17..25].try_into().unwrap());
+        let srid = u32::from_le_bytes(internal[..4].try_into().unwrap());
+        if x.is_finite()
+            && y.is_finite()
+            && srs::require(srid, "spatial index")?.kind != srs::SrsKind::Geographic
+        {
+            return Ok(Some(Mbr::new(x, y, x, y)));
+        }
+    }
     let geometry = read_geometry(internal)?;
     sql::validate_geometry_srs(&geometry, "spatial index")?;
     Ok(geometry.geom.mbr())
