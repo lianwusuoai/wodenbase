@@ -2318,7 +2318,16 @@ impl BufferPool {
         self: &Arc<Self>,
         key: &PageKey,
     ) -> Result<Option<PinnedFrame>, QueryError> {
-        let Some(frame) = self.lookup_frame(key)? else {
+        self.try_pin_resident_page_ref(key.borrowed())
+    }
+
+    // Batch routing and sibling probes borrow the file identity. A resident
+    // frame already owns its key, even when the caller keeps the pin.
+    fn try_pin_resident_page_ref(
+        self: &Arc<Self>,
+        key: PageKeyRef<'_>,
+    ) -> Result<Option<PinnedFrame>, QueryError> {
+        let Some(frame) = self.lookup_frame_ref(key)? else {
             return Ok(None);
         };
         if !self.try_pin_existing(&frame, AccessIntent::Normal) {
@@ -2339,7 +2348,7 @@ impl BufferPool {
             self.promote_scan_origin(&frame);
         }
         record_query_buffer_hit();
-        self.shards[self.shard_index(key)].hits.add(1);
+        self.shards[self.shard_index_ref(key)].hits.add(1);
         if prefetch_hit {
             self.prefetch_hits.fetch_add(1, Ordering::Relaxed);
             self.record_prefetch_lead(&frame);

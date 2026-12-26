@@ -1160,3 +1160,205 @@ fn audit1109_buffered_single_insert_records_online_build_log() {
     take_txn_wal_entries(&log, 71);
     end_txn_wal_buffering(&log, 71);
 }
+
+fn density_fixture() -> (tempfile::TempDir, Arc<IndexFile>) {
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let log = Arc::new(parking_lot::Mutex::new(
+        LogManager::open(dir.path()).unwrap(),
+    ));
+    let pool = BufferPool::new(
+        4096,
+        log.clone(),
+        DurabilityMode::Relaxed,
+        Duration::from_secs(2),
+    );
+    let index = IndexFile::open_with_durability(
+        crate::storage::naming::index_object_path_by_id(dir.path(), 1, 1, 1, "density"),
+        log,
+        DurabilityMode::Relaxed,
+        pool,
+    )
+    .unwrap();
+    (dir, Arc::new(index))
+}
+
+#[test]
+fn btree_density_interleaved_local_appends() {
+    let (_dir, index) = density_fixture();
+    let mut expected = Vec::new();
+    for start in (0..4000).step_by(8) {
+        for lane in 0..6 {
+            let mut batch = Vec::new();
+            for seq in start..start + 8 {
+                let e = entry(
+                    vec![
+                        KeyPart::Int(lane),
+                        KeyPart::Int(seq / 7),
+                        KeyPart::Int(seq % 7),
+                    ],
+                    (lane * 4000 + seq) as u32,
+                );
+                batch.push((e.key, e.row_id));
+            }
+            expected.extend(batch.iter().cloned());
+            index.insert_batch_deferred(42, batch, false, None).unwrap();
+        }
+    }
+    expected.sort();
+    assert_eq!(index.entries().unwrap(), expected);
+    index.validate_structure().unwrap();
+    let mut page = Some(index.leftmost_leaf().unwrap());
+    let (mut used, mut pages) = (0, 0);
+    while let Some(id) = page {
+        let leaf = index.read_leaf(id).unwrap();
+        used += encoded_leaf_page_len(&leaf);
+        pages += 1;
+        page = leaf.next_leaf;
+    }
+    index.flush().unwrap();
+    IndexFile::validate(index.path.clone()).unwrap();
+    eprintln!("{pages} leaves, {used} bytes in use");
+    assert!(
+        used * 100 >= pages * PAGE_SIZE * 78,
+        "{pages} leaves, {}% occupied",
+        used * 100 / (pages * PAGE_SIZE)
+    );
+}
+
+fn wide_density_entry(n: u32) -> IndexEntry {
+    entry(
+        vec![KeyPart::Int(n.into()), KeyPart::Bytes(vec![7; 180])],
+        n,
+    )
+}
+
+fn prepare_density_pair(index: &IndexFile, sparse_left: bool) -> (Vec<IndexEntry>, u64, u64) {
+    let make = wide_density_entry;
+    let capacity =
+        (PAGE_SIZE - LEAF_HEADER_BYTES) / (encoded_index_entry_len(&make(0)) + SLOT_OFFSET_BYTES);
+    let mut expected: Vec<_> = (0..capacity as u32 * 2).map(|n| make(n * 2)).collect();
+    index.bulk_load_sorted(700, expected.clone()).unwrap();
+    let left = index.leftmost_leaf().unwrap();
+    let right = index.read_leaf(left).unwrap().next_leaf.unwrap();
+    let n = index.read_leaf(left).unwrap().entries.len();
+    assert_eq!(n, capacity);
+    assert_eq!(index.read_leaf(right).unwrap().entries.len(), n);
+    let offset = if sparse_left { 0 } else { n };
+    for e in expected.drain(offset + n / 3..offset + n) {
+        index.delete_with_txn(800, e.key, e.row_id).unwrap();
+    }
+    (expected, left, right)
+}
+
+#[test]
+fn btree_density_reuses_resident_sibling_space() {
+    let (_dir, index) = density_fixture();
+    let (mut expected, _, right) = prepare_density_pair(&index, true);
+    let before = index.next_page_id();
+    let first = index.read_leaf(right).unwrap().entries[0].clone();
+    let base = first.row_id.page_id * 32 + first.row_id.slot_id as u32;
+    for i in 0..8 {
+        let e = wide_density_entry(base + 1 + i * 2);
+        index.insert_with_txn(810, e.key.clone(), e.row_id).unwrap();
+        expected.push(e);
+    }
+    expected.sort();
+    assert_eq!(
+        index.entries().unwrap(),
+        expected
+            .into_iter()
+            .map(|e| (e.key, e.row_id))
+            .collect::<Vec<_>>()
+    );
+    index.validate_structure().unwrap();
+    index.flush().unwrap();
+    IndexFile::validate(index.path.clone()).unwrap();
+    assert_eq!(
+        index.next_page_id(),
+        before,
+        "a resident sibling has enough room"
+    );
+}
+
+#[test]
+fn btree_density_retries_changed_right_sibling_and_keeps_mvcc_bounds() {
+    let (_dir, index) = density_fixture();
+    let (mut expected, left, right) = prepare_density_pair(&index, false);
+    let before = index.next_page_id();
+    let removed = expected.pop().unwrap();
+    let peer = index.clone();
+    INDEX_STRUCTURE_PREPARED_TEST_HOOK.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move || {
+            peer.delete_with_txn(990, removed.key, removed.row_id)
+                .unwrap();
+        }));
+    });
+    let incoming = wide_density_entry(11);
+    index
+        .insert_with_txn(810, incoming.key.clone(), incoming.row_id)
+        .unwrap();
+    expected.push(incoming);
+    expected.sort();
+    assert_eq!(
+        index.entries().unwrap(),
+        expected
+            .into_iter()
+            .map(|e| (e.key, e.row_id))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(index.next_page_id(), before);
+    for id in [left, right] {
+        assert!(index.read_leaf(id).unwrap().page_max_trx_id >= 990);
+    }
+    index.validate_structure().unwrap();
+    index.flush().unwrap();
+    IndexFile::validate(index.path.clone()).unwrap();
+}
+
+#[test]
+fn btree_density_fences_partial_redistribution() {
+    for nth in [1, 2] {
+        let (_dir, index) = density_fixture();
+        prepare_density_pair(&index, false);
+        let incoming = [wide_density_entry(11)];
+        let run = SortedIndexEntryRun::prefix(&incoming);
+        assert!(index
+            .prepare_insert_structure(run)
+            .unwrap()
+            .unwrap()
+            .redistribution
+            .is_some());
+        INDEX_FAIL_WRITE_AFTER.with(|fail| fail.set(Some(nth)));
+        let result = index.insert_run_with_prepared_structure(810, run);
+        INDEX_FAIL_WRITE_AFTER.with(|fail| fail.set(None));
+        assert!(result.unwrap_err().message().contains("requires rebuild"));
+        assert!(index.path.with_extension("idx.failed").exists());
+        assert!(index.entries().is_err());
+    }
+}
+
+#[test]
+fn btree_density_sorted_fences_match_entry_order_including_row_ids() {
+    let entries = (0..36)
+        .map(|i| entry(vec![KeyPart::Int((i / 6).into())], i))
+        .collect::<Vec<_>>();
+    for fence in &entries {
+        let page = IndexInternalPage::new_generic(vec![fence.clone()], vec![11, 12]);
+        let bytes = encode_index_tree_page(&IndexPage::Internal(page)).unwrap();
+        let route = parse_raw_internal_route_page(&bytes).unwrap().unwrap();
+        for start in 0..entries.len() {
+            let slot = usize::from(&entries[start] >= fence);
+            for end in start + 1..=entries.len() {
+                let expected = if slot == 1 {
+                    end
+                } else {
+                    start + entries[start..end].partition_point(|x| x < fence)
+                };
+                assert_eq!(
+                    route.insert_run_end(&entries, start, end, slot).unwrap(),
+                    expected
+                );
+            }
+        }
+    }
+}
