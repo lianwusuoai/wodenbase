@@ -18570,6 +18570,110 @@ fn reclaimed_slots_in_older_pages_take_new_rows_before_the_tail() {
 }
 
 #[test]
+fn reopened_heap_batches_cold_discovery_without_skipping_late_holes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cold-discovery.heap");
+    let row = |id| vec![Value::Int(id), Value::String("x".repeat(8000))];
+    let holes = {
+        let heap = HeapFile::open(path.clone(), 1, test_log(dir.path())).unwrap();
+        let ids: Vec<_> = (0..160)
+            .map(|id| {
+                heap.insert_mvcc(1, RowHeader::visible(1), &row(id))
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(heap.page_count_relaxed(), 161);
+        let holes = [ids[69], ids[94], ids[95], ids[96], ids[158]];
+        for &id in &holes {
+            let deleted = RowHeader {
+                flags: MVCC_FLAG_DELETED,
+                ..RowHeader::visible(2)
+            };
+            heap.write_mvcc(2, id, deleted, &row(0)).unwrap();
+            assert!(heap.reclaim_slot_logged(id).unwrap());
+        }
+        heap.flush_dirty_pages().unwrap();
+        holes
+    };
+    let heap = HeapFile::open(path, 1, test_log(dir.path())).unwrap();
+    let before = heap.buffer_pool.snapshot();
+    for _ in 0..5 {
+        heap.discover_free_pages(
+            16,
+            8 * (PAGE_SIZE - PAGE_HEADER_SIZE - DEFAULT_HEAP_UPDATE_RESERVE_BYTES),
+        )
+        .unwrap();
+    }
+    let after = heap.buffer_pool.snapshot();
+    let rows = (200..205).map(row).collect::<Vec<_>>();
+    let inserted = heap
+        .insert_mvcc_batch(3, &[RowHeader::visible(3); 5], &rows, &[])
+        .unwrap();
+    assert_eq!(inserted, holes);
+    assert_eq!(heap.page_count_relaxed(), 161);
+    if cfg!(unix) {
+        assert!(
+            after.read_syscalls - before.read_syscalls < 40,
+            "discovery should coalesce reads across the cold prefix"
+        );
+    }
+}
+
+#[test]
+fn reopened_heap_discovery_respects_dirty_slots_and_rejects_corrupt_cold_pages() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("discovery-validation.heap");
+    let row = [Value::Int(1), Value::String("x".repeat(8000))];
+    let victim = {
+        let heap = HeapFile::open(path.clone(), 1, test_log(dir.path())).unwrap();
+        let mut ids = Vec::new();
+        for _ in 0..40 {
+            ids.push(heap.insert_mvcc(1, RowHeader::visible(1), &row).unwrap());
+        }
+        heap.flush_dirty_pages().unwrap();
+        ids[19]
+    };
+    let batch_bytes = 2 * (PAGE_SIZE - PAGE_HEADER_SIZE - DEFAULT_HEAP_UPDATE_RESERVE_BYTES);
+    {
+        let heap = HeapFile::open(path.clone(), 1, test_log(dir.path())).unwrap();
+        heap.buffer_pool
+            .set_capacity(8, Duration::from_secs(5))
+            .unwrap();
+        heap.discover_free_pages(8, batch_bytes).unwrap();
+        let deleted = RowHeader {
+            flags: MVCC_FLAG_DELETED,
+            ..RowHeader::visible(2)
+        };
+        heap.write_mvcc(2, victim, deleted, &row).unwrap();
+        assert!(heap.reclaim_slot_logged(victim).unwrap());
+        // Discard the immediate hint to exercise rediscovery when the
+        // authoritative page differs from the pre-purge disk image.
+        assert_eq!(heap.free_pages.take(), Some(victim.page_id));
+        heap.discover_free_pages(8, batch_bytes).unwrap();
+        heap.discover_free_pages(8, batch_bytes).unwrap();
+        assert_eq!(
+            heap.insert_mvcc(3, RowHeader::visible(3), &row).unwrap(),
+            victim
+        );
+        heap.flush_dirty_pages().unwrap();
+    }
+    let mut file = OpenOptions::new().write(true).open(&path).unwrap();
+    file.seek(SeekFrom::Start(
+        (12 * PAGE_SIZE + PAGE_HEADER_SIZE + SLOT_SIZE + 7) as u64,
+    ))
+    .unwrap();
+    file.write_all(&[0x5a]).unwrap();
+    file.sync_data().unwrap();
+    let heap = HeapFile::open(path, 1, test_log(dir.path())).unwrap();
+    heap.discover_free_pages(8, batch_bytes).unwrap();
+    let err = heap.discover_free_pages(8, batch_bytes).unwrap_err();
+    assert!(
+        err.message().contains("corrupt heap page checksum"),
+        "{err:?}"
+    );
+}
+
+#[test]
 fn reopened_heap_reuses_checkpointed_slots_for_single_and_batch_inserts() {
     let dir = tempfile::tempdir().unwrap();
     let row = |id: i64| vec![Value::Int(id), Value::String(format!("{id:064}"))];

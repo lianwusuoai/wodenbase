@@ -1093,6 +1093,74 @@ impl HeapFile {
         }
     }
 
+    /// After a run without candidates, check cold pages in contiguous reads
+    /// without displacing useful frames. Advance only past validated pages
+    /// with no FREE slots. A resident page, racing admission, or unavailable
+    /// scratch sends the remaining range through normal buffer-pool pins.
+    fn skip_full_heap_prefix(&self, budget: usize) -> Result<usize, QueryError> {
+        use crate::engine::executor::mem_budget::{
+            ControlledMemoryCategory, ControlledMemoryCharge,
+        };
+
+        let hints = &self.free_pages;
+        let mut first = hints.next_probe.load(Ordering::Relaxed);
+        let limit = hints.probe_end.min(first + budget as u64);
+        let count = (limit - first).min(64) as usize;
+        if count < 8
+            || !hints.last_probe_empty.load(Ordering::Relaxed)
+            || !hints.is_empty()
+            || self.remote.is_some()
+        {
+            return Ok(0);
+        }
+        let len = count * PAGE_SIZE;
+        let Some(_charge) =
+            ControlledMemoryCharge::try_new_optional(ControlledMemoryCategory::StorageScratch, len)
+        else {
+            return Ok(0);
+        };
+        let mut scratch = vec![0; len];
+        let mut skipped = 0;
+        while first < limit {
+            crate::engine::cancel::check_cancelled()?;
+            let n = count.min((limit - first) as usize);
+            let buf = &mut scratch[..n * PAGE_SIZE];
+            if !self
+                .buffer_pool
+                .try_read_cold_heap_range(&self.file_key, first, n, || {
+                    read_exact_at_counted(&self.file, buf, first * PAGE_SIZE as u64)
+                })?
+            {
+                break;
+            }
+            let mut full = 0;
+            for bytes in buf.chunks_exact(PAGE_SIZE) {
+                if !self.validate_heap_page_header_for_direct_scan(first + full, bytes)?
+                    || HeapPageView::from_validated(bytes).free_slot_count() != 0
+                {
+                    break;
+                }
+                full += 1;
+            }
+            // Another writer may have claimed part of the range during I/O.
+            // Never advance its cursor or lose a candidate at the boundary.
+            if full == 0
+                || hints
+                    .next_probe
+                    .compare_exchange(first, first + full, Ordering::Relaxed, Ordering::Relaxed)
+                    .is_err()
+            {
+                break;
+            }
+            first += full;
+            skipped += full as usize;
+            if full < n as u64 {
+                break;
+            }
+        }
+        Ok(skipped)
+    }
+
     /// Rediscover durable FREE slots on demand, outside the extension and
     /// page latches. The cursor only distributes work between writers. A
     /// concurrent change can make a hint stale, so placement still uses the
@@ -1117,7 +1185,10 @@ impl HeapFile {
             return Ok(());
         }
         let mut found = 0;
-        for _ in 0..budget {
+        let mut loaded = Vec::new();
+        let mut expected = None;
+        let skipped = self.skip_full_heap_prefix(budget)?;
+        for pos in skipped..budget {
             crate::engine::cancel::check_cancelled()?;
             let Ok(id) =
                 hints
@@ -1128,28 +1199,35 @@ impl HeapFile {
             else {
                 break;
             };
-            let free = {
-                let pinned = self
-                    .buffer_pool
-                    .pin_page_with_intent_ref(self.page_key_ref(id), AccessIntent::Maintenance)?;
-                pinned.with_heap_raw_bytes_cached(
-                    self.verified_direct_checksums.as_ref(),
-                    |page| {
-                        let page = page.ok_or_else(|| {
-                            error(
-                                crate::error::catalog::ER_GET_ERRNO,
-                                "allocated heap page is missing",
-                            )
-                        })?;
-                        Ok((0..page.slot_count)
-                            .filter(|i| {
-                                page.bytes[PAGE_HEADER_SIZE + i * SLOT_SIZE + 4] & ROW_FLAG_FREE
-                                    != 0
-                            })
-                            .count())
-                    },
-                )?
+            // Prefetch never claims a slot or advances the cursor. Release
+            // speculative pins if another writer took the next page.
+            if expected != Some(id) {
+                loaded.clear();
+            }
+            expected = Some(id + 1);
+            let end = if budget <= 4 {
+                id + 1
+            } else {
+                hints.probe_end.min(id + (budget - pos) as u64)
             };
+            let pinned = self.buffer_pool.pin_batched_scan_page(
+                self.page_key_ref(id),
+                end,
+                AccessIntent::Maintenance,
+                &mut loaded,
+            )?;
+            let free = pinned.with_heap_raw_bytes_cached(
+                self.verified_direct_checksums.as_ref(),
+                |page| {
+                    page.map(|view| view.free_slot_count()).ok_or_else(|| {
+                        error(
+                            crate::error::catalog::ER_GET_ERRNO,
+                            "allocated heap page is missing",
+                        )
+                    })
+                },
+            )?;
+            drop(pinned);
             if free != 0 {
                 hints.offer(id as u32);
                 found += free;
@@ -1158,6 +1236,7 @@ impl HeapFile {
                 }
             }
         }
+        hints.last_probe_empty.store(found == 0, Ordering::Relaxed);
         Ok(())
     }
 
@@ -1447,8 +1526,11 @@ impl HeapFile {
             take_latch_for!(page_id);
             Page::new()
         } else {
-            self.read_page_for_modify(page_id)?
+            self.with_page(page_id, |view| Page::from_validated_view(view, 0))?
         };
+        // Inserts consume FREE entries in order. The private image cannot
+        // gain holes until publication, even when compaction moves bodies.
+        let mut slot_start = 0;
         let mut touched_pages = BTreeMap::new();
         let mut reused_pages = Vec::new();
         let mut row_ids = Vec::with_capacity(rows.len());
@@ -1472,7 +1554,7 @@ impl HeapFile {
             let slot_id = match if append_only_page {
                 page.insert_append_only_with_reserve(&payload, self.update_reserve_bytes)
             } else {
-                page.insert_with_reserve(&payload, self.update_reserve_bytes)
+                page.insert_from_slot(&payload, self.update_reserve_bytes, slot_start)
             } {
                 Some(slot_id) => slot_id,
                 None => {
@@ -1480,11 +1562,18 @@ impl HeapFile {
                     // usable hints on the next one. Keep any remaining FREE
                     // slots advertised for smaller rows.
                     if reused_pages.last() == Some(&(page_id as u32))
-                        && !page.slots.iter().any(|slot| slot.flags & ROW_FLAG_FREE != 0)
+                        && !page
+                            .slots
+                            .iter()
+                            .any(|slot| slot.flags & ROW_FLAG_FREE != 0)
                     {
                         reused_pages.pop();
                     }
-                    touched_pages.insert(page_id, page);
+                    // If even the first row did not fit the old tail, it
+                    // needs neither an image in the WAL nor a dirty store.
+                    if idx != 0 {
+                        touched_pages.insert(page_id, page);
+                    }
                     loop {
                         // Reclaimed slots are useful to multi-row INSERT too.
                         // Stage reused pages in the same atomic WAL batch.
@@ -1497,7 +1586,12 @@ impl HeapFile {
                             }
                             take_latch_for!(reclaimed);
                             page_id = reclaimed;
-                            page = self.read_page_for_modify(page_id)?;
+                            page = self.with_page(page_id, |view| {
+                                Page::from_validated_view(
+                                    view,
+                                    payload.len() + self.update_reserve_bytes,
+                                )
+                            })?;
                             append_only_page = false;
                             if let Some(slot) =
                                 page.insert_with_reserve(&payload, self.update_reserve_bytes)
@@ -1529,6 +1623,7 @@ impl HeapFile {
                     }
                 }
             };
+            slot_start = usize::from(slot_id) + 1;
             let row_id = RowId {
                 page_id: page_id as u32,
                 slot_id,
@@ -6695,6 +6790,13 @@ impl<'a> HeapPageView<'a> {
         }
     }
 
+    fn free_slot_count(&self) -> usize {
+        self.bytes[PAGE_HEADER_SIZE..PAGE_HEADER_SIZE + self.slot_count * SLOT_SIZE]
+            .chunks_exact(SLOT_SIZE)
+            .filter(|slot| slot[4] & ROW_FLAG_FREE != 0)
+            .count()
+    }
+
     fn payload(&self, slot_id: usize) -> Result<Option<&'a [u8]>, QueryError> {
         if slot_id >= self.slot_count || slot_id > u16::MAX as usize {
             return Ok(None);
@@ -7679,7 +7781,23 @@ impl Page {
                 "corrupt heap slot directory",
             ));
         }
-        let mut slots = Vec::new();
+        Self::from_validated_view(HeapPageView::from_validated(buf), 0)
+    }
+
+    /// Materialize a batch writer's private image once. The borrowed view
+    /// has passed the frame's epoch-aware header and checksum checks. Still
+    /// validate every live slot before moving or compacting row bodies.
+    fn from_validated_view(
+        view: HeapPageView<'_>,
+        required_for_reuse: usize,
+    ) -> Result<Self, QueryError> {
+        let HeapPageView {
+            bytes: buf,
+            slot_count,
+        } = view;
+        let free_start = read_u16(buf, 22);
+        let free_end = read_u16(buf, 24);
+        let mut slots = Vec::with_capacity(slot_count);
         let mut deleted_count: u16 = 0;
         for idx in 0..slot_count {
             let base = PAGE_HEADER_SIZE + idx * SLOT_SIZE;
@@ -7701,13 +7819,26 @@ impl Page {
             }
             slots.push(slot);
         }
-        Ok(Self {
+        let mut page = Self {
             free_start,
             free_end,
             slots,
-            data: buf.to_vec(),
+            data: Vec::new(),
             deleted_count,
-        })
+        };
+        // When the first reused slot already requires compaction, copy
+        // directly from the frame instead of cloning a whole page first.
+        if page.free_space() < required_for_reuse
+            && page
+                .slots
+                .iter()
+                .any(|slot| slot.flags & ROW_FLAG_FREE != 0)
+        {
+            page.compact_from(buf);
+        } else {
+            page.data = buf.to_vec();
+        }
+        Ok(page)
     }
 
     fn encode(&self) -> Vec<u8> {
@@ -7782,18 +7913,20 @@ impl Page {
     }
 
     fn insert_with_reserve(&mut self, payload: &[u8], reserve_bytes: usize) -> Option<u16> {
-        // Post rowid-6bytes refactor: only slots marked `ROW_FLAG_FREE`
-        // are reusable. `ROW_FLAG_DELETED` slots are tombstones that
-        // still hold the deleted row payload for MVCC visibility and
-        // may have dangling secondary-index entries; reusing them
-        // without the index-purge / slot-reclaim pass would let stale
-        // index entries mis-point at a new row. M1 never produces
-        // FREE slots, so this path always appends fresh — M2 will
-        // wire up the reclaim mechanism.
-        let reusable = self
-            .slots
+        self.insert_from_slot(payload, reserve_bytes, 0)
+    }
+
+    fn insert_from_slot(
+        &mut self,
+        payload: &[u8],
+        reserve_bytes: usize,
+        start: usize,
+    ) -> Option<u16> {
+        // Only purge can make a tombstone safe to reuse.
+        let reusable = self.slots[start..]
             .iter()
-            .position(|slot| slot.flags & ROW_FLAG_FREE != 0);
+            .position(|slot| slot.flags & ROW_FLAG_FREE != 0)
+            .map(|index| start + index);
         self.insert_with_reusable(payload, reserve_bytes, reusable)
     }
 
@@ -8190,10 +8323,15 @@ impl Page {
     }
 
     fn compact(&mut self) {
+        let old = std::mem::take(&mut self.data);
+        self.compact_from(&old);
+    }
+
+    fn compact_from(&mut self, old: &[u8]) {
         let mut data = vec![0; PAGE_SIZE];
         // Compaction moves row bodies, not the page's WAL identity. Preserving
         // the header also distinguishes initialized pages from new zero pages.
-        data[..PAGE_HEADER_SIZE].copy_from_slice(&self.data[..PAGE_HEADER_SIZE]);
+        data[..PAGE_HEADER_SIZE].copy_from_slice(&old[..PAGE_HEADER_SIZE]);
         let mut free_end = PAGE_SIZE as u16;
         // Reclaimed pages often need compaction on first reuse. Copy each
         // live body directly from the old image without allocating per row.
@@ -8204,8 +8342,7 @@ impl Page {
             let src = slot.offset as usize;
             free_end -= slot.len;
             let dst = free_end as usize;
-            data[dst..dst + slot.len as usize]
-                .copy_from_slice(&self.data[src..src + slot.len as usize]);
+            data[dst..dst + slot.len as usize].copy_from_slice(&old[src..src + slot.len as usize]);
             slot.offset = free_end;
         }
         self.data = data;
@@ -8224,6 +8361,32 @@ mod page_patch_tests {
             .insert_with_reserve(payload, 0)
             .expect("page has room for the test payload");
         (page, slot_id)
+    }
+
+    #[test]
+    fn reopened_heap_batch_matches_generic_reuse_through_compaction_and_append() {
+        let reserve = DEFAULT_HEAP_UPDATE_RESERVE_BYTES;
+        let mut generic = Page::new();
+        for i in 0..60 {
+            generic.insert_with_reserve(&[i; 248], reserve).unwrap();
+        }
+        for slot in [0, 3, 20, 23, 59] {
+            generic.mark_slot_free(slot).unwrap();
+        }
+        let bytes = generic.encode();
+        let mut batch =
+            Page::from_validated_view(HeapPageView::from_validated(&bytes), 400 + reserve).unwrap();
+        let mut start = 0;
+        for len in [400, 131, 80, 205, 90, 100, 700] {
+            let payload = vec![42; len];
+            let expected = generic.insert_with_reserve(&payload, reserve);
+            assert_eq!(batch.insert_from_slot(&payload, reserve, start), expected);
+            assert_eq!(batch.encode(), generic.encode());
+            if let Some(id) = expected {
+                start = usize::from(id) + 1;
+            }
+        }
+        assert_eq!(start, 61);
     }
 
     #[test]
