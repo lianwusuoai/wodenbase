@@ -461,6 +461,22 @@ can close immediately.
   index staging files matching that index's atomic-write PID/sequence names.
   Unpublished staging files never replace a missing or invalid recovery proof.
 
+### BTREE Leaf Splits
+
+By default, an overflowing BTREE leaf uses the insertion position to choose a
+split point. Inserts near the end of a local key range can leave room for
+further growth even when other ranges follow it. For interior inserts, the
+engine can redistribute entries across a sparse, resident sibling under the
+same parent before allocating another page. The engine checks the encoded
+size of each resulting page. Existing pages need no conversion or rebuild.
+
+Set `WB_INDEX_FILLFACTOR` to a percentage to request a fixed target for the
+bytes retained on the left side of a split. The engine reads this environment
+variable once per process at the first split decision. Values that parse as
+an unsigned byte are clamped to 10–95. A value of `50` selects the previous
+balanced policy and bypasses insert-time redistribution. The target does
+not guarantee a minimum occupancy or change bulk loading.
+
 ### Online BTREE Index Diagnostics
 
 `information_schema.WB_ENGINE_STATUS` exposes `online_index_prepare_us`,

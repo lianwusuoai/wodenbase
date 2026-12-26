@@ -611,12 +611,23 @@ struct PreparedIndexInsert {
     path: Vec<(u64, usize)>,
     leaf_id: u64,
     leaf: IndexLeafPage,
+    split: Option<usize>,
+    redistribution: Option<Box<PreparedLeafRedistribution>>,
     duplicate: bool,
     consumed: usize,
     _merge_charge: Option<crate::engine::executor::mem_budget::ControlledMemoryCharge>,
     next_page: u64,
     free_page: Option<u64>,
     root_page: u64,
+}
+
+#[derive(Debug)]
+struct PreparedLeafRedistribution {
+    sibling_id: u64,
+    sibling: IndexLeafPage,
+    parent_id: u64,
+    parent: IndexInternalPage,
+    _charge: crate::engine::executor::mem_budget::ControlledMemoryCharge,
 }
 
 #[derive(Debug)]
@@ -7577,33 +7588,46 @@ impl IndexFile {
                     leaf_image = IndexLeafPage::new_with_resolved_layout(merged, next_leaf);
                     leaf_image.set_page_max_trx_id(bound);
                     duplicate &= !changed;
-                    if encoded_leaf_page_len(&leaf_image) > PAGE_SIZE {
-                        let split =
-                            split_entries_at_pct(&leaf_image.entries, index_fillfactor_pct());
-                        // Generic sizes are an upper bound for every resolved
-                        // layout. Oversized records or biased fill factors may
-                        // require more than two pages: keep their single-entry
-                        // oracle instead of publishing an overfull split.
-                        let fits = |entries: &[IndexEntry]| {
-                            IndexLeafPage::compute_encoded_size(entries, KEY_LAYOUT_GENERIC, None)
-                                <= PAGE_SIZE
-                        };
-                        if !fits(&leaf_image.entries[..split])
-                            || !fits(&leaf_image.entries[split..])
-                        {
-                            return Ok(None);
-                        }
-                    }
                 } else {
                     consumed = 1;
                 }
             }
         }
-        let allocations = if duplicate || encoded_leaf_page_len(&leaf_image) <= PAGE_SIZE {
-            0
-        } else {
-            allocations
-        };
+
+        // All optional work happens under the shared topology guard. The
+        // sibling, if used, joins the same epoch check as the routed leaf.
+        let mut split = None;
+        let mut redistribution = None;
+        if !duplicate && encoded_leaf_page_len(&leaf_image) > PAGE_SIZE {
+            let incoming = &run.0[consumed - 1];
+            let preferred = insert_split_preference(&leaf_image.entries, incoming, consumed);
+            // Don't fill a neighboring range's growing edge with records
+            // from this one. Prefer redistribution for interior inserts.
+            if preferred.is_none() && !path.is_empty() {
+                let parent = path.len() - 1;
+                if let Some((plan, pin, epoch)) = self.prepare_leaf_redistribution(
+                    &pins[parent],
+                    path[parent].1,
+                    leaf,
+                    &mut leaf_image,
+                    incoming,
+                )? {
+                    // The metadata pin follows the route pins and has no epoch.
+                    pins.insert(route_epochs.len(), pin);
+                    route_epochs.push(epoch);
+                    redistribution = Some(plan);
+                }
+            }
+            if redistribution.is_none() {
+                split = leaf_split_position(&leaf_image.entries, preferred);
+                if split.is_none() {
+                    // A batch may need more than two pages. Retry just its
+                    // first entry through the single-entry oracle.
+                    return Ok(None);
+                }
+            }
+        }
+        let allocations = if split.is_some() { allocations } else { 0 };
         let mut free_cursor = free;
         let mut next_cursor = next;
         for _ in 0..allocations {
@@ -7636,6 +7660,8 @@ impl IndexFile {
             path,
             leaf_id: leaf,
             leaf: leaf_image,
+            split,
+            redistribution,
             duplicate,
             consumed,
             _merge_charge: merge_charge,
@@ -7709,10 +7735,22 @@ impl IndexFile {
                     return Ok(prepared.consumed);
                 }
                 let consumed = prepared.consumed;
-                if encoded_leaf_page_len(&prepared.leaf) <= PAGE_SIZE {
-                    self.write_page(txn_id, prepared.leaf_id, IndexPage::Leaf(prepared.leaf))?;
+                if let Some(plan) = prepared.redistribution {
+                    self.with_structural_recovery(|| {
+                        self.write_page(txn_id, plan.sibling_id, IndexPage::Leaf(plan.sibling))?;
+                        self.write_page(txn_id, prepared.leaf_id, IndexPage::Leaf(prepared.leaf))?;
+                        self.write_page(txn_id, plan.parent_id, IndexPage::Internal(plan.parent))
+                    })?;
+                } else if let Some(split) = prepared.split {
+                    self.split_leaf(
+                        txn_id,
+                        prepared.leaf_id,
+                        prepared.leaf,
+                        prepared.path,
+                        split,
+                    )?;
                 } else {
-                    self.split_leaf(txn_id, prepared.leaf_id, prepared.leaf, prepared.path)?;
+                    self.write_page(txn_id, prepared.leaf_id, IndexPage::Leaf(prepared.leaf))?;
                 }
                 return Ok(consumed);
             }
@@ -7766,7 +7804,14 @@ impl IndexFile {
         if encoded_leaf_page_len(&leaf) <= PAGE_SIZE {
             self.write_page(txn_id, leaf_id, IndexPage::Leaf(leaf))?;
         } else {
-            self.split_leaf(txn_id, leaf_id, leaf, path)?;
+            let preferred = insert_split_preference(&leaf.entries, &entry, 1);
+            let split = leaf_split_position(&leaf.entries, preferred).ok_or_else(|| {
+                error(
+                    crate::error::catalog::ER_TOO_BIG_ROWSIZE,
+                    "index leaf cannot be split into two fitting pages",
+                )
+            })?;
+            self.split_leaf(txn_id, leaf_id, leaf, path, split)?;
         }
         if flush_strict {
             self.mark_dirty()?;
@@ -10597,7 +10642,7 @@ impl IndexFile {
                 path.truncate(level);
                 let Some(pinned) = self
                     .buffer_pool
-                    .try_pin_resident_page(&self.page_key(page_id))?
+                    .try_pin_resident_page_ref(self.page_key_ref(page_id))?
                 else {
                     // Never wait for cold admission with ancestor pins held.
                     // Point navigation proves only the first entry's route;
@@ -10741,21 +10786,133 @@ impl IndexFile {
         }
     }
 
+    /// Reuse a sparse resident neighbor without pulling a cold page into
+    /// the split path. Keep both pages in the same parent so only one fence
+    /// changes. A hot neighbor, a widened encoding or a full parent simply
+    /// leaves the original split available.
+    fn prepare_leaf_redistribution(
+        &self,
+        parent_pin: &PinnedFrame,
+        child: usize,
+        leaf_id: u64,
+        leaf: &mut IndexLeafPage,
+        incoming: &IndexEntry,
+    ) -> Result<Option<(Box<PreparedLeafRedistribution>, PinnedFrame, u64)>, QueryError> {
+        use crate::engine::executor::mem_budget::{
+            ControlledMemoryCategory, ControlledMemoryCharge,
+        };
+
+        // The route is already pinned by the caller. Read only the pointer
+        // immediately to the left, not every separator in the parent.
+        let parent_id = parent_pin.frame.key.page_id;
+        let neighbors = parent_pin.with_index_raw_bytes(|bytes| {
+            let Some(page) = parse_raw_internal_route_page(bytes)? else {
+                return Ok([None, None]);
+            };
+            let left = match child {
+                0 => None,
+                1 => Some(page.first_child),
+                _ => {
+                    let (_, mut cursor) = page.separator_le_at(
+                        child - 2,
+                        &incoming.key,
+                        incoming.row_id,
+                        page.header.fast_scalar_target(&incoming.key),
+                    )?;
+                    Some(read_u64_checked(page.header.payload, &mut cursor)?)
+                }
+            };
+            let right = if child < page.header.count {
+                leaf.next_leaf
+            } else {
+                None
+            };
+            Ok([left, right])
+        })?;
+        for (side, id) in neighbors.into_iter().enumerate() {
+            let Some(id) = id else { continue };
+            let Some(pin) = self
+                .buffer_pool
+                .try_pin_resident_page_ref(self.page_key_ref(id))?
+            else {
+                continue;
+            };
+            // Count live slots, not the high-water mark left by deletes.
+            // Leave at least a quarter page of slack across the pair to
+            // amortize a two-leaf rewrite under subsequent inserts.
+            let (live, epoch) = pin.with_index_raw_bytes(|bytes| {
+                Ok((
+                    raw_leaf_live_encoded_len_and_count(bytes)?.0,
+                    pin.frame.dirty_epoch.load(Ordering::Acquire),
+                ))
+            })?;
+            if live > PAGE_SIZE / 2 || live + leaf.cached_size > PAGE_SIZE * 7 / 4 {
+                continue;
+            }
+            let Some(charge) = ControlledMemoryCharge::try_new_optional(
+                ControlledMemoryCategory::StorageScratch,
+                32 * PAGE_SIZE,
+            ) else {
+                return Ok(None);
+            };
+            let sibling = self.read_leaf(id)?;
+            let mut parent = self.read_internal(parent_id)?;
+            let (left, right, left_id, right_id, fence) = if side == 0 {
+                (&sibling, &*leaf, id, leaf_id, child - 1)
+            } else {
+                (&*leaf, &sibling, leaf_id, id, child)
+            };
+            if left.entries.is_empty()
+                || right.entries.is_empty()
+                || left.next_leaf != Some(right_id)
+                || parent.children.get(fence..=fence + 1) != Some(&[left_id, right_id])
+                || left.entries.last() >= right.entries.first()
+            {
+                continue;
+            }
+            let bound = left.page_max_trx_id.max(right.page_max_trx_id);
+            let mut entries = Vec::with_capacity(left.entries.len() + right.entries.len());
+            entries.extend_from_slice(&left.entries);
+            entries.extend_from_slice(&right.entries);
+            let mid = split_entries_at_pct(&entries, 50);
+            let tail = entries.split_off(mid);
+            let mut a = IndexLeafPage::new_with_resolved_layout(entries, Some(right_id));
+            let mut b = IndexLeafPage::new_with_resolved_layout(tail, right.next_leaf);
+            if a.cached_size > PAGE_SIZE * 7 / 8 || b.cached_size > PAGE_SIZE * 7 / 8 {
+                continue;
+            }
+            parent.keys[fence] = b.entries[0].clone();
+            if encoded_internal_page_len(&parent) > PAGE_SIZE {
+                continue;
+            }
+            a.set_page_max_trx_id(bound);
+            b.set_page_max_trx_id(bound);
+            let (local, sibling) = if side == 0 { (b, a) } else { (a, b) };
+            *leaf = local;
+            let plan = Box::new(PreparedLeafRedistribution {
+                sibling_id: id,
+                sibling,
+                parent_id,
+                parent,
+                _charge: charge,
+            });
+            return Ok(Some((plan, pin, epoch)));
+        }
+        Ok(None)
+    }
+
     fn split_leaf(
         &self,
         txn_id: u64,
         page_id: u64,
         leaf: IndexLeafPage,
         path: Vec<(u64, usize)>,
+        split: usize,
     ) -> Result<(), QueryError> {
-        let split = leaf_split_position(&leaf.entries, index_fillfactor_pct()).ok_or_else(|| {
-            error(
-                crate::error::catalog::ER_TOO_BIG_ROWSIZE,
-                "index leaf cannot be split into two fitting pages",
-            )
-        })?;
         validate_btree_insert_key(&leaf.entries[split].key)?;
-        self.with_structural_recovery(|| self.split_leaf_guarded(txn_id, page_id, leaf, path, split))
+        self.with_structural_recovery(|| {
+            self.split_leaf_guarded(txn_id, page_id, leaf, path, split)
+        })
     }
 
     fn split_leaf_guarded(
@@ -13356,7 +13513,50 @@ fn split_entries_at_pct(entries: &[IndexEntry], pct: u8) -> usize {
     entries.len() / 2
 }
 
-fn leaf_split_position(entries: &[IndexEntry], fillfactor: u8) -> Option<usize> {
+/// The end of a growing key range need not be the tree's right edge.
+/// Bias only at overflow, never track insert direction on ordinary writes.
+/// For a sorted run inside a leaf, put the cold suffix on its own side
+/// of the fence so the next local append can grow up to that fence.
+fn insert_split_preference(
+    entries: &[IndexEntry],
+    incoming: &IndexEntry,
+    consumed: usize,
+) -> Option<usize> {
+    if let Some(pct) = index_fillfactor_pct() {
+        return Some(split_entries_at_pct(entries, pct));
+    }
+    let end = entries.partition_point(|e| e <= incoming);
+    if end == 1 {
+        Some(split_entries_at_pct(entries, 10))
+    } else if end == entries.len() {
+        Some(split_entries_at_pct(entries, 90))
+    } else if end * 2 < entries.len() || (consumed == 1 && !ends_key_prefix(entries, end)) {
+        // A single interior key, even near the high end, is weak evidence
+        // of growth. Keep the balanced policy available for random writes.
+        None
+    } else if end * 10 >= entries.len() * 9 {
+        Some(split_entries_at_pct(entries, 90))
+    } else {
+        Some(end)
+    }
+}
+
+fn ends_key_prefix(entries: &[IndexEntry], end: usize) -> bool {
+    if end < 2 || end >= entries.len() {
+        return false;
+    }
+    let previous = &entries[end - 2].key.0;
+    let last = &entries[end - 1].key.0;
+    let next = &entries[end].key.0;
+    previous
+        .iter()
+        .zip(last)
+        .zip(next)
+        .take_while(|((a, b), _)| a == b)
+        .any(|((_, b), c)| b != c)
+}
+
+fn leaf_split_position(entries: &[IndexEntry], preferred: Option<usize>) -> Option<usize> {
     if entries.len() < 2 {
         return None;
     }
@@ -13364,7 +13564,7 @@ fn leaf_split_position(entries: &[IndexEntry], fillfactor: u8) -> Option<usize> 
         let (layout, _, aux) = resolve_entry_layout_full(KEY_LAYOUT_GENERIC, 0, None, keys);
         IndexLeafPage::compute_encoded_size(keys, layout, aux) <= PAGE_SIZE
     };
-    let preferred = split_entries_at_pct(entries, fillfactor);
+    let preferred = preferred.unwrap_or_else(|| split_entries_at_pct(entries, 50));
     fitting_split(entries, preferred, 1, entries.len() - 1, 0, fits)
 }
 
@@ -13427,7 +13627,7 @@ mod index_page_admission_tests {
 
         let entries = vec![entry(1, max_payload), entry(2, 7000), entry(3, 4000), entry(4, 1000)];
         assert_eq!(split_entries_at_pct(&entries, 90), 3);
-        let split = leaf_split_position(&entries, 90).unwrap();
+        let split = leaf_split_position(&entries, Some(split_entries_at_pct(&entries, 90))).unwrap();
         assert_ne!(split, 3);
         assert!(IndexLeafPage::compute_encoded_size(&entries[..split], KEY_LAYOUT_GENERIC, None) <= PAGE_SIZE);
         assert!(IndexLeafPage::compute_encoded_size(&entries[split..], KEY_LAYOUT_GENERIC, None) <= PAGE_SIZE);
@@ -13447,25 +13647,16 @@ mod index_page_admission_tests {
     }
 }
 
-/// Process-wide leaf split fill-factor (percent of bytes that stay on
-/// the left half after a split). 50 = balanced 50/50 (the existing
-/// behaviour). 90 = "right-insert friendly": the right half starts
-/// nearly empty, so subsequent right-edge inserts don't re-split as
-/// quickly. Clamped to [10, 95]. Configured by `WB_INDEX_FILLFACTOR`
-/// (read once at first split).
-static INDEX_FILLFACTOR_PCT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-static INDEX_FILLFACTOR_INIT: std::sync::Once = std::sync::Once::new();
-
-fn index_fillfactor_pct() -> u8 {
-    INDEX_FILLFACTOR_INIT.call_once(|| {
-        let pct = std::env::var("WB_INDEX_FILLFACTOR")
+/// An explicit split ratio retains the legacy fixed policy. With no
+/// override, choose the boundary from the local insertion position.
+fn index_fillfactor_pct() -> Option<u8> {
+    static SETTING: std::sync::OnceLock<Option<u8>> = std::sync::OnceLock::new();
+    *SETTING.get_or_init(|| {
+        std::env::var("WB_INDEX_FILLFACTOR")
             .ok()
             .and_then(|s| s.parse::<u8>().ok())
-            .unwrap_or(50)
-            .clamp(10, 95);
-        INDEX_FILLFACTOR_PCT.store(pct, std::sync::atomic::Ordering::Relaxed);
-    });
-    INDEX_FILLFACTOR_PCT.load(std::sync::atomic::Ordering::Relaxed)
+            .map(|pct| pct.clamp(10, 95))
+    })
 }
 
 fn encoded_key_part_len(part: &KeyPart) -> usize {
@@ -16482,6 +16673,12 @@ fn try_insert_raw_leaf_run_with_bound<const ROUTED: bool>(
         let target = header.fast_scalar_target(&entry.key);
         let compare_at =
             |slot| compare_raw_leaf_slot_to_entry_with_target(&header, slot, entry, target);
+        // A sorted local append extends the current maximum even on a
+        // non-rightmost leaf. Its route has already proved the parent
+        // fence, so one tail comparison can settle the entire run.
+        if ROUTED && consumed == 0 && hi > 0 && compare_at(hi - 1)? == std::cmp::Ordering::Less {
+            lo = hi;
+        }
         // The previous insertion position is a lower bound for this sorted
         // input. Dense generic runs often keep that exact position (e.g. new
         // RowIds for one secondary key, before the next distinct key). One
@@ -18155,13 +18352,22 @@ impl RawInternalRoutePage<'_> {
             )
             .map(|(separator_le, _)| !separator_le)
         };
-        let mut lo = start + 1;
+        // The first entry is already routed. Test its successor first
+        // to keep a single-probe exit for sparse inserts. If the last
+        // entry fits too, sorted order proves the entire remaining run.
+        if !before_fence(start + 1)? {
+            return Ok(start + 1);
+        }
+        if start + 2 == end || before_fence(end - 1)? {
+            return Ok(end);
+        }
+        let mut lo = start + 2;
         let mut hi = lo;
-        let mut step = 1usize;
-        while hi < end && before_fence(hi)? {
+        let mut step = 4usize;
+        while hi < end - 1 && before_fence(hi)? {
             lo = hi + 1;
             step = step.saturating_mul(2);
-            hi = start.saturating_add(step).min(end);
+            hi = start.saturating_add(step).min(end - 1);
         }
         while lo < hi {
             let mid = lo + (hi - lo) / 2;

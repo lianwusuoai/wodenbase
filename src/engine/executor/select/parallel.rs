@@ -2184,6 +2184,23 @@ fn read_index_range_row_ids_with_heap(
     Ok(rows)
 }
 
+// Streaming SELECTs can run on a different thread from the test driver.
+// Match the database so a concurrent unrelated scan cannot take this hook.
+#[cfg(test)]
+pub(crate) static AFTER_INDEX_SWEEP_BOUND: parking_lot::Mutex<
+    Option<(usize, Box<dyn FnOnce(u64) + Send>)>,
+> = parking_lot::Mutex::new(None);
+
+#[cfg(test)]
+fn after_index_sweep_bound(db: &Arc<Database>, upper: u64) {
+    let hook = AFTER_INDEX_SWEEP_BOUND
+        .lock()
+        .take_if(|(owner, _)| *owner == Arc::as_ptr(db) as usize);
+    if let Some((_, hook)) = hook {
+        hook(upper);
+    }
+}
+
 pub(super) fn execute_parallel_index_aggregate(
     db: &Arc<Database>,
     txn: TxnView,
@@ -2197,163 +2214,81 @@ pub(super) fn execute_parallel_index_aggregate(
     aggregates: &[Expr],
     degree: u32,
 ) -> Result<Vec<PlanRow>, QueryError> {
-    let needs_repairs = if low.is_none() && high.is_none() {
-        db.aggregate_needs_index_repairs(table.schema.id, &index.name)
-    } else {
-        db.has_pending_index_repairs_for(table.schema.id, &index.name)
-    };
-    if needs_repairs {
-        return super::plan::execute_covering_index_aggregate(
-            db,
-            txn,
-            runtime_plan,
-            table,
-            index,
-            low,
-            high,
-            group_by,
-            having,
-            aggregates,
-        );
-    }
+    db.check_index_read_view(&table.schema, index, txn)?;
     let spec = super::plan::build_covering_index_aggregate_spec(
         table, index, group_by, having, aggregates,
     )?;
     if low.is_none() && high.is_none() {
-        let page_upper = db.index_page_id_upper_bound(&table.schema, index)?;
-        let effective_degree = effective_degree_for_pages(degree, page_upper.saturating_sub(1));
-        if effective_degree <= 1 {
-            let partial = super::plan::scan_covering_index_aggregate_page_range(
-                db, txn, table, index, 0, page_upper, None, None, &spec,
-            )?;
-            return finalize_ordered_index_aggregate(
-                runtime_plan,
-                table,
-                having,
-                &spec,
-                vec![partial],
-            );
-        }
-
-        let parts = page_partition(page_upper, effective_degree);
-        PARALLEL_INDEX_AGGREGATE_COUNT.fetch_add(1, AtomicOrdering::Relaxed);
-        PARALLEL_WORKERS_SPAWNED.fetch_add(effective_degree as u64, AtomicOrdering::Relaxed);
-        let execution_context = super::execution_context::ExecutionContext::capture(txn);
-
-        let mut results: Vec<Result<super::plan::CoveringIndexAggregatePartial, QueryError>> = (0
-            ..effective_degree as usize)
-            .map(|_| {
-                Ok(super::plan::CoveringIndexAggregatePartial {
-                    groups: hashbrown::HashMap::with_hasher(ahash::RandomState::new()),
-                    native_rows: 0,
-                })
+        let partials = db.try_index_page_sweep(&table.schema, index, |page_upper| {
+            #[cfg(test)]
+            after_index_sweep_bound(db, page_upper);
+            let workers = effective_degree_for_pages(degree, page_upper.saturating_sub(1));
+            run_index_aggregate_workers(db, txn, page_partition(page_upper, workers), |(lo, hi)| {
+                super::plan::scan_covering_index_aggregate_page_range(
+                    db, txn, table, index, lo, hi, None, None, &spec,
+                )
             })
-            .collect();
-
-        crate::util::thread_spawn::scope(|s| {
-            let mut handles = Vec::with_capacity(effective_degree as usize);
-            for (page_lo, page_hi) in parts {
-                let db_ref = db;
-                let table_ref = table;
-                let index_ref = index;
-                let spec_ref = &spec;
-                let worker_context = execution_context.clone();
-
-                handles.push(s.spawn(
-                    move || -> Result<super::plan::CoveringIndexAggregatePartial, QueryError> {
-                        let worker = || {
-                            worker_context.run_native(db_ref, || {
-                                super::plan::scan_covering_index_aggregate_page_range(
-                                    db_ref, txn, table_ref, index_ref, page_lo, page_hi, None,
-                                    None, spec_ref,
-                                )
-                            })
-                        };
-                        worker()
-                    },
-                ));
-            }
-            for (i, h) in handles.into_iter().enumerate() {
-                results[i] = join_worker(h, "parallel index aggregate worker panicked");
-            }
-        });
-        let mut partials = Vec::with_capacity(results.len());
-        for result in results {
-            partials.push(result?);
+        })?;
+        if let Some(partials) = partials {
+            return finalize_ordered_index_aggregate(runtime_plan, table, having, &spec, partials);
         }
-        return finalize_ordered_index_aggregate(runtime_plan, table, having, &spec, partials);
+        crate::engine::cancel::check_cancelled()?;
     }
+
+    // Bounded scans and invalidated physical sweeps use the same snapshot.
+    // Keep the leaf lease through every worker, but release it before HAVING.
     let leaf_ids = db.range_index_leaf_ids(&table.schema, index, low.clone(), high.clone())?;
-    let effective_degree = effective_degree_for_items(degree, leaf_ids.len());
-    if effective_degree <= 1 {
-        let partial = super::plan::scan_covering_index_aggregate_leaf_ids(
-            db, txn, table, index, low, high, &leaf_ids, None, &spec,
-        )?;
-        return finalize_ordered_index_aggregate(runtime_plan, table, having, &spec, vec![partial]);
-    }
-
-    let parts = item_partition(leaf_ids.len(), effective_degree);
-    PARALLEL_INDEX_AGGREGATE_COUNT.fetch_add(1, AtomicOrdering::Relaxed);
-    PARALLEL_WORKERS_SPAWNED.fetch_add(effective_degree as u64, AtomicOrdering::Relaxed);
-    let execution_context = super::execution_context::ExecutionContext::capture(txn);
-
-    let mut results: Vec<Result<super::plan::CoveringIndexAggregatePartial, QueryError>> = (0
-        ..effective_degree as usize)
-        .map(|_| {
-            Ok(super::plan::CoveringIndexAggregatePartial {
-                groups: hashbrown::HashMap::with_hasher(ahash::RandomState::new()),
-                native_rows: 0,
-            })
-        })
-        .collect();
-
-    crate::util::thread_spawn::scope(|s| {
-        let mut handles = Vec::with_capacity(effective_degree as usize);
-        for (lo_idx, hi_idx) in parts {
-            let leaf_slice = &leaf_ids[lo_idx..hi_idx];
-            let seed_leaf_id = if lo_idx > 0 {
-                Some(leaf_ids[lo_idx - 1])
-            } else {
-                None
-            };
-            let db_ref = db;
-            let table_ref = table;
-            let index_ref = index;
-            let low_ref = low.clone();
-            let high_ref = high.clone();
-            let spec_ref = &spec;
-            let worker_context = execution_context.clone();
-
-            handles.push(s.spawn(
-                move || -> Result<super::plan::CoveringIndexAggregatePartial, QueryError> {
-                    let worker = || {
-                        worker_context.run_native(db_ref, || {
-                            super::plan::scan_covering_index_aggregate_leaf_ids(
-                                db_ref,
-                                txn,
-                                table_ref,
-                                index_ref,
-                                low_ref,
-                                high_ref,
-                                leaf_slice,
-                                seed_leaf_id,
-                                spec_ref,
-                            )
-                        })
-                    };
-                    worker()
-                },
-            ));
-        }
-        for (i, h) in handles.into_iter().enumerate() {
-            results[i] = join_worker(h, "parallel index aggregate worker panicked");
-        }
-    });
-    let mut partials = Vec::with_capacity(results.len());
-    for result in results {
-        partials.push(result?);
-    }
+    let workers = effective_degree_for_items(degree, leaf_ids.len());
+    let partials = run_index_aggregate_workers(
+        db,
+        txn,
+        item_partition(leaf_ids.len(), workers),
+        |(lo, hi)| {
+            let _exact = db
+                .has_pending_index_repairs_for(table.schema.id, &index.name)
+                .then(crate::storage::ExactIndexVisibility::enter);
+            super::plan::scan_covering_index_aggregate_leaf_ids(
+                db,
+                txn,
+                table,
+                index,
+                low.clone(),
+                high.clone(),
+                &leaf_ids[lo..hi],
+                (lo > 0).then(|| leaf_ids[lo - 1]),
+                &spec,
+            )
+        },
+    )?;
+    drop(leaf_ids);
     finalize_ordered_index_aggregate(runtime_plan, table, having, &spec, partials)
+}
+
+fn run_index_aggregate_workers<P: Send>(
+    db: &Arc<Database>,
+    txn: TxnView,
+    mut parts: Vec<P>,
+    scan: impl Fn(P) -> Result<super::plan::CoveringIndexAggregatePartial, QueryError> + Sync,
+) -> Result<Vec<super::plan::CoveringIndexAggregatePartial>, QueryError> {
+    if parts.len() == 1 {
+        return Ok(vec![scan(parts.pop().unwrap())?]);
+    }
+    PARALLEL_WORKERS_SPAWNED.fetch_add(parts.len() as u64, AtomicOrdering::Relaxed);
+    let context = super::execution_context::ExecutionContext::capture(txn);
+    crate::util::thread_spawn::scope(|scope| {
+        let mut handles = Vec::with_capacity(parts.len());
+        let scan = &scan;
+        for part in parts {
+            let worker = context.clone();
+            handles.push(scope.spawn(move || worker.run_native(db, || scan(part))));
+        }
+        // Join all workers even if an earlier slice returned an error.
+        let results: Vec<_> = handles
+            .into_iter()
+            .map(|handle| join_worker(handle, "parallel index aggregate worker panicked"))
+            .collect();
+        results.into_iter().collect()
+    })
 }
 
 fn finalize_ordered_index_aggregate(
@@ -2363,6 +2298,10 @@ fn finalize_ordered_index_aggregate(
     spec: &super::plan::CoveringIndexAggregateSpec,
     partials: Vec<super::plan::CoveringIndexAggregatePartial>,
 ) -> Result<Vec<PlanRow>, QueryError> {
+    // A discarded physical pass must not double count the operator.
+    if partials.len() > 1 {
+        PARALLEL_INDEX_AGGREGATE_COUNT.fetch_add(1, AtomicOrdering::Relaxed);
+    }
     let native_rows = partials.iter().map(|partial| partial.native_rows).sum();
     let rows =
         super::plan::finalize_covering_index_aggregate_partials(table, having, spec, partials)?;

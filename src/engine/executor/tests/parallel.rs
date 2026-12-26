@@ -3428,6 +3428,309 @@ fn populate_covering_agg_table(engine: &StorageQueryEngine, n: i64) {
     }
 }
 
+fn assert_parallel_index_group_counts(
+    engine: &StorageQueryEngine,
+    grouped: &str,
+    cases: &[(&str, i64)],
+) {
+    use crate::engine::executor::select::parallel::PARALLEL_INDEX_AGGREGATE_COUNT;
+    use std::sync::atomic::Ordering;
+
+    for &(predicate, expected) in cases {
+        let sql = format!("SELECT COUNT(*) FROM ({grouped}) g WHERE {predicate}");
+        let plan = explain_text(engine, &format!("EXPLAIN {sql}"));
+        assert!(plan.contains("Parallel index aggregate"), "{plan}");
+        let before = PARALLEL_INDEX_AGGREGATE_COUNT.load(Ordering::Relaxed);
+        let result = raw_rows(engine, &sql);
+        assert!(
+            PARALLEL_INDEX_AGGREGATE_COUNT.load(Ordering::Relaxed) > before,
+            "expected parallel index aggregation at runtime for {sql}"
+        );
+        assert_eq!(result, vec![vec![Value::Int(expected)]], "{sql}");
+    }
+}
+
+#[test]
+fn parallel_index_ranges_follow_split_leaf_keys() {
+    use crate::engine::executor::select::{parallel, vec_bridge};
+    use std::sync::atomic::Ordering;
+
+    let _tuning = auto_parallel_test_tuning();
+    let _workers = crate::util::env::scoped_vars(&[("WB_PARALLEL_CPU_BOUND_WORKERS", Some("4"))]);
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    engine
+        .execute("CREATE TABLE lanes (g INT, seq INT, payload INT, PRIMARY KEY (g,seq))")
+        .unwrap();
+    for start in (0..2048).step_by(128) {
+        insert_fixture_rows(
+            &engine,
+            "test.lanes",
+            (0..6).flat_map(|g| {
+                (start..start + 128)
+                    .map(move |n| vec![Value::Int(g), Value::Int(n), Value::Int(g * 2048 + n)])
+            }),
+        );
+    }
+    engine.execute("ANALYZE TABLE lanes").unwrap();
+    let db = engine.database();
+    let table = db.table("test.lanes").unwrap();
+    let index = table.iter_queryable_indexes().next().unwrap();
+    let leaves = db.range_index_leaf_ids(&table, index, None, None).unwrap();
+    assert!(
+        leaves.windows(2).any(|ids| ids[0] > ids[1]),
+        "fixture needs out-of-order leaf ids"
+    );
+    drop(leaves);
+
+    for (columns, label, counter) in [
+        (
+            "g,seq",
+            "Parallel index-only scan",
+            &parallel::PARALLEL_INDEX_FAST_SCAN_COUNT,
+        ),
+        (
+            "g,seq,payload",
+            "Parallel index range scan",
+            &parallel::PARALLEL_INDEX_RANGE_SCAN_COUNT,
+        ),
+    ] {
+        let sql = format!("SELECT /*+ PARALLEL(4) */ {columns} FROM lanes FORCE INDEX(PRIMARY) WHERE g >= 1 AND g < 5");
+        let plan = explain_text(&engine, &format!("EXPLAIN FORMAT=TREE {sql}"));
+        assert!(plan.contains(label), "{plan}");
+        let scans = || {
+            counter.load(Ordering::Relaxed)
+                + vec_bridge::PARALLEL_INDEX_BATCH_SCAN_HITS.load(Ordering::Relaxed)
+        };
+        let before = scans();
+        let rows = raw_rows(&engine, &sql);
+        assert!(scans() > before, "{plan}");
+        assert_eq!(rows.len(), 8192);
+        for (i, row) in rows.into_iter().enumerate() {
+            let n = i as i64 + 2048;
+            assert_eq!(&row[..2], &[Value::Int(n / 2048), Value::Int(n % 2048)]);
+            if columns.ends_with("payload") {
+                assert_eq!(row[2], Value::Int(n));
+            }
+        }
+    }
+
+    // Each non-prefix group spans multiple workers. The duplicate
+    // sequence values also straddle boundaries of the scalar DISTINCT.
+    let sql = "SELECT /*+ PARALLEL(4) */ seq,COUNT(*),COUNT(DISTINCT g),MIN(g),MAX(g) FROM lanes FORCE INDEX(PRIMARY) WHERE g >= 1 AND g < 5 GROUP BY seq HAVING COUNT(*) = 4";
+    let plan = explain_text(&engine, &format!("EXPLAIN FORMAT=TREE {sql}"));
+    assert!(
+        plan.contains("Parallel index-only scan") && plan.contains("Parallel aggregate"),
+        "{plan}"
+    );
+    let rows = raw_rows(&engine, sql);
+    assert_eq!(rows.len(), 2048);
+    for (seq, row) in rows.into_iter().enumerate() {
+        assert_eq!(row, [seq as i64, 4, 4, 1, 4].map(Value::Int));
+    }
+    assert_parallel_index_group_counts(
+        &engine,
+        "SELECT /*+ PARALLEL(4) */ COUNT(DISTINCT seq) AS nd, COUNT(*) AS n FROM lanes FORCE INDEX(PRIMARY) WHERE g >= 1 AND g < 5",
+        &[("nd = 2048 AND n = 8192", 1)],
+    );
+}
+
+#[test]
+fn parallel_index_sweep_keeps_snapshot_across_leaf_splits() {
+    use crate::engine::executor::select::parallel::{
+        AFTER_INDEX_SWEEP_BOUND, PARALLEL_INDEX_AGGREGATE_COUNT,
+    };
+    use std::sync::atomic::Ordering;
+
+    let _tuning = auto_parallel_test_tuning();
+    let _workers = crate::util::env::scoped_vars(&[("WB_PARALLEL_CPU_BOUND_WORKERS", Some("4"))]);
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    engine
+        .execute("CREATE TABLE sweep (id INT PRIMARY KEY)")
+        .unwrap();
+    insert_fixture_rows(
+        &engine,
+        "test.sweep",
+        (0..4096).map(|n| vec![Value::Int(n * 2)]),
+    );
+    engine.execute("ANALYZE TABLE sweep").unwrap();
+    let sql = "SELECT /*+ PARALLEL(4) */ COUNT(*) FROM sweep";
+    let plan = explain_text(&engine, &format!("EXPLAIN FORMAT=TREE {sql}"));
+    assert!(plan.contains("Parallel index aggregate"), "{plan}");
+
+    // Fill the gaps after the reader has sampled its physical page limit.
+    // Splits move old, snapshot-visible keys above that limit.
+    let db = Arc::clone(engine.database());
+    *AFTER_INDEX_SWEEP_BOUND.lock() = Some((
+        Arc::as_ptr(&db) as usize,
+        Box::new(move |upper| {
+            std::thread::spawn(move || {
+                let writer = db.begin_txn().unwrap();
+                db.insert_rows(
+                    writer,
+                    "test.sweep",
+                    (0..4096).map(|n| vec![Value::Int(n * 2 + 1)]).collect(),
+                )
+                .unwrap();
+                db.commit_txn(writer.txn_id).unwrap();
+                let table = db.table("test.sweep").unwrap();
+                let index = table.iter_queryable_indexes().next().unwrap();
+                assert!(db.index_page_id_upper_bound(&table, index).unwrap() > upper);
+            })
+            .join()
+            .unwrap();
+        }),
+    ));
+    let before = PARALLEL_INDEX_AGGREGATE_COUNT.load(Ordering::Relaxed);
+    let rows = raw_rows(&engine, sql);
+    assert!(
+        PARALLEL_INDEX_AGGREGATE_COUNT.load(Ordering::Relaxed) > before,
+        "{}",
+        explain_text(&engine, &format!("EXPLAIN FORMAT=TREE {sql}"))
+    );
+    assert!(AFTER_INDEX_SWEEP_BOUND.lock().take().is_none());
+    assert_eq!(rows, vec![vec![Value::Int(4096)]]);
+    assert_eq!(raw_rows(&engine, sql), vec![vec![Value::Int(8192)]]);
+}
+
+#[test]
+fn parallel_index_sweep_preserves_retired_secondary_keys() {
+    use crate::engine::executor::select::parallel::{
+        AFTER_INDEX_SWEEP_BOUND, PARALLEL_INDEX_AGGREGATE_COUNT,
+    };
+    use std::sync::atomic::Ordering;
+
+    let _tuning = auto_parallel_test_tuning();
+    let _workers = crate::util::env::scoped_vars(&[("WB_PARALLEL_CPU_BOUND_WORKERS", Some("4"))]);
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    populate_covering_agg_table(&engine, 4096);
+    engine.execute("ANALYZE TABLE agg_t").unwrap();
+    let sql = "SELECT /*+ PARALLEL(4) */ COUNT(*), COUNT(v), MIN(g), MAX(g), SUM(g) FROM agg_t FORCE INDEX(idx_g_v_n)";
+    let expected = raw_rows(&engine, &sql.replace("PARALLEL(4)", "NO_PARALLEL"));
+    let db = Arc::clone(engine.database());
+    let writer = db.begin_txn().unwrap();
+    *AFTER_INDEX_SWEEP_BOUND.lock() = Some((
+        Arc::as_ptr(&db) as usize,
+        Box::new(move |_| {
+            std::thread::spawn(move || {
+                assert_eq!(
+                    db.update_rows(
+                        writer,
+                        "test.agg_t",
+                        None,
+                        |row| Ok(row[0] == Value::Int(1)),
+                        |row| {
+                            let mut row = row.to_vec();
+                            row[1] = Value::Int(99);
+                            Ok(row)
+                        }
+                    )
+                    .unwrap(),
+                    1
+                );
+            })
+            .join()
+            .unwrap();
+        }),
+    ));
+    let before = PARALLEL_INDEX_AGGREGATE_COUNT.load(Ordering::Relaxed);
+    let rows = raw_rows(&engine, sql);
+    assert!(
+        PARALLEL_INDEX_AGGREGATE_COUNT.load(Ordering::Relaxed) > before,
+        "{}",
+        explain_text(&engine, &format!("EXPLAIN FORMAT=TREE {sql}"))
+    );
+    assert!(AFTER_INDEX_SWEEP_BOUND.lock().take().is_none());
+    engine.database().rollback_txn(writer.txn_id).unwrap();
+    assert_eq!(rows, expected);
+    assert_eq!(raw_rows(&engine, sql), expected);
+}
+
+#[test]
+fn parallel_index_aggregate_preserves_revisited_prefix_groups() {
+    let _tuning = auto_parallel_test_tuning();
+    let _workers = crate::util::env::scoped_vars(&[("WB_PARALLEL_CPU_BOUND_WORKERS", Some("4"))]);
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    engine
+        .execute(
+            "CREATE TABLE readings (site INT, sensor INT, seq INT, PRIMARY KEY(site,sensor,seq))",
+        )
+        .unwrap();
+    // Grow four prefixes together so leaf splits interleave their physical
+    // pages. Exactly one sequence has a gap, independent of the page layout.
+    for start in (0..2048).step_by(128) {
+        insert_fixture_rows(
+            &engine,
+            "test.readings",
+            (0..4).flat_map(|g| {
+                (start..start + 128)
+                    .filter(move |&n| !(g == 1 && n == 25))
+                    .map(move |n| vec![Value::Int(g / 2), Value::Int(g % 2), Value::Int(n)])
+            }),
+        );
+    }
+    engine.execute("ANALYZE TABLE readings").unwrap();
+
+    let grouped = "SELECT site,sensor,COUNT(*) AS cnt,MIN(seq) AS lo,MAX(seq) AS hi,\
+                   SUM(seq) AS total FROM readings GROUP BY site,sensor";
+    assert_parallel_index_group_counts(
+        &engine,
+        grouped,
+        &[
+            ("cnt <> hi - lo + 1", 1),
+            ("lo <> 0 OR hi <> 2047", 0),
+            ("cnt = 2048 AND total = 2096128", 3),
+            ("cnt = 2047 AND total = 2096103", 1),
+        ],
+    );
+}
+
+#[test]
+fn parallel_index_aggregate_merges_nullable_secondary_key_runs() {
+    let _tuning = auto_parallel_test_tuning();
+    let _workers = crate::util::env::scoped_vars(&[("WB_PARALLEL_CPU_BOUND_WORKERS", Some("4"))]);
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    engine
+        .execute(
+            "CREATE TABLE samples (id INT PRIMARY KEY, k INT, v INT, padding VARCHAR(40), INDEX kv(k,v))",
+        )
+        .unwrap();
+    for start in (0..2048).step_by(128) {
+        insert_fixture_rows(
+            &engine,
+            "test.samples",
+            (0..4).flat_map(|g| {
+                (start..start + 128).map(move |n| {
+                    vec![
+                        Value::Int(g * 2048 + n),
+                        if g == 0 { Value::Null } else { Value::Int(g) },
+                        if g == 3 || n == 0 {
+                            Value::Null
+                        } else {
+                            Value::Int(n / 2)
+                        },
+                        Value::String("sample".into()),
+                    ]
+                })
+            }),
+        );
+    }
+    engine.execute("ANALYZE TABLE samples").unwrap();
+    assert_parallel_index_group_counts(
+        &engine,
+        "SELECT k,COUNT(v) AS nn,COUNT(*) AS n,MIN(v) AS lo,MAX(v) AS hi FROM samples GROUP BY k",
+        &[
+            ("n = 2048", 4),
+            ("nn = 2047 AND lo = 0 AND hi = 1023", 3),
+            ("nn = 0 AND lo IS NULL AND hi IS NULL", 1),
+        ],
+    );
+}
+
 #[test]
 fn parallel_covering_index_aggregate_explain_and_count() {
     // This fixture asserts four workers, independent of host performance-core count.

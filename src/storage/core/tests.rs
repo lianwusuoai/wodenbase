@@ -18570,6 +18570,226 @@ fn reclaimed_slots_in_older_pages_take_new_rows_before_the_tail() {
 }
 
 #[test]
+fn reopened_heap_batches_cold_discovery_without_skipping_late_holes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cold-discovery.heap");
+    let row = |id| vec![Value::Int(id), Value::String("x".repeat(8000))];
+    let holes = {
+        let heap = HeapFile::open(path.clone(), 1, test_log(dir.path())).unwrap();
+        let ids: Vec<_> = (0..160)
+            .map(|id| {
+                heap.insert_mvcc(1, RowHeader::visible(1), &row(id))
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(heap.page_count_relaxed(), 161);
+        let holes = [ids[69], ids[94], ids[95], ids[96], ids[158]];
+        for &id in &holes {
+            let deleted = RowHeader {
+                flags: MVCC_FLAG_DELETED,
+                ..RowHeader::visible(2)
+            };
+            heap.write_mvcc(2, id, deleted, &row(0)).unwrap();
+            assert!(heap.reclaim_slot_logged(id).unwrap());
+        }
+        heap.flush_dirty_pages().unwrap();
+        holes
+    };
+    let heap = HeapFile::open(path, 1, test_log(dir.path())).unwrap();
+    let before = heap.buffer_pool.snapshot();
+    for _ in 0..5 {
+        heap.discover_free_pages(
+            16,
+            8 * (PAGE_SIZE - PAGE_HEADER_SIZE - DEFAULT_HEAP_UPDATE_RESERVE_BYTES),
+        )
+        .unwrap();
+    }
+    let after = heap.buffer_pool.snapshot();
+    let rows = (200..205).map(row).collect::<Vec<_>>();
+    let inserted = heap
+        .insert_mvcc_batch(3, &[RowHeader::visible(3); 5], &rows, &[])
+        .unwrap();
+    assert_eq!(inserted, holes);
+    assert_eq!(heap.page_count_relaxed(), 161);
+    if cfg!(unix) {
+        assert!(
+            after.read_syscalls - before.read_syscalls < 40,
+            "discovery should coalesce reads across the cold prefix"
+        );
+    }
+}
+
+#[test]
+fn reopened_heap_discovery_respects_dirty_slots_and_rejects_corrupt_cold_pages() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("discovery-validation.heap");
+    let row = [Value::Int(1), Value::String("x".repeat(8000))];
+    let victim = {
+        let heap = HeapFile::open(path.clone(), 1, test_log(dir.path())).unwrap();
+        let mut ids = Vec::new();
+        for _ in 0..40 {
+            ids.push(heap.insert_mvcc(1, RowHeader::visible(1), &row).unwrap());
+        }
+        heap.flush_dirty_pages().unwrap();
+        ids[19]
+    };
+    let batch_bytes = 2 * (PAGE_SIZE - PAGE_HEADER_SIZE - DEFAULT_HEAP_UPDATE_RESERVE_BYTES);
+    {
+        let heap = HeapFile::open(path.clone(), 1, test_log(dir.path())).unwrap();
+        heap.buffer_pool
+            .set_capacity(8, Duration::from_secs(5))
+            .unwrap();
+        heap.discover_free_pages(8, batch_bytes).unwrap();
+        let deleted = RowHeader {
+            flags: MVCC_FLAG_DELETED,
+            ..RowHeader::visible(2)
+        };
+        heap.write_mvcc(2, victim, deleted, &row).unwrap();
+        assert!(heap.reclaim_slot_logged(victim).unwrap());
+        // Discard the immediate hint to exercise rediscovery when the
+        // authoritative page differs from the pre-purge disk image.
+        assert_eq!(heap.free_pages.take(), Some(victim.page_id));
+        heap.discover_free_pages(8, batch_bytes).unwrap();
+        heap.discover_free_pages(8, batch_bytes).unwrap();
+        assert_eq!(
+            heap.insert_mvcc(3, RowHeader::visible(3), &row).unwrap(),
+            victim
+        );
+        heap.flush_dirty_pages().unwrap();
+    }
+    let mut file = OpenOptions::new().write(true).open(&path).unwrap();
+    file.seek(SeekFrom::Start(
+        (12 * PAGE_SIZE + PAGE_HEADER_SIZE + SLOT_SIZE + 7) as u64,
+    ))
+    .unwrap();
+    file.write_all(&[0x5a]).unwrap();
+    file.sync_data().unwrap();
+    let heap = HeapFile::open(path, 1, test_log(dir.path())).unwrap();
+    heap.discover_free_pages(8, batch_bytes).unwrap();
+    let err = heap.discover_free_pages(8, batch_bytes).unwrap_err();
+    assert!(
+        err.message().contains("corrupt heap page checksum"),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn reopened_heap_reuses_checkpointed_slots_for_single_and_batch_inserts() {
+    let dir = tempfile::tempdir().unwrap();
+    let row = |id: i64| vec![Value::Int(id), Value::String(format!("{id:064}"))];
+    let (pages, victims) = {
+        let db = open_relaxed_test_db(dir.path());
+        create_reclaim_test_table(&db);
+        db.set_undo_retention_ms(0).unwrap();
+        let table = db.table("test.t").unwrap();
+        let txn = db.begin_txn().unwrap();
+        let ids = db
+            .insert_rows(txn, "test.t", (0..2400).map(row).collect())
+            .unwrap();
+        db.commit_txn(txn.txn_id).unwrap();
+        let pages = db.heap_page_count(table.id);
+        assert!(pages > 10);
+        let victims: Vec<_> = ids.into_iter().step_by(2).collect();
+        let txn = db.begin_txn().unwrap();
+        for &id in &victims {
+            assert!(db.delete_row_by_id(txn, &table, id).unwrap());
+        }
+        db.commit_txn(txn.txn_id).unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+        db.purge_obsolete_undo();
+        for &id in &victims {
+            assert_eq!(slot_flags(&db, "test.t", id), ROW_FLAG_FREE);
+        }
+        db.checkpoint().unwrap();
+        (pages, victims)
+    };
+    {
+        let db = open_relaxed_test_db(dir.path());
+        let txn = db.begin_txn().unwrap();
+        let first = db.insert_rows(txn, "test.t", vec![row(3000)]).unwrap()[0];
+        assert!(victims.contains(&first) && u64::from(first.page_id) + 1 < pages);
+        db.commit_txn(txn.txn_id).unwrap();
+        for chunk in (3001..4200).collect::<Vec<_>>().chunks(200) {
+            let txn = db.begin_txn().unwrap();
+            db.insert_rows(txn, "test.t", chunk.iter().copied().map(row).collect())
+                .unwrap();
+            db.commit_txn(txn.txn_id).unwrap();
+        }
+        let table = db.table("test.t").unwrap();
+        assert_eq!(db.heap_page_count(table.id), pages);
+        let txn = db.begin_txn().unwrap();
+        db.insert_rows(txn, "test.t", vec![row(4200)]).unwrap();
+        db.rollback_txn(txn.txn_id).unwrap();
+    }
+    let db = open_relaxed_test_db(dir.path());
+    let view = db.read_only_statement_view(IsolationLevel::ReadCommitted, None);
+    let mut ids: Vec<_> = db
+        .scan_rows("test.t", view)
+        .unwrap()
+        .into_iter()
+        .map(|r| match r.values[0] {
+            Value::Int(id) => id,
+            _ => panic!("unexpected id"),
+        })
+        .collect();
+    ids.sort_unstable();
+    assert_eq!(
+        ids,
+        (1..2400).step_by(2).chain(3000..4200).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn reopened_heap_keeps_retained_versions_and_rolls_back_reused_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let row = |id| vec![Value::Int(id), Value::String("x".repeat(60))];
+    let open = || {
+        let mut config = test_storage_config(DurabilityMode::Relaxed, true);
+        config.undo_retention = Duration::from_secs(3600);
+        Database::open_with_config(dir.path(), config).unwrap()
+    };
+    let (retained, free) = {
+        let db = open_relaxed_test_db(dir.path());
+        create_reclaim_test_table(&db);
+        db.set_undo_retention_ms(0).unwrap();
+        let table = db.table("test.t").unwrap();
+        let txn = db.begin_txn().unwrap();
+        let ids = db
+            .insert_rows(txn, "test.t", (0..500).map(row).collect())
+            .unwrap();
+        db.commit_txn(txn.txn_id).unwrap();
+        assert!(db.heap_page_count(table.id) > 2);
+        let txn = db.begin_txn().unwrap();
+        assert!(db.delete_row_by_id(txn, &table, ids[1]).unwrap());
+        db.commit_txn(txn.txn_id).unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+        db.purge_obsolete_undo();
+        db.set_undo_retention_ms(3_600_000).unwrap();
+        let txn = db.begin_txn().unwrap();
+        assert!(db.delete_row_by_id(txn, &table, ids[0]).unwrap());
+        db.commit_txn(txn.txn_id).unwrap();
+        db.checkpoint().unwrap();
+        (ids[0], ids[1])
+    };
+    {
+        let db = open();
+        assert_eq!(slot_flags(&db, "test.t", retained), 0);
+        assert_eq!(slot_flags(&db, "test.t", free), ROW_FLAG_FREE);
+        let txn = db.begin_txn().unwrap();
+        assert_eq!(db.insert_row(txn, "test.t", row(500)).unwrap(), free);
+        db.rollback_txn(txn.txn_id).unwrap();
+        assert_eq!(slot_flags(&db, "test.t", retained), 0);
+    }
+    let db = open();
+    let table = db.table("test.t").unwrap();
+    let primary = table.indexes.iter().find(|index| index.primary).unwrap();
+    let key = IndexKey::from(vec![KeyPart::Int(500)]);
+    assert!(db.lookup_index(&table, primary, key).unwrap().is_empty());
+    let view = db.read_only_statement_view(IsolationLevel::ReadCommitted, None);
+    assert_eq!(db.scan_rows("test.t", view).unwrap().len(), 498);
+}
+
+#[test]
 fn slot_reclaim_wal_record_replays_idempotently_across_restart() {
     let dir = tempfile::tempdir().unwrap();
     let row_id;

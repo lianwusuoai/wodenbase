@@ -3148,9 +3148,11 @@ pub(super) enum CoveringAggInput {
     Null,
 }
 
+type CoveringIndexGroups =
+    hashbrown::HashMap<Vec<ValueKey>, CoveringIndexAggregateGroup, ahash::RandomState>;
+
 pub(in crate::engine::executor::select) struct CoveringIndexAggregatePartial {
-    pub(in crate::engine::executor::select) groups:
-        hashbrown::HashMap<Vec<ValueKey>, CoveringIndexAggregateGroup, ahash::RandomState>,
+    pub(in crate::engine::executor::select) groups: CoveringIndexGroups,
     pub(in crate::engine::executor::select) native_rows: u64,
 }
 
@@ -3425,17 +3427,8 @@ pub(in crate::engine::executor::select) fn scan_covering_index_aggregate_leaf_id
     Ok(state.finish(spec))
 }
 
-/// True when every GROUP BY column maps to a distinct index key
-/// position 0..k (in order) — i.e. the group keys form a prefix of
-/// the index sort key. In that case the index leaf scan delivers
-/// rows already grouped: same group_key entries arrive contiguously
-/// and group_keys are monotonic. We can keep one active accumulator
-/// at a time and flush on group-key change (O(1) memory + 0 hash
-/// operations on the hot path).
-///
-/// Conservative: only returns `true` when the group columns line up
-/// 1:1 with `key_pos = 0,1,..k-1`. A reordered or non-prefix group
-/// list keeps the hash path.
+/// Prefix keys form contiguous runs within a leaf. A physical page-range
+/// scan can visit the same group in several runs after B-tree splits.
 pub(super) fn covering_group_is_index_prefix(
     _index: &IndexSchema,
     spec: &CoveringIndexAggregateSpec,
@@ -3463,12 +3456,9 @@ pub(super) struct CoveringStreamingState {
     /// collapses to a single popcount per chunk; group key extraction
     /// is skipped entirely (no `Vec<Value>` / `Vec<ValueKey>` per row).
     pub(super) count_star_only: bool,
-    /// Hash path: keyed by group_key.
-    pub(super) groups:
-        hashbrown::HashMap<Vec<ValueKey>, CoveringIndexAggregateGroup, ahash::RandomState>,
-    /// Streaming path: only the currently-open group. When the next
-    /// entry produces a different group_key, we flush this into
-    /// `groups` (one insert per distinct group, never an upsert).
+    /// All completed runs, combined by logical group key.
+    pub(super) groups: CoveringIndexGroups,
+    /// Prefix fast path: avoid hashing consecutive entries in the same run.
     pub(super) active: Option<(Vec<ValueKey>, CoveringIndexAggregateGroup)>,
     /// Single-group accumulator state for the `count_star_only` fast
     /// path. Lazily initialised at the first non-empty `consume()`;
@@ -3590,18 +3580,7 @@ impl CoveringStreamingState {
                     update_covering_state(spec, key, state)?;
                     continue;
                 }
-                // Group changed. Flush the prior active into `groups`
-                // (one .insert() per distinct group) before opening the
-                // new active. The leaf-scan order guarantees this group
-                // can never reappear later in the same scan, so the
-                // insert is always vacant — but we still let the
-                // HashMap handle a duplicate gracefully (a partial
-                // boundary across parallel workers can land the same
-                // key on more than one shard, and finalize_* will
-                // merge).
-                if let Some((prev_key, prev_state)) = self.active.take() {
-                    self.groups.insert(prev_key, prev_state);
-                }
+                self.flush_active();
                 let mut new_state = CoveringIndexAggregateGroup {
                     key_values,
                     accumulators: spec.slots.iter().map(|s| s.make_accumulator()).collect(),
@@ -3642,14 +3621,18 @@ impl CoveringStreamingState {
         }
     }
 
+    fn flush_active(&mut self) {
+        if let Some((key, group)) = self.active.take() {
+            merge_covering_group(&mut self.groups, key, group);
+        }
+    }
+
     pub(super) fn finish(
         mut self,
         spec: &CoveringIndexAggregateSpec,
     ) -> CoveringIndexAggregatePartial {
         crate::engine::perf_events::record_rows_examined(self.native_rows);
-        if let Some((key, state)) = self.active.take() {
-            self.groups.insert(key, state);
-        }
+        self.flush_active();
         // Promote the count(*) fast-path accumulator into the synthetic
         // empty group so finalize / merge see one canonical shape
         // regardless of which consume path produced the partial.
@@ -3870,18 +3853,35 @@ pub(super) fn covering_input_value(
     })
 }
 
+/// Page IDs need not follow key order. Combine repeated runs inside one
+/// worker exactly as we combine groups split across worker boundaries.
+fn merge_covering_group(
+    groups: &mut CoveringIndexGroups,
+    key: Vec<ValueKey>,
+    group: CoveringIndexAggregateGroup,
+) {
+    use hashbrown::hash_map::Entry;
+    match groups.entry(key) {
+        Entry::Vacant(entry) => {
+            entry.insert(group);
+        }
+        Entry::Occupied(mut entry) => {
+            let dst = &mut entry.get_mut().accumulators;
+            debug_assert_eq!(dst.len(), group.accumulators.len());
+            for (acc, partial) in dst.iter_mut().zip(group.accumulators) {
+                acc.merge_from(partial.into_any());
+            }
+        }
+    }
+}
+
 pub(in crate::engine::executor::select) fn finalize_covering_index_aggregate_partials(
     table: &PlanTable,
     having: Option<&Expr>,
     spec: &CoveringIndexAggregateSpec,
     partials: Vec<CoveringIndexAggregatePartial>,
 ) -> Result<Vec<PlanRow>, QueryError> {
-    use hashbrown::hash_map::Entry;
-    let mut merged: hashbrown::HashMap<
-        Vec<ValueKey>,
-        CoveringIndexAggregateGroup,
-        ahash::RandomState,
-    > = hashbrown::HashMap::with_hasher(ahash::RandomState::new());
+    let mut merged = CoveringIndexGroups::with_hasher(ahash::RandomState::new());
     let parallel_count = if spec.group_inputs.is_empty()
         && spec.slots.len() == 1
         && !matches!(
@@ -3943,21 +3943,7 @@ pub(in crate::engine::executor::select) fn finalize_covering_index_aggregate_par
     } else {
         for partial in partials {
             for (key, group) in partial.groups {
-                match merged.entry(key) {
-                    Entry::Vacant(e) => {
-                        e.insert(group);
-                    }
-                    Entry::Occupied(mut e) => {
-                        let dst = e.get_mut();
-                        for (dst_acc, src_acc) in dst
-                            .accumulators
-                            .iter_mut()
-                            .zip(group.accumulators.into_iter())
-                        {
-                            dst_acc.merge_from(src_acc.into_any());
-                        }
-                    }
-                }
+                merge_covering_group(&mut merged, key, group);
             }
         }
     }

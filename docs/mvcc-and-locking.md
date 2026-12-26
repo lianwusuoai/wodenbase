@@ -223,6 +223,19 @@ An unavailable required version returns `WB_ER_SNAPSHOT_TOO_OLD`
 (50043/HY000); corruption returns an explicit error rather than a current value
 in place of an old one.
 
+After a persistent user heap is reopened, ordinary single-row and batched
+inserts incrementally look for slots already freed by purge. This uses the
+existing page slot directories and requires no extra file or startup scan.
+The search has a per-call page budget and can add reads to the first writes
+after reopening. Batched inserts coalesce consecutive reads. Cold ranges
+without free slots can be checked without populating the buffer pool, using
+up to 1 MiB of optional storage scratch per writer. When that memory is
+unavailable, discovery continues through the buffer pool with the same
+search budget. Inserts recheck space under the page latch and may still
+extend the heap, for example when holes are sparse or the new rows are wider.
+Reusing space within the heap does not shorten the file. To return space to
+the filesystem, see [OPTIMIZE TABLE](statement/admin/optimize-table.md).
+
 The commonly used parameters follow. Unless stated otherwise, `0` means no limit:
 
 | Parameter | Default | Purpose |

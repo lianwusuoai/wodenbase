@@ -5231,8 +5231,7 @@ pub(crate) struct HeapFile {
     /// `page_latches`.
     extend_mutex: Mutex<()>,
     /// Pages below the tail whose reclaimed slots can take new rows. Fed by
-    /// slot reclaim, consumed by single-row inserts before they fall back to
-    /// the tail; see [`HeapFreePages`].
+    /// slot reclaim and incremental discovery on reopened heaps.
     free_pages: HeapFreePages,
     /// Per-page write latches. Writers acquire the latch indexed by
     /// `page_id & page_latch_mask` for the duration of their
@@ -5280,6 +5279,12 @@ pub(crate) struct HeapFile {
 /// advertised and their space is found again on a later reclaim.
 #[derive(Debug, Default)]
 struct HeapFreePages {
+    /// Claim old pages once per handle, never chasing new appends. Page zero
+    /// is metadata and the original tail has its own insert path.
+    next_probe: AtomicU64,
+    probe_end: u64,
+    /// Select the read path only. A stale observation cannot skip probes.
+    last_probe_empty: AtomicBool,
     len: std::sync::atomic::AtomicUsize,
     inner: parking_lot::Mutex<HeapFreePageQueue>,
 }
