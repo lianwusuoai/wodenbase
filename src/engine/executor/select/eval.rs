@@ -6454,7 +6454,21 @@ fn try_build_cached_subquery_plan_inner(
         // No outer references — caching still pays off (avoids replanning
         // per outer row that hits us). Continue.
     }
-    // The first reusable LATERAL route admits declared integer columns only.
+    // Distance probes are validated afresh on every rescan. No coordinate
+    // or SRID from the first outer row is part of the cached search key.
+    let knn_param = sub
+        .order_by
+        .first()
+        .filter(|o| o.asc && sub.limit.is_some())
+        .and_then(|o| crate::planner::spatial_distance::arguments(&o.expr))
+        .and_then(|(_, probe, _)| {
+            if let Expr::Placeholder(i) = probe {
+                Some(*i)
+            } else {
+                None
+            }
+        });
+    // Other reusable LATERAL bindings admit declared integer columns only.
     // Their index comparison domain is invariant even when the first value is
     // NULL. Other domains retain the typed per-row oracle until their costing
     // and deferred bounds can prove that same invariant (e.g. DST folds and
@@ -6467,6 +6481,9 @@ fn try_build_cached_subquery_plan_inner(
             let Ok(field) = resolve_plan_field(outer_row, qualifier.as_deref(), column) else {
                 return true;
             };
+            if field.column_type == ColumnType::Geometry && knn_param == Some(binding.param_index) {
+                return false;
+            }
             !matches!(
                 field.column_type,
                 ColumnType::Tiny
@@ -6542,6 +6559,32 @@ fn try_build_cached_subquery_plan_inner(
         );
     }
     bind_outer_placeholder_collations(&mut sub, &bindings, outer_row);
+    // Only remove the internal type wrapper on a known geometry operand.
+    // The geometry bytes carry the SRID and are validated at execution.
+    if lateral {
+        if let Some(i) = knn_param.filter(|&i| bindings.iter().any(|b| b.param_index == i)) {
+            if let Expr::Function { args, .. } = &mut sub.order_by[0].expr {
+                for arg in args {
+                    let Expr::Function { name, args, .. } = arg else {
+                        continue;
+                    };
+                    if name == "__TYPED_CONST"
+                        && matches!(args.first(),Some(Expr::Placeholder(j)) if *j==i)
+                        && crate::engine::expr_type::typed_constant_descriptor(args).is_some_and(
+                            |d| {
+                                matches!(
+                                    d.kind,
+                                    crate::engine::expr_type::ExprTypeKind::Geometry { .. }
+                                )
+                            },
+                        )
+                    {
+                        *arg = Expr::Placeholder(i);
+                    }
+                }
+            }
+        }
+    }
     if lateral && !lower_lateral_integer_bounds(db, &mut sub, active_param_count) {
         return None;
     }
@@ -8567,6 +8610,46 @@ mod compiled_plan_expr_tests {
 #[cfg(test)]
 mod lateral_rescan_tests {
     use super::*;
+
+    #[test]
+    fn lateral_spatial_rescan_plans_a_deferred_nearest_probe() {
+        let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+        let engine = StorageQueryEngine::open_with_storage_config_without_background_workers(
+            dir.path(),
+            crate::engine::executor::tests::memory_test_storage_config(),
+        )
+        .unwrap();
+        engine
+            .execute(
+                "CREATE TABLE spots(id INT PRIMARY KEY,g POINT NOT NULL SRID 0, SPATIAL KEY sp(g))",
+            )
+            .unwrap();
+        engine
+            .execute("INSERT INTO spots SELECT n,POINT(n,0) FROM generate_series(1,256) s(n)")
+            .unwrap();
+        engine.execute("ANALYZE TABLE spots").unwrap();
+        let crate::parser::Statement::Select(select) = crate::parser::parse_statement(
+            "SELECT id FROM spots ORDER BY ST_Distance(g,s.p),id LIMIT 1",
+        )
+        .unwrap() else {
+            unreachable!()
+        };
+        let body = SubQuery::Select(Box::new(select));
+        let sample = PlanRow::from_fields(vec![PlanField::new(
+            "sources",
+            Some("s".into()),
+            "p",
+            ColumnType::Geometry,
+            Value::Null,
+        )]);
+        let plan = compile_lateral_plan(engine.db_for_tests(), &body, &sample)
+            .expect("parameterized distance");
+        let physical = format!("{:?}", plan.0.compiled.physical);
+        assert!(
+            physical.contains("Nearest") && physical.contains("Placeholder"),
+            "{physical}"
+        );
+    }
 
     #[test]
     fn lateral_ordered_json_rescans_reuse_integer_predicate_across_display_widths() {

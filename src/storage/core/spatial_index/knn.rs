@@ -3,28 +3,21 @@
 use super::*;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
-use wodenbase_geo::Coord;
 
 type Entry = Reverse<(u64, u16, u64)>;
 
 pub(crate) struct SpatialKnnCursor {
     cursor: SpatialCursor,
-    point: Coord,
     may_have_empty: bool,
     frontier: BinaryHeap<Entry>,
     local: crate::engine::executor::mem_budget::ScopedCharge,
 }
 
 impl SpatialKnnCursor {
-    pub(in crate::storage::core) fn new(
-        mut cursor: SpatialCursor,
-        point: Coord,
-        may_have_empty: bool,
-    ) -> Self {
+    pub(in crate::storage::core) fn new(mut cursor: SpatialCursor, may_have_empty: bool) -> Self {
         let (root, level) = cursor.stack.pop().expect("fresh spatial cursor");
         Self {
             cursor,
-            point,
             may_have_empty,
             frontier: BinaryHeap::from([Reverse((0, level + 1, root))]),
             local: SpatialCandidates::repair_budget(),
@@ -58,7 +51,13 @@ impl SpatialKnnCursor {
             let mut zeros = 0;
             for i in 0..node.items.len() {
                 let item = node.items[i];
-                let bound = lower_bound(self.point, item.mbr, level, self.may_have_empty);
+                let bound = lower_bound(
+                    self.cursor.query,
+                    item.mbr,
+                    level,
+                    self.may_have_empty,
+                    cutoff,
+                );
                 if level == 0 && bound == 0. {
                     node.items[zeros] = item;
                     zeros += 1;
@@ -92,7 +91,7 @@ impl SpatialKnnCursor {
 }
 
 #[inline]
-fn lower_bound(p: Coord, m: Mbr, level: u16, may_have_empty: bool) -> f64 {
+fn lower_bound(window: SearchWindow, m: Mbr, level: u16, may_have_empty: bool, cutoff: f64) -> f64 {
     // Empty geometries have a zero envelope at the origin and sort as
     // NULL first. Also visit every ancestor that could contain such a leaf.
     if may_have_empty
@@ -104,8 +103,12 @@ fn lower_bound(p: Coord, m: Mbr, level: u16, may_have_empty: bool) -> f64 {
     {
         return 0.;
     }
-    let dx = (m.minx - p.x).max(p.x - m.maxx).max(0.);
-    let dy = (m.miny - p.y).max(p.y - m.maxy).max(0.);
+    if let Some(d) = window.geographic_lower_bound(m, cutoff) {
+        return d;
+    }
+    let p = window.bounds;
+    let dx = (m.minx - p.maxx).max(p.minx - m.maxx).max(0.);
+    let dy = (m.miny - p.maxy).max(p.miny - m.maxy).max(0.);
     let squared = dx * dx + dy * dy;
     if squared == 0. {
         return 0.;
@@ -120,6 +123,18 @@ fn lower_bound(p: Coord, m: Mbr, level: u16, may_have_empty: bool) -> f64 {
     if !d.is_finite() {
         return 0.;
     }
-    let pad = p.x.abs().max(p.y.abs()).max(d).max(f64::MIN_POSITIVE) * (64. * f64::EPSILON);
+    let pad = p
+        .minx
+        .abs()
+        .max(p.miny.abs())
+        .max(p.maxx.abs())
+        .max(p.maxy.abs())
+        .max(m.minx.abs())
+        .max(m.miny.abs())
+        .max(m.maxx.abs())
+        .max(m.maxy.abs())
+        .max(d)
+        .max(f64::MIN_POSITIVE)
+        * (64. * f64::EPSILON);
     (d - pad).next_down().max(0.)
 }

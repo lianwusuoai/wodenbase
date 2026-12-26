@@ -2162,7 +2162,13 @@ pub(crate) fn aggregate_result_type(
             });
             result
         }
-        "ST_COLLECT" => ExprType::new(
+        "ST_ASMVT" => ExprType::new(
+            ExprTypeKind::String {
+                kind: StringKind::Blob,
+            },
+            true,
+        ),
+        "ST_COLLECT" | "ST_EXTENT" | "ST_UNIONAGG" | "ST_COVERAGEUNION" => ExprType::new(
             ExprTypeKind::Geometry {
                 subtype: GeometrySubtype::Geometry,
                 srid: None,
@@ -2951,7 +2957,8 @@ fn infer_expr_type_checked(expr: &Expr, context: &TypeContext<'_>) -> ExprType {
                     result.coercibility = 4;
                     result
                 }
-                "ST_ASTEXT" | "ST_ASWKT" | "ST_GEOHASH" | "ST_GEOMETRYTYPE" => {
+                "ST_ASTEXT" | "ST_ASWKT" | "ST_ASEWKT" | "ST_ASHEXEWKB" | "ST_ISVALIDREASON"
+                | "ST_GEOHASH" | "ST_GEOMETRYTYPE" => {
                     let mut result = ExprType::new(
                         String {
                             kind: StringKind::Text,
@@ -3987,6 +3994,10 @@ fn infer_expr_type_checked(expr: &Expr, context: &TypeContext<'_>) -> ExprType {
                 | "__HIDDEN_FIRST_VALUE"
                 | "GROUP_CONCAT"
                 | "ST_COLLECT"
+                | "ST_EXTENT"
+                | "ST_UNIONAGG"
+                | "ST_ASMVT"
+                | "ST_COVERAGEUNION"
                 | "STD"
                 | "STDDEV"
                 | "STDDEV_POP"
@@ -4115,12 +4126,22 @@ fn infer_expr_type_checked(expr: &Expr, context: &TypeContext<'_>) -> ExprType {
             let normalized = crate::engine::sys_schema::NormalizedFuncName::new(name);
             let argument = args.first().map(|arg| infer_expr_type(arg, context));
             match normalized.as_str() {
+                "ST_CLUSTERDBSCAN"
+                | "ST_CLUSTERINTERSECTINGWIN"
+                | "ST_CLUSTERWITHINWIN"
+                | "ST_CLUSTERRELATEWIN"
+                | "ST_CLUSTERKMEANS" => fixed_integer_result(IntegerWidth::Big, false, true),
+                "ST_COVERAGECLEAN" | "ST_COVERAGEINVALIDEDGES" | "ST_COVERAGESIMPLIFY" => {
+                    aggregate_result_type("ST_COLLECT", argument, context)
+                }
                 "ROW_NUMBER" | "RANK" | "DENSE_RANK" | "NTILE" => {
                     fixed_integer_result(IntegerWidth::Big, true, false)
                 }
                 "COUNT" => aggregate_result_type(name, argument, context),
                 "SUM" | "AVG" | "MIN" | "MAX" | "JSON_ARRAYAGG" | "JSON_OBJECTAGG"
-                | "ST_COLLECT" => aggregate_result_type(normalized.as_str(), argument, context),
+                | "ST_COLLECT" | "ST_EXTENT" | "ST_UNIONAGG" => {
+                    aggregate_result_type(normalized.as_str(), argument, context)
+                }
                 "LAG" | "LEAD" | "FIRST_VALUE" | "LAST_VALUE" | "NTH_VALUE" => {
                     let mut result = argument.unwrap_or_else(|| ExprType::new(Unknown, true));
                     if matches!(normalized.as_str(), "LAG" | "LEAD") {

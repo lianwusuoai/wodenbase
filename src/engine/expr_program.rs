@@ -9096,6 +9096,19 @@ impl FunctionKernel {
                 )))
             }
             FunctionKernel::Spatial(spec) => {
+                if let [left, right, radius] = args {
+                    if spec.canonical_id == "ST_DWITHIN" {
+                        let left = left.eval_ref(row, scratch)?;
+                        let right = right.eval_ref(row, scratch)?;
+                        let radius = radius.eval_ref(row, scratch)?;
+                        return crate::engine::geo::sql::dwithin_refs(
+                            spec.sql_name,
+                            left.as_value(),
+                            right.as_value(),
+                            radius.as_value(),
+                        );
+                    }
+                }
                 if let [left, right] = args {
                     if spec.canonical_id == "ST_DISTANCE" {
                         let left = left.eval_ref(row, scratch)?;

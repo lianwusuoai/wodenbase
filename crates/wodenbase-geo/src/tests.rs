@@ -417,3 +417,110 @@ fn spatial_regression_pairwise_distance_polls_during_traversal() {
         assert_eq!(result, Err("cancelled"));
     }
 }
+
+#[test]
+fn spatial_dwithin_matches_minimum_distance_and_stops_at_first_witness() {
+    let geometries = [
+        "POINT(0 0)",
+        "POINT(3 4)",
+        "LINESTRING(-3 1,3 1)",
+        "MULTIPOINT((8 9),(0 0))",
+        "MULTILINESTRING((3 5,3 6),(9 9,8 8))",
+        "POLYGON((-5 -5,5 -5,5 5,-5 5,-5 -5),(-2 -2,-2 2,2 2,2 -2,-2 -2))",
+        "MULTIPOLYGON(((1 1,8 1,8 8,1 8,1 1)))",
+        "GEOMETRYCOLLECTION(POINT(99 99),GEOMETRYCOLLECTION(POINT(3 3)))",
+        "LINESTRING EMPTY",
+        "GEOMETRYCOLLECTION EMPTY",
+    ]
+    .map(g);
+    for a in &geometries {
+        for b in &geometries {
+            let distance = algo::distance(a, b);
+            let d = distance.unwrap_or(1.);
+            for r in [0., d.next_down().max(0.), d, d.next_up(), f64::MAX] {
+                assert_eq!(
+                    algo::dwithin_checked(a, b, r, || Ok::<_, ()>(())).unwrap(),
+                    distance.is_some_and(|v| v <= r),
+                    "{a:?} {b:?} {r}"
+                );
+            }
+        }
+    }
+    let points = Geom::MultiPoint(vec![Coord { x: 1., y: 0. }; 10_000]);
+    for (radius, expected) in [(0., Err("cancelled")), (1., Ok(true))] {
+        let mut calls = 0;
+        let result = algo::dwithin_checked(&points, &geometries[0], radius, || {
+            calls += 1;
+            if calls == 2 {
+                Err("cancelled")
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(result, expected);
+    }
+}
+
+#[test]
+fn spatial_mixed_byte_order_swaps_each_nested_coordinate_once() {
+    let mut bytes = 4326u32.to_le_bytes().to_vec();
+    bytes.extend([1, 7, 0, 0, 0, 2, 0, 0, 0]);
+    bytes.extend([0, 0, 0, 0, 1]);
+    bytes.extend(179.25f64.to_be_bytes());
+    bytes.extend((-32.75f64).to_be_bytes());
+    bytes.extend(write_wkb(&g("LINESTRING(-170 1,170 2)")));
+    let value = read_geometry(&bytes, |id| Ok::<_, ()>(id == 4326)).unwrap();
+    assert_eq!(
+        value.geom,
+        g("GEOMETRYCOLLECTION(POINT(-32.75 179.25),LINESTRING(1 -170,2 170))")
+    );
+    assert_eq!(
+        read_wkb(&bytes[4..]).unwrap(),
+        g("GEOMETRYCOLLECTION(POINT(179.25 -32.75),LINESTRING(-170 1,170 2))")
+    );
+    assert!(matches!(
+        read_geometry(&bytes, |_| Err(7)),
+        Err(CodecError::Context(7))
+    ));
+    bytes.push(0);
+    assert!(matches!(
+        read_geometry(&bytes, |_| Err(7)),
+        Err(CodecError::Geometry(_))
+    ));
+}
+
+#[test]
+fn spatial_ewkb_is_external_strict_and_endian_aware() {
+    use crate::wkb::{read_ewkb, read_wkb, write_ewkb};
+    for text in [
+        "POINT(1 2)",
+        "LINESTRING(1 2,3 4)",
+        "POLYGON((0 0,1 0,0 1,0 0))",
+        "MULTIPOINT((1 2),(3 4))",
+        "MULTILINESTRING((1 2,3 4))",
+        "MULTIPOLYGON(((0 0,1 0,0 1,0 0)))",
+        "GEOMETRYCOLLECTION(POINT(1 2),GEOMETRYCOLLECTION EMPTY)",
+    ] {
+        let g = crate::Geometry::new(3857, crate::parse_wkt(text).unwrap());
+        for little in [false, true] {
+            let mut bytes = write_ewkb(&g, little);
+            assert_eq!(read_ewkb(&bytes).unwrap(), g);
+            assert!(read_wkb(&bytes).is_err());
+            for end in 0..bytes.len() {
+                assert!(read_ewkb(&bytes[..end]).is_err());
+            }
+            bytes.push(0);
+            assert!(read_ewkb(&bytes).is_err());
+        }
+    }
+    let mut nested = vec![1, 7, 0, 0, 32, 17, 15, 0, 0, 1, 0, 0, 0];
+    nested.extend(write_ewkb(
+        &crate::Geometry::new(3857, crate::parse_wkt("POINT(2 3)").unwrap()),
+        false,
+    ));
+    assert_eq!(read_ewkb(&nested).unwrap().srid, 3857);
+    nested[5] = 0;
+    assert!(read_ewkb(&nested).is_err());
+    nested[4] |= 128;
+    assert!(read_ewkb(&nested).is_err());
+}

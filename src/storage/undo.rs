@@ -1510,7 +1510,27 @@ pub(crate) fn publication_shard(ptr: u64) -> usize {
 #[derive(Clone, Debug)]
 pub(crate) struct UndoResidentAdmission(Arc<parking_lot::Mutex<ControlledMemoryCharge>>);
 
+const HEADER_RESIDENT_BYTES: usize = std::mem::size_of::<UndoRecord>() + 128; // Directory and index overhead.
 impl UndoResidentAdmission {
+    /// Prepay only a bounded run of fixed-size header records. Each append
+    /// still owns a separate rollback guard and passes normal disk admission.
+    pub(crate) fn try_headers(&self, count: usize) -> Option<UndoResidentReservation> {
+        if count < 2 {
+            return None;
+        }
+        let bytes = count.checked_mul(HEADER_RESIDENT_BYTES)?;
+        let mut admitted = ControlledMemoryCharge::try_new_optional(
+            ControlledMemoryCategory::SystemMetadata,
+            bytes,
+        )?;
+        self.0.lock().absorb(&mut admitted);
+        Some(UndoResidentReservation {
+            charge: Arc::clone(&self.0),
+            bytes,
+            committed: false,
+        })
+    }
+
     pub(crate) fn reserve(
         &self,
         record: &UndoRecord,
@@ -1549,6 +1569,20 @@ pub(crate) struct UndoResidentReservation {
 }
 
 impl UndoResidentReservation {
+    pub(crate) fn take_header(&mut self, record: &UndoRecord) -> Option<Self> {
+        if record.resident_size as usize != HEADER_RESIDENT_BYTES
+            || self.bytes < HEADER_RESIDENT_BYTES
+        {
+            return None;
+        }
+        self.bytes -= HEADER_RESIDENT_BYTES;
+        Some(Self {
+            charge: Arc::clone(&self.charge),
+            bytes: HEADER_RESIDENT_BYTES,
+            committed: false,
+        })
+    }
+
     fn commit(mut self) {
         self.committed = true;
     }
@@ -1556,7 +1590,7 @@ impl UndoResidentReservation {
 
 impl Drop for UndoResidentReservation {
     fn drop(&mut self) {
-        if !self.committed {
+        if !self.committed && self.bytes != 0 {
             self.charge.lock().shrink(self.bytes);
         }
     }
@@ -1740,9 +1774,7 @@ fn record_size(record: &UndoRecord) -> u64 {
 /// been evicted. The fixed overhead conservatively covers the B-tree node and
 /// creation/transaction side-index entries associated with the record.
 pub(crate) fn estimate_undo_resident_bytes(record: &UndoRecord) -> u64 {
-    const DIRECTORY_AND_INDEX_OVERHEAD: u64 = 128;
-
-    let mut size = std::mem::size_of::<UndoRecord>() as u64 + DIRECTORY_AND_INDEX_OVERHEAD;
+    let mut size = HEADER_RESIDENT_BYTES as u64;
     size = size.saturating_add(match &record.kind {
         UndoKind::InsertBatch { row_ids } => {
             (row_ids.capacity() * std::mem::size_of::<RowId>()) as u64
@@ -3147,10 +3179,6 @@ impl UndoManager {
         let previous = *tracked;
         *tracked = previous.max(end);
         self.disk_bytes = self.disk_bytes.saturating_add(*tracked - previous);
-        assert!(
-            !self.records.contains_key(&record.id),
-            "duplicate published undo pointer"
-        );
         self.insert_reserved(record, reservation)
             .expect("pre-admitted undo consolidation is infallible");
     }
@@ -3813,19 +3841,29 @@ impl UndoManager {
             return Ok(());
         }
         let reservation = self.reserve_record_resident(&record)?;
-        self.insert_loaded_record_reserved(record, reservation)
+        self.insert_loaded_record_reserved(record, reservation, false)
     }
 
     fn insert_loaded_record_reserved(
         &mut self,
         mut record: UndoRecord,
         reservation: UndoResidentReservation,
+        fresh: bool,
     ) -> Result<(), QueryError> {
         let id = record.id.max(1);
+        // Fresh append collisions are fatal. Recovery may replay an existing
+        // pointer. Decide before changing any of the accounting indexes.
+        let std::collections::hash_map::Entry::Vacant(slot) = self.records.entry(id) else {
+            return if fresh {
+                Err(error(
+                    crate::error::catalog::ER_GET_ERRNO,
+                    format!("undo record id collision: {id}"),
+                ))
+            } else {
+                Ok(())
+            };
+        };
         self.next_undo_id = self.next_undo_id.max(id.saturating_add(1));
-        if self.records.contains_key(&id) {
-            return Ok(());
-        }
         let segment_id = undo_ptr_segment(id);
         if segment_id != 0 {
             *self.segment_live_records.entry(segment_id).or_default() += 1;
@@ -3862,7 +3900,7 @@ impl UndoManager {
         if matches!(record.kind, UndoKind::DeleteHeaderRetained) {
             self.retained_index_deletes.fetch_add(1, Ordering::Release);
         }
-        self.records.insert(id, UndoRecord { id, ..record });
+        slot.insert(UndoRecord { id, ..record });
         reservation.commit();
         Ok(())
     }
@@ -4886,13 +4924,6 @@ impl UndoManager {
         if record.id == 0 {
             record.id = self.next_undo_id.max(1);
         }
-        let id = record.id;
-        if self.records.contains_key(&id) {
-            return Err(error(
-                crate::error::catalog::ER_GET_ERRNO,
-                format!("undo record id collision: {}", id),
-            ));
-        }
         let depth = match record.prev_undo_ptr {
             None => 1,
             // Resolve through forwarding: a freshly appended record's prev
@@ -4908,15 +4939,7 @@ impl UndoManager {
                 .max(1),
         };
         record.chain_depth = depth;
-        if record.cached_size == 0 {
-            record.cached_size =
-                u32::try_from(estimate_undo_record_bytes(&record)).unwrap_or(u32::MAX);
-        }
-        if record.resident_size == 0 {
-            record.resident_size =
-                u32::try_from(estimate_undo_resident_bytes(&record)).unwrap_or(u32::MAX);
-        }
-        self.insert_loaded_record_reserved(record, reservation)?;
+        self.insert_loaded_record_reserved(record, reservation, true)?;
         self.refresh_peak_after_insert(depth);
         Ok(())
     }
@@ -5900,7 +5923,7 @@ impl UndoManager {
             // Insert the relocated copy (bumps segment_live_records for the
             // output segment, current/resident/txn bytes, created_index).
             let retained = matches!(rec.kind, UndoKind::DeleteHeaderRetained);
-            self.insert_loaded_record_reserved(rec, reservation)?;
+            self.insert_loaded_record_reserved(rec, reservation, false)?;
             if retained {
                 // Keep the read gate closed throughout relocation.
                 self.retained_index_deletes.fetch_sub(1, Ordering::Release);
@@ -6307,6 +6330,26 @@ mod purge_tests {
             resident: true,
             encoded_len: 0,
         }
+    }
+
+    #[test]
+    fn header_batch_admission_releases_unused_and_failed_records() {
+        let undo = UndoManager::default();
+        let mut lease = undo.resident_admission().try_headers(4).unwrap();
+        let mut header = make_record(1, 7, 1, None);
+        header.kind = UndoKind::DeleteHeaderRetained;
+        header.resident_size = estimate_undo_resident_bytes(&header) as u32;
+        let one = header.resident_size as usize;
+        let held = lease.take_header(&header).unwrap();
+        assert_eq!(undo.resident_charge_bytes(), 4 * one);
+        drop(lease.take_header(&header).unwrap());
+        assert_eq!(undo.resident_charge_bytes(), 3 * one);
+        header.resident_size += 1;
+        assert!(lease.take_header(&header).is_none());
+        drop(lease);
+        assert_eq!(undo.resident_charge_bytes(), one);
+        drop(held);
+        assert_eq!(undo.resident_charge_bytes(), 0);
     }
 
     #[test]

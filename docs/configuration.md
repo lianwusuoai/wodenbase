@@ -814,3 +814,22 @@ following expression results to follow MySQL 8.0.46 on 64-bit platforms.
 The option does not change the storage format or rewrite existing rows. Keep
 it consistent across nodes. Before switching, check generated columns,
 expression indexes and materialized values for dependencies on these rules.
+
+## Optional spatial libraries
+
+Set server environment variables before startup. Use absolute paths to
+trusted, platform-compatible shared libraries installed by the administrator.
+Keep the same versions and projection grids on replicas and after failover.
+Restart the server to pick up changes. SQL cannot select library paths.
+
+| Variable | Purpose |
+| --- | --- |
+| `WB_GEOS_LIBRARY` | GEOS C library with the reentrant MakeValid API, for example `/usr/lib/x86_64-linux-gnu/libgeos_c.so.1`. Enables repair, unary and grouped unions, polygon subdivision and GEOS planar overlays. Additional operations such as nearest points, line merging, precision overlays, structure repair diagnostic details, noding, splitting, coverage analysis, DBSCAN and vector tile clipping load their own reentrant symbols on demand. For the full set of these APIs use a build with the corresponding GEOS 3.15 C symbols. Missing symbols affect only the corresponding calls. |
+| `WB_PROJ_LIBRARY` | PROJ library with CRS normalization and generic transformation APIs, for example `/usr/lib/x86_64-linux-gnu/libproj.so`. Enables additional registered EPSG conversions. |
+| `PROJ_DATA` | Matching PROJ data directory containing `proj.db` and any required local grids. |
+
+Identity transforms, EPSG:4326 to/from EPSG:3857, built-in planar operations
+and WGS84 measurements work without these libraries. Missing dependencies
+raise errors when required. Native calls are synchronous. Cancellation is
+checked at operation boundaries. The server charges estimated workspace,
+but native libraries manage their own internal allocations.

@@ -22,19 +22,22 @@ pub fn read_geometry<E>(
         return Err(invalid_gis("internal geometry shorter than SRID prefix").into());
     }
     let srid = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+    // Convert axes while decoding, including nested WKB of either endian.
+    // Defer a context error until the input has passed structural validation.
+    let swap = axis_swap(srid);
     let mut r = Reader {
         buf,
+        swap: matches!(swap, Ok(true)),
         pos: 4,
         depth: 0,
+        ewkb: None,
     };
-    let mut geom = r.read_geom()?;
+    let geom = r.read_geom()?;
     if r.pos != buf.len() {
         return Err(invalid_gis("trailing bytes").into());
     }
     super::validate_shape(&geom)?;
-    if axis_swap(srid).map_err(CodecError::Context)? {
-        geom.for_each_coord_mut(&mut |coord| std::mem::swap(&mut coord.x, &mut coord.y));
-    }
+    swap.map_err(CodecError::Context)?;
     Ok(Geometry { srid, geom })
 }
 
@@ -59,7 +62,9 @@ pub fn read_wkb(buf: &[u8]) -> Result<Geom, Error> {
     let mut r = Reader {
         buf,
         pos: 0,
+        swap: false,
         depth: 0,
+        ewkb: None,
     };
     let geom = r.read_geom()?;
     if r.pos != buf.len() {
@@ -88,7 +93,9 @@ pub(crate) const MAX_DEPTH: u32 = 32;
 struct Reader<'a> {
     buf: &'a [u8],
     pos: usize,
+    swap: bool,
     depth: u32,
+    ewkb: Option<u32>,
 }
 
 impl<'a> Reader<'a> {
@@ -139,7 +146,11 @@ impl<'a> Reader<'a> {
     fn coord(&mut self, le: bool) -> Result<Coord, Error> {
         let x = self.f64(le)?;
         let y = self.f64(le)?;
-        Ok(Coord { x, y })
+        Ok(if self.swap {
+            Coord { x: y, y: x }
+        } else {
+            Coord { x, y }
+        })
     }
 
     /// Read a `count`-prefixed ring/point list.
@@ -179,7 +190,15 @@ impl<'a> Reader<'a> {
             1 => true,
             _ => return Err(invalid_gis("bad WKB byte order")),
         };
-        let raw = self.u32(le)?;
+        let mut raw = self.u32(le)?;
+        if raw & 0x2000_0000 != 0 && self.ewkb.is_some() {
+            let srid = self.u32(le)?;
+            if self.depth != 0 && self.ewkb != Some(srid) {
+                return Err(invalid_gis("conflicting nested EWKB SRID"));
+            }
+            self.ewkb = Some(srid);
+            raw &= !0x2000_0000;
+        }
         // Reject ISO Z/M (>= 1000) and EWKB flag bits (Z=0x80000000,
         // M=0x40000000, SRID=0x20000000) — only 2-D is supported.
         if raw & 0xE000_0000 != 0 || raw >= 1000 {
@@ -254,30 +273,32 @@ impl<'a> Reader<'a> {
 
 // --- writers (always little-endian / NDR) ---
 
-fn write_u32(out: &mut Vec<u8>, v: u32) {
-    out.extend_from_slice(&v.to_le_bytes());
+/// External 2D EWKB only. Never enable extension flags in the storage reader.
+pub fn read_ewkb(buf: &[u8]) -> Result<Geometry, Error> {
+    let mut r = Reader {
+        buf,
+        pos: 0,
+        swap: false,
+        depth: 0,
+        ewkb: Some(0),
+    };
+    let geom = r.read_geom()?;
+    if r.pos != buf.len() {
+        return Err(invalid_gis("trailing EWKB bytes"));
+    }
+    super::validate_shape(&geom)?;
+    Ok(Geometry::new(r.ewkb.unwrap_or_default(), geom))
 }
 
-fn write_coord(out: &mut Vec<u8>, mut c: Coord, swap: bool) {
-    if swap {
-        std::mem::swap(&mut c.x, &mut c.y);
+pub fn write_ewkb(g: &Geometry, little: bool) -> Vec<u8> {
+    let mut out = Vec::new();
+    Writer {
+        out: &mut out,
+        little,
+        swap: false,
     }
-    out.extend_from_slice(&c.x.to_le_bytes());
-    out.extend_from_slice(&c.y.to_le_bytes());
-}
-
-fn write_seq(out: &mut Vec<u8>, cs: &[Coord], swap: bool) {
-    write_u32(out, cs.len() as u32);
-    for c in cs {
-        write_coord(out, *c, swap);
-    }
-}
-
-fn write_rings(out: &mut Vec<u8>, rings: &[Vec<Coord>], swap: bool) {
-    write_u32(out, rings.len() as u32);
-    for r in rings {
-        write_seq(out, r, swap);
-    }
+    .geometry(&g.geom, g.srid);
+    out
 }
 
 pub fn write_geom(out: &mut Vec<u8>, geom: &Geom) {
@@ -285,34 +306,93 @@ pub fn write_geom(out: &mut Vec<u8>, geom: &Geom) {
 }
 
 fn write_geom_axes(out: &mut Vec<u8>, geom: &Geom, swap: bool) {
-    out.push(1); // NDR
-    write_u32(out, geom.type_code());
-    match geom {
-        Geom::Point(c) => write_coord(out, *c, swap),
-        Geom::LineString(cs) => write_seq(out, cs, swap),
-        Geom::Polygon(rings) => write_rings(out, rings, swap),
-        Geom::MultiPoint(ps) => {
-            write_u32(out, ps.len() as u32);
-            for c in ps {
-                write_geom_axes(out, &Geom::Point(*c), swap);
-            }
+    Writer {
+        out,
+        little: true,
+        swap,
+    }
+    .geometry(geom, 0);
+}
+
+struct Writer<'a> {
+    out: &'a mut Vec<u8>,
+    little: bool,
+    swap: bool,
+}
+
+impl Writer<'_> {
+    fn integer(&mut self, v: u32) {
+        let bytes = if self.little {
+            v.to_le_bytes()
+        } else {
+            v.to_be_bytes()
+        };
+        self.out.extend_from_slice(&bytes);
+    }
+    fn coord(&mut self, c: Coord) {
+        let pair = if self.swap { [c.y, c.x] } else { [c.x, c.y] };
+        for v in pair {
+            let bytes = if self.little {
+                v.to_le_bytes()
+            } else {
+                v.to_be_bytes()
+            };
+            self.out.extend_from_slice(&bytes);
         }
-        Geom::MultiLineString(ls) => {
-            write_u32(out, ls.len() as u32);
-            for l in ls {
-                write_geom_axes(out, &Geom::LineString(l.clone()), swap);
-            }
+    }
+    fn line(&mut self, cs: &[Coord]) {
+        self.integer(cs.len() as u32);
+        for c in cs {
+            self.coord(*c);
         }
-        Geom::MultiPolygon(ps) => {
-            write_u32(out, ps.len() as u32);
-            for p in ps {
-                write_geom_axes(out, &Geom::Polygon(p.clone()), swap);
-            }
+    }
+    fn polygon(&mut self, rings: &[Vec<Coord>]) {
+        self.integer(rings.len() as u32);
+        for r in rings {
+            self.line(r);
         }
-        Geom::GeometryCollection(gs) => {
-            write_u32(out, gs.len() as u32);
-            for g in gs {
-                write_geom_axes(out, g, swap);
+    }
+    fn header(&mut self, kind: u32, srid: u32) {
+        self.out.push(u8::from(self.little));
+        if srid == 0 {
+            self.integer(kind);
+        } else {
+            self.integer(kind | 0x2000_0000);
+            self.integer(srid);
+        }
+    }
+    fn geometry(&mut self, geom: &Geom, srid: u32) {
+        self.header(geom.type_code(), srid);
+        match geom {
+            Geom::Point(c) => self.coord(*c),
+            Geom::LineString(cs) => self.line(cs),
+            Geom::Polygon(rings) => self.polygon(rings),
+            Geom::MultiPoint(ps) => {
+                self.integer(ps.len() as u32);
+                for c in ps {
+                    self.header(WKB_POINT, 0);
+                    self.coord(*c);
+                }
+            }
+            Geom::MultiLineString(ls) => {
+                self.integer(ls.len() as u32);
+                for l in ls {
+                    self.header(WKB_LINESTRING, 0);
+                    self.line(l);
+                }
+            }
+            Geom::MultiPolygon(ps) => {
+                self.integer(ps.len() as u32);
+                for p in ps {
+                    self.header(WKB_POLYGON, 0);
+                    self.polygon(p);
+                }
+            }
+            Geom::GeometryCollection(gs) => {
+                self.integer(gs.len() as u32);
+                for g in gs {
+                    self.geometry(g, 0);
+                }
             }
         }
     }

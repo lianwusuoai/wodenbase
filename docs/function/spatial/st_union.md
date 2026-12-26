@@ -1,16 +1,25 @@
 # `ST_UNION`
 
-Combines the points covered by either input.
+## Description
+
+Combines two geometries or dissolves a group of geometries.
 
 ## Syntax
 
 ```sql
-ST_UNION(geometry1, geometry2)
+ST_UNION(geometry1, geometry2 [, grid_size])
+ST_UNION(geometry)
 ```
 
 ## Parameters
 
-Both arguments must be valid geometries with the same planar SRID.
+The optional positive finite grid size selects a GEOS precision overlay in coordinate units. It requires the corresponding precision API. For predictable rounding, use ST_ReducePrecision on both inputs first.
+
+Use a common planar SRID. The two-argument form combines two valid geometries.
+The one-argument aggregate dissolves the non-NULL values in a group using
+64-input batches and a binary merge tree. Point-only batches use exact
+coordinate deduplication. The aggregate requires GEOS and
+returns NULL for an empty group. DISTINCT and window modifiers are unsupported.
 
 ## Return Value
 

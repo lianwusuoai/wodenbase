@@ -379,6 +379,42 @@ pub fn distance_checked<E>(
     Ok(Some(best))
 }
 
+/// Test a finite nonnegative planar distance without materializing primitive
+/// pairs. Unlike minimum distance, any witness within the limit suffices.
+/// Empty geometries have no witness. Containment can give distance zero even
+/// when every pair of boundary segments is farther apart than the limit.
+pub fn dwithin_checked<E>(
+    a: &Geom,
+    b: &Geom,
+    radius: f64,
+    mut check: impl FnMut() -> Result<(), E>,
+) -> Result<bool, E> {
+    // Avoid revisiting a collection made entirely of empty children
+    // for every primitive on the other side.
+    if b.is_empty() {
+        return Ok(false);
+    }
+    let mut work = 0usize;
+    let result = visit_prims(a, &mut |x| {
+        visit_prims(b, &mut |y| {
+            if work % 4096 == 0 {
+                if let Err(error) = check() {
+                    return ControlFlow::Break(Err(error));
+                }
+            }
+            work += 1;
+            if prim_dist(&x, &y) <= radius {
+                return ControlFlow::Break(Ok(true));
+            }
+            ControlFlow::Continue(())
+        })
+    });
+    if let ControlFlow::Break(result) = result {
+        return result;
+    }
+    Ok(work != 0 && (covers_component_start(b, a) || covers_component_start(a, b)))
+}
+
 /// Earth radius MySQL uses by default for `ST_Distance_Sphere` (metres).
 pub const DEFAULT_SPHERE_RADIUS: f64 = 6_370_986.0;
 

@@ -6279,6 +6279,24 @@ pub(super) fn execute_spatial_scan(
     Ok(rows)
 }
 
+pub(in crate::engine::executor::select) enum SpatialWindow {
+    Geographic(
+        crate::engine::geo::SearchWindow,
+        wodenbase_geo::Geom,
+        f64,
+        bool,
+    ),
+    Empty,
+    Fallback,
+    Binary(wodenbase_geo::Geometry, wodenbase_geo::Mbr),
+    Distance {
+        probe: wodenbase_geo::Geom,
+        window: wodenbase_geo::Mbr,
+        radius: f64,
+        inclusive: bool,
+    },
+}
+
 /// Bind once per window. Both scan executors use the same validation,
 /// empty-geometry convention and POINT dimension checks.
 pub(in crate::engine::executor::select) fn bind_spatial_window(
@@ -6286,12 +6304,13 @@ pub(in crate::engine::executor::select) fn bind_spatial_window(
     index: &IndexSchema,
     query_probe: &planner::SpatialProbe,
     outer: Option<&PlanRow>,
-) -> Result<Option<(crate::engine::geo::types::Geometry, crate::engine::geo::Mbr)>, QueryError> {
+) -> Result<SpatialWindow, QueryError> {
     let (expr, function, column_first) = match query_probe {
         planner::SpatialProbe::OuterColumn {
             expr,
             function,
             column_first,
+            ..
         }
         | planner::SpatialProbe::Parameter {
             expr,
@@ -6324,7 +6343,7 @@ pub(in crate::engine::executor::select) fn bind_spatial_window(
         crate::engine::expr::eval_expr_legacy(expr, &table.schema, &[])?
     };
     if matches!(value, Value::Null) {
-        return Ok(None);
+        return Ok(SpatialWindow::Empty);
     }
     let geometry = crate::engine::geo::sql::geom_value(&value, function)?;
     if let Some(expected) = column_srid {
@@ -6336,9 +6355,51 @@ pub(in crate::engine::executor::select) fn bind_spatial_window(
             });
         }
     }
+    // Invalid radii must reach the original predicate even for an empty
+    // geometry. A non-finite expanded window also requires a full scan.
+    if let planner::SpatialProbe::OuterColumn {
+        distance: Some(d), ..
+    } = query_probe
+    {
+        use planner::spatial_distance;
+        let bound = if planner::expr_column_name(&d.radius).is_some() {
+            let v = eval_plan_expr(&d.radius, outer.expect("checked outer row"))?;
+            if matches!(v, Value::Null) {
+                return Ok(SpatialWindow::Empty);
+            }
+            spatial_distance::radius_value(&v)
+        } else {
+            spatial_distance::radius(&table.schema, &d.radius)
+        };
+        let Some(radius) = bound else {
+            return Ok(SpatialWindow::Fallback);
+        };
+        if function.ends_with("SPHEROID") {
+            return Ok(crate::engine::geo::SearchWindow::geographic(
+                &geometry.geom,
+                radius,
+                !is_point,
+            )
+            .map_or(SpatialWindow::Empty, |w| {
+                SpatialWindow::Geographic(w, geometry.geom, radius, d.inclusive)
+            }));
+        }
+        let Some(mbr) = geometry.geom.mbr() else {
+            return Ok(SpatialWindow::Empty);
+        };
+        let Some(window) = spatial_distance::window(mbr, radius) else {
+            return Ok(SpatialWindow::Fallback);
+        };
+        return Ok(SpatialWindow::Distance {
+            probe: geometry.geom,
+            window,
+            radius,
+            inclusive: d.inclusive,
+        });
+    }
     if is_point && !crate::engine::geo::sql::check_point_probe(function, *column_first, &geometry)?
     {
-        return Ok(None);
+        return Ok(SpatialWindow::Empty);
     }
     let window = match geometry.geom.mbr() {
         Some(mbr) => mbr,
@@ -6346,9 +6407,9 @@ pub(in crate::engine::executor::select) fn bind_spatial_window(
         None if !is_point && function == "ST_EQUALS" => {
             crate::engine::geo::Mbr::new(0., 0., 0., 0.)
         }
-        None => return Ok(None),
+        None => return Ok(SpatialWindow::Empty),
     };
-    Ok(Some((geometry, window)))
+    Ok(SpatialWindow::Binary(geometry, window))
 }
 
 pub(super) fn open_spatial_scan(
@@ -6374,13 +6435,26 @@ pub(super) fn open_spatial_scan(
     };
     use planner::spatial_distance;
     let window = match query_probe {
+        planner::SpatialProbe::Radius {
+            geographic: true,
+            center,
+            radius,
+            ..
+        } => {
+            let Some(bounds) =
+                spatial_distance::geographic_window(&table.schema, index, center, radius)
+            else {
+                return fallback();
+            };
+            bounds
+        }
         planner::SpatialProbe::Radius { center, radius, .. } => {
             let Some((_, _, bounds)) =
                 spatial_distance::bind_radius(&table.schema, index, center, radius)
             else {
                 return fallback();
             };
-            bounds
+            bounds.into()
         }
         planner::SpatialProbe::Nearest {
             tie_key,
@@ -6390,11 +6464,9 @@ pub(super) fn open_spatial_scan(
             binding,
         } => {
             let (k, _) = binding.resolve_k_offset(*k, *offset);
-            let Some(ids) = nearest_candidates(db, txn, table, index, center, k, *tie_key)? else {
-                return fallback();
-            };
-            // The KNN probe has already validated this complete ID snapshot.
-            // No window or further physical partitions remain to be opened.
+            // A global winner belongs to its partition's first k or the
+            // boundary tie set. Discover every physical prefix before emitting
+            // any rows so an unsafe view can still fall back atomically.
             let mut scan = spatial_cursor(
                 db,
                 txn,
@@ -6402,11 +6474,49 @@ pub(super) fn open_spatial_scan(
                 index,
                 crate::engine::geo::Mbr::new(0., 0., 0., 0.),
                 filter,
-                projection,
+                projection.clone(),
             )?;
-            scan.storage_ids = Vec::new().into_iter();
-            scan.storage_id = table.schema.id;
-            scan.current = Some(SpatialScanSource::Snapshot(ids, 0));
+            let ids = std::mem::replace(&mut scan.storage_ids, Vec::new().into_iter());
+            scan.seen_charge.add_non_spillable(
+                ids.len()
+                    .saturating_mul(
+                        std::mem::size_of::<(u64, crate::storage::SpatialCandidates)>(),
+                    ),
+            )?;
+            let mut groups = Vec::with_capacity(ids.len());
+            let mut global = std::collections::BinaryHeap::<Option<u64>>::new();
+            let share = ids.len() > 1 && k <= planner::topk_max_heap_from_env();
+            if share {
+                scan.seen_charge
+                    .add_non_spillable(k.saturating_mul(std::mem::size_of::<Option<u64>>()))?;
+                global.try_reserve_exact(k).map_err(|_| {
+                    crate::error::catalog::ER_OUTOFMEMORY
+                        .error("partition KNN bound allocation failed")
+                })?;
+            }
+            for storage in ids {
+                let mut physical = table.clone();
+                if storage != table.schema.id {
+                    Arc::make_mut(&mut physical.schema).id = storage;
+                }
+                let Some(mut prefix) = nearest_candidates(
+                    db,
+                    txn,
+                    &physical,
+                    index,
+                    center,
+                    k,
+                    *tie_key,
+                    filter.as_ref(),
+                    share.then_some(&mut global),
+                )?
+                else {
+                    return fallback();
+                };
+                prefix.sort_unstable();
+                groups.push((storage, prefix));
+            }
+            scan.prefixes = groups.into_iter();
             return Ok(Box::new(scan));
         }
         planner::SpatialProbe::Constant {
@@ -6431,7 +6541,7 @@ pub(super) fn open_spatial_scan(
                     crate::engine::geo::srid_mismatch(function, *srid, expected)
                 });
             }
-            crate::engine::geo::Mbr::new(mbr[0], mbr[1], mbr[2], mbr[3])
+            crate::engine::geo::Mbr::new(mbr[0], mbr[1], mbr[2], mbr[3]).into()
         }
         planner::SpatialProbe::OuterColumn { .. } | planner::SpatialProbe::Parameter { .. } => {
             // Invalid probes must not raise an error before a visible row
@@ -6443,8 +6553,14 @@ pub(super) fn open_spatial_scan(
                 ER_SRS_NOT_FOUND,
             };
             match bind_spatial_window(table, index, query_probe, outer) {
-                Ok(Some((_, window))) => window,
-                Ok(None) => return Ok(Box::new(MaterializedStream::new(Vec::new()))),
+                Ok(SpatialWindow::Geographic(window, ..)) => window,
+                Ok(SpatialWindow::Binary(_, window) | SpatialWindow::Distance { window, .. }) => {
+                    window.into()
+                }
+                Ok(SpatialWindow::Empty) => {
+                    return Ok(Box::new(MaterializedStream::new(Vec::new())))
+                }
+                Ok(SpatialWindow::Fallback) => return fallback(),
                 Err(err)
                     if (filter.is_some() || outer.is_some())
                         && [
@@ -6474,7 +6590,7 @@ fn spatial_cursor(
     txn: TxnView,
     table: &PlanTable,
     index: &IndexSchema,
-    window: crate::engine::geo::Mbr,
+    window: impl Into<crate::engine::geo::SearchWindow>,
     filter: &Option<Expr>,
     projection: Option<Arc<Vec<usize>>>,
 ) -> Result<SpatialScanStream, QueryError> {
@@ -6487,7 +6603,8 @@ fn spatial_cursor(
         table: table.clone(),
         index: index.clone(),
         filter: filter.clone(),
-        window,
+        window: window.into(),
+        prefixes: Vec::new().into_iter(),
         storage_ids: storage_ids.into_iter(),
         current: None,
         heap: None,
@@ -6526,7 +6643,8 @@ struct SpatialScanStream {
     table: PlanTable,
     index: IndexSchema,
     filter: Option<Expr>,
-    window: crate::engine::geo::Mbr,
+    window: crate::engine::geo::SearchWindow,
+    prefixes: std::vec::IntoIter<(u64, crate::storage::SpatialCandidates)>,
     storage_ids: std::vec::IntoIter<u64>,
     storage_id: u64,
     current: Option<SpatialScanSource>,
@@ -6648,6 +6766,13 @@ impl PlanStream for SpatialScanStream {
                     self.txn,
                 )?;
                 self.current = Some(SpatialScanSource::Snapshot(repairs, 0));
+                continue;
+            }
+            if let Some((storage, rows)) = self.prefixes.next() {
+                self.heap = None;
+                self.storage_id = storage;
+                self.seen.clear();
+                self.current = Some(SpatialScanSource::Snapshot(rows, 0));
                 continue;
             }
             let Some(storage_id) = self.storage_ids.next() else {

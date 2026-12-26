@@ -84,13 +84,14 @@ pub(in crate::engine::executor::select) fn ranked_rows<'a>(
     else {
         return Ok(None);
     };
-    if binding.resolve_k_offset(*planned, *offset).0 != k
+    if table.schema.is_partitioned()
+        || binding.resolve_k_offset(*planned, *offset).0 != k
         || order.len() != 1 + usize::from(tie_key.is_some())
         || !order[0].asc
     {
         return Ok(None);
     }
-    let Some((name, operand)) = planner::spatial_distance::arguments(&order[0].expr) else {
+    let Some((name, operand, _)) = planner::spatial_distance::arguments(&order[0].expr) else {
         return Ok(None);
     };
     if !name.eq_ignore_ascii_case(&index.columns[0])
@@ -123,7 +124,19 @@ pub(in crate::engine::executor::select) fn ranked_rows<'a>(
     }
     let started = analyze_stats::is_recording().then(std::time::Instant::now);
     let io = started.map(|_| db.buffer_stats_counts());
-    let Some(result) = search(db, txn, table, index, center, k, *tie_key, Some(&columns))? else {
+    let Some(result) = search(
+        db,
+        txn,
+        table,
+        index,
+        center,
+        k,
+        *tie_key,
+        Some(&columns),
+        None,
+        f64::INFINITY,
+    )?
+    else {
         return Ok(None);
     };
     if let (Some(started), Some(io)) = (started, io) {
@@ -147,6 +160,7 @@ pub(in crate::engine::executor::select) fn ranked_rows<'a>(
     }))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(in crate::engine::executor::select) fn nearest_candidates(
     db: &Arc<Database>,
     txn: TxnView,
@@ -155,10 +169,34 @@ pub(in crate::engine::executor::select) fn nearest_candidates(
     center: &Expr,
     k: usize,
     tie_key: Option<(usize, bool)>,
+    filter: Option<&Expr>,
+    shared: Option<&mut BinaryHeap<Option<u64>>>,
 ) -> Result<Option<SpatialCandidates>, QueryError> {
-    let Some(mut result) = search(db, txn, table, index, center, k, tie_key, None)? else {
+    // Only certified, visible and qualified rows in completed partitions
+    // can bound the next walk. The upper bound is distance-only: a tie can
+    // still outrank any winner on an unresolved suffix or on the row ID.
+    let cutoff = shared
+        .as_deref()
+        .filter(|scores| scores.len() == k && k != 0)
+        .and_then(|scores| scores.peek())
+        .map_or(f64::INFINITY, |d| d.map(f64::from_bits).unwrap_or(0.));
+    let Some(mut result) = search(
+        db, txn, table, index, center, k, tie_key, None, filter, cutoff,
+    )?
+    else {
         return Ok(None);
     };
+    if let Some(scores) = shared {
+        for &((distance, _), _, _) in &result.best {
+            if scores.len() < k {
+                scores.push(distance);
+            } else if let Some(mut worst) = scores.peek_mut() {
+                if distance < *worst {
+                    *worst = distance;
+                }
+            }
+        }
+    }
     result
         .ties
         .extend_checked(result.best.into_iter().map(|(_, id, _)| id))?;
@@ -175,14 +213,17 @@ fn search(
     k: usize,
     tie_key: Option<(usize, bool)>,
     output: Option<&[usize]>,
+    filter: Option<&Expr>,
+    upper_bound: f64,
 ) -> Result<Option<Search>, QueryError> {
     use crate::engine::executor::vec::batch::{BatchAccumSink, ColumnAccumulator, ColumnVector};
-    use crate::engine::geo::sql::{geom_value, planar_point_distance};
+    use crate::engine::geo::sql::{geom_value, planar_distance};
     use crate::types::ColumnType;
     let schema = &table.schema;
     let column = schema.column_index(&index.columns[0])?;
     let meta = &schema.columns[column];
-    if txn.dirty_read
+    if filter.is_some_and(|f| !planner::spatial_distance::safe_inner_filter(schema, f))
+        || txn.dirty_read
         || txn.historical
         || txn.snapshot_scn < meta.not_null_from_scn
         || k == 0
@@ -191,7 +232,16 @@ fn search(
     {
         return Ok(None);
     }
-    let Some(point) = planner::spatial_distance::point(schema, index, center) else {
+    // The planner only permits ST_DistanceSpheroid on a fixed
+    // EPSG:4326 column and ST_Distance on a fixed planar column.
+    let geographic = matches!(
+        meta.data_type,
+        crate::storage::DataTypeKind::Geometry {
+            srid: Some(4326),
+            ..
+        }
+    );
+    let Some(probe) = planner::spatial_distance::probe(schema, index, center, geographic) else {
         return Ok(None);
     };
     // Retired keys need not appear in the physical tree. Never publish
@@ -213,6 +263,28 @@ fn search(
         columns.push(i);
     }
     let keys_only = columns.len();
+    // Only fetch the extra integer fields needed to test eligibility.
+    fn include_filter_columns(
+        e: &Expr,
+        schema: &crate::storage::TableSchema,
+        cols: &mut Vec<usize>,
+    ) {
+        if let Expr::Binary { left, right, .. } = e {
+            include_filter_columns(left, schema, cols);
+            include_filter_columns(right, schema, cols);
+        } else if let Some(i) =
+            planner::expr_column_name(e).and_then(|n| schema.column_index(n).ok())
+        {
+            if !cols.contains(&i) {
+                cols.push(i);
+            }
+        }
+    }
+    let mut row = Vec::new();
+    if let Some(expr) = filter {
+        include_filter_columns(expr, schema, &mut columns);
+        row.resize(schema.columns.len(), Value::Null);
+    }
     // Read any other projected fields in the same MVCC read. Preserve the
     // scan's column order independently of the order used for scoring.
     let positions: Vec<_> = output
@@ -248,8 +320,21 @@ fn search(
     // The cursor pins topology, not buffer pages. Prevent memory pressure
     // from reentering storage while that shared lease is outstanding.
     let _admission = crate::engine::executor::mem_budget::StorageLatchAdmissionScope::enter();
-    let mut walk = db.spatial_knn_cursor(schema, index, point, may_have_empty, txn)?;
-    let mut cutoff = f64::INFINITY;
+    let bounds = if geographic {
+        crate::engine::geo::SearchWindow::geographic(&probe, 0., true)
+    } else {
+        probe.mbr().map(Into::into)
+    };
+    let Some(envelope) = bounds else {
+        return Ok(None);
+    };
+    let mut walk = db.spatial_knn_cursor(schema, index, envelope, may_have_empty, txn)?;
+    let mut geographic_probe =
+        geographic.then(|| crate::engine::geo::sql::GeographyProbe::new(&probe));
+    let mut cutoff = upper_bound;
+    // With expensive spheroid scoring, refresh the first loose cutoff
+    // before fetching a full batch. Grow back to full width on dense ties.
+    let mut refill = if geographic { k.clamp(4, 64) } else { 64 };
     let mut remaining = k.saturating_mul(64).max(16384);
     let mut exhausted = false;
     while !exhausted {
@@ -263,7 +348,9 @@ fn search(
         let target = if best.len() < k {
             (k - best.len()).min(batch.len())
         } else {
-            batch.len()
+            let n = refill;
+            refill = (refill * 2).min(batch.len());
+            n
         };
         let mut len = 0;
         while len < target {
@@ -312,7 +399,14 @@ fn search(
                     return Ok(None);
                 }
             }
-            let distance = planar_point_distance(geom, point)?;
+            let distance = if let Some(prepared) = &mut geographic_probe {
+                prepared.distance(geom)?
+            } else {
+                planar_distance(geom, &probe)?
+            };
+            if distance.is_some_and(|d| d > upper_bound) {
+                return Ok(None);
+            }
             // NULL sorts before zero. Distances are non-negative, so
             // their IEEE bit patterns preserve the exact numeric order.
             let key = (distance.map(f64::to_bits), secondary);
@@ -353,7 +447,7 @@ fn search(
             ColumnAccumulator::for_type(ColumnType::Geometry, len),
             ColumnAccumulator::for_type(ColumnType::LongLong, len),
         ];
-        let decoded = if columns.len() == keys_only {
+        let decoded = if filter.is_none() && columns.len() == keys_only {
             db.read_row_columns_many_into_sink(
                 &heap,
                 schema,
@@ -403,6 +497,15 @@ fn search(
             for (id, mut values) in
                 db.read_row_columns_many_with_handle(&heap, schema, batch, txn, &columns)?
             {
+                if let Some(expr) = filter {
+                    for (&pos, v) in columns.iter().zip(&values).skip(1) {
+                        row[pos] = v.clone();
+                    }
+                    let value = crate::engine::expr::eval_expr_legacy(expr, schema, &row)?;
+                    if !crate::engine::expr::predicate_truthy(&value) {
+                        continue;
+                    }
+                }
                 let secondary = match tie_key.map(|_| &values[1]) {
                     None => 0,
                     Some(Value::Int(n)) => *n,
@@ -418,7 +521,7 @@ fn search(
         }
         if best.len() == k {
             let ((key, _), _, _) = best.peek().unwrap();
-            cutoff = key.map(f64::from_bits).unwrap_or(0.);
+            cutoff = upper_bound.min(key.map(f64::from_bits).unwrap_or(0.));
         }
     }
     drop(walk);

@@ -2086,6 +2086,7 @@ fn spatial_distance_prefix_observes_snapshot_and_rollback() {
     let nearest = "SELECT id FROM distance_mvcc ORDER BY ST_Distance(g,POINT(40,0)),id LIMIT 1";
     let within =
         "SELECT id FROM distance_mvcc FORCE INDEX(sp) WHERE ST_Distance(g,POINT(40,0)) <= 0";
+    let corridor = "SELECT id FROM distance_mvcc FORCE INDEX(sp) WHERE ST_DWithin(g,ST_GeomFromText('LINESTRING(40 1,40 2)'),1)";
     let ids = |reader: &mut SessionContext, sql: &str| {
         let QueryResponse::ResultSet(rs) = e
             .execute_with_session(reader, sql)
@@ -2108,6 +2109,7 @@ fn spatial_distance_prefix_observes_snapshot_and_rollback() {
     .unwrap();
     assert_eq!(ids(&mut reader, nearest), ["39"]);
     assert!(ids(&mut reader, within).is_empty());
+    assert!(ids(&mut reader, corridor).is_empty());
     e.execute_with_session(&mut reader, "ROLLBACK").unwrap();
     e.execute_with_session(
         &mut reader,
@@ -2121,9 +2123,11 @@ fn spatial_distance_prefix_observes_snapshot_and_rollback() {
     e.execute("DELETE FROM distance_mvcc WHERE id=39").unwrap();
     assert_eq!(ids(&mut reader, nearest), ["40"]);
     assert_eq!(ids(&mut reader, within), ["40"]);
+    assert_eq!(ids(&mut reader, corridor), ["40"]);
     e.execute_with_session(&mut reader, "COMMIT").unwrap();
     assert_eq!(ids(&mut reader, nearest), ["41"]);
     assert!(ids(&mut reader, within).is_empty());
+    assert!(ids(&mut reader, corridor).is_empty());
 }
 
 #[test]
@@ -2147,7 +2151,7 @@ fn spatial_knn_frontier_orders_across_pages_and_keeps_cutoff_ties() {
         .spatial_knn_cursor(
             &table,
             index,
-            wodenbase_geo::Coord { x: 2048., y: 0. },
+            wodenbase_geo::Mbr::new(2048., 0., 2048., 0.),
             false,
             txn,
         )
@@ -2261,4 +2265,989 @@ fn spatial_knn_reuses_ranked_rows_for_both_topk_executors() {
             });
         }
     }
+}
+
+#[test]
+fn spatial_dwithin_validates_inputs_and_preserves_empty_vs_null() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open_test_engine(dir.path());
+    let query = "SELECT ST_DWithin(POINT(3,4),POINT(0,0),5)";
+    assert_eq!(column_types(&e, query), [ColumnType::LongLong]);
+    assert_eq!(cell(&e, query), "1");
+    for (args, expected) in [
+        ("POINT(3,4),POINT(0,0),4.999", "0"),
+        (
+            "ST_GeomFromText('GEOMETRYCOLLECTION EMPTY'),POINT(0,0),9",
+            "0",
+        ),
+        ("POINT(0,0),ST_GeomFromText('LINESTRING EMPTY'),0", "0"),
+        (
+            "ST_GeomFromText('POINT(0 0)',3857),ST_GeomFromText('POINT(0 1)',3857),1",
+            "1",
+        ),
+    ] {
+        assert_eq!(cell(&e, &format!("SELECT ST_DWithin({args})")), expected);
+    }
+    for args in [
+        "NULL,POINT(0,0),-1",
+        "POINT(0,0),NULL,0",
+        "POINT(0,0),POINT(0,0),NULL",
+    ] {
+        assert_eq!(cell(&e, &format!("SELECT ST_DWithin({args}) IS NULL")), "1");
+    }
+    for (args, code) in [
+        ("POINT(0,0),POINT(1,1),-0.1", 1690),
+        ("POINT(0,0),ST_GeomFromText('POINT(1 1)',3857),1", 3033),
+        (
+            "ST_GeomFromText('POINT(0 0)',4326),ST_GeomFromText('POINT(1 1)',4326),1",
+            3618,
+        ),
+        ("POINT(0,0),POINT(1,1)", 1582),
+        ("POINT(0,0),POINT(1,1),2,1", 1582),
+    ] {
+        let err = e
+            .execute(&format!("SELECT ST_DWithin({args})"))
+            .unwrap_err();
+        assert_eq!(err.code(), code, "{args}: {err:?}");
+    }
+}
+
+#[test]
+fn spatial_dwithin_nonpoint_windows_and_joins_match_scan() {
+    use crate::engine::executor::vec::config::{with_vec_mode, VecMode};
+    let dir = tempfile::tempdir().unwrap();
+    let e = open_test_engine(dir.path());
+    e.execute(
+        "CREATE TABLE features(id INT PRIMARY KEY,g GEOMETRY NOT NULL SRID 0,SPATIAL KEY sp(g))",
+    )
+    .unwrap();
+    e.execute("INSERT INTO features SELECT n,POINT(1000+n,80) FROM generate_series(1,1024) s(n)")
+        .unwrap();
+    e.execute(
+        "INSERT INTO features VALUES
+        (2001,POINT(3,4)),(2002,POINT(14,4)),(2003,POINT(15,5)),
+        (2004,ST_GeomFromText('GEOMETRYCOLLECTION EMPTY')),
+        (2005,ST_GeomFromText('MULTIPOINT((-10 0),(10 0))')),
+        (2006,ST_GeomFromText('LINESTRING(12 -3,12 3)')),
+        (2007,ST_GeomFromText('POLYGON((-5 -5,5 -5,5 5,-5 5,-5 -5),(-2 -2,-2 2,2 2,2 -2,-2 -2))'))",
+    )
+    .unwrap();
+    e.execute("ANALYZE TABLE features").unwrap();
+    e.execute("CREATE TABLE drivers(k INT PRIMARY KEY,p GEOMETRY SRID 0)")
+        .unwrap();
+    e.execute("INSERT INTO drivers VALUES (1,POINT(0,0)),(2,NULL),(3,ST_GeomFromText('LINESTRING(0 0,10 0)')),(4,POINT(0,0)),(5,ST_GeomFromText('GEOMETRYCOLLECTION EMPTY'))").unwrap();
+    e.execute("ANALYZE TABLE drivers").unwrap();
+    let check = |sql: &str, marker: &str| {
+        let plan = cell(&e, &format!("EXPLAIN FORMAT=TREE {sql}"));
+        assert!(plan.contains(marker), "{sql}: {plan}");
+        let reference = with_vec_mode(VecMode::Off, || {
+            rows(
+                &e,
+                &sql.replace("features f", "features f IGNORE INDEX(sp)"),
+            )
+        });
+        for mode in [VecMode::Off, VecMode::On] {
+            with_vec_mode(mode, || assert_eq!(rows(&e, sql), reference, "{sql}"));
+        }
+    };
+    for pred in [
+        "ST_DWithin(g,POINT(0,0),5)",
+        "ST_DWithin(ST_GeomFromText('LINESTRING(0 0,10 0)'),g,5)",
+        "ST_DWithin(g,ST_GeomFromText('MULTIPOINT((-9 0),(9 0))'),1) AND id<>2005",
+        "ST_DWithin(g,ST_GeomFromText('POLYGON((-1 -1,1 -1,1 1,-1 1,-1 -1))'),0)",
+        "ST_Distance(g,ST_GeomFromText('LINESTRING(0 0,10 0)')) < 5",
+        "5 >= ST_Distance(ST_GeomFromText('LINESTRING(0 0,10 0)'),g)",
+    ] {
+        check(
+            &format!("SELECT id FROM features f WHERE {pred} ORDER BY id"),
+            "distance radius",
+        );
+    }
+    check("SELECT id FROM features f WHERE MBRIntersects(g,POINT(-10,0)) AND ST_DWithin(g,POINT(10,0),0) ORDER BY id","Spatial index scan");
+    for hint in ["FORCE", "IGNORE"] {
+        let sql = format!("SELECT COUNT(*) FROM features {hint} INDEX(sp) WHERE ST_DWithin(g,POINT(0,0),-1) AND MBRIntersects(g,POINT(-999,-999))");
+        assert_eq!(e.execute(&sql).unwrap_err().code(), 1690, "{sql}");
+    }
+    for from in [
+        "drivers d JOIN features f ON ST_DWithin(d.p,f.g,5)",
+        "drivers d LEFT JOIN features f ON ST_DWithin(f.g,d.p,5) AND f.id + d.k > 2005",
+        "features f JOIN drivers d ON ST_DWithin(f.g,d.p,0)",
+        "features f JOIN drivers d ON ST_Distance(f.g,d.p)<5",
+        "drivers d JOIN features f ON 5>=ST_Distance(d.p,f.g)",
+        "drivers d LEFT JOIN features f ON ST_DWithin(f.g,d.p,5) AND f.id<>2005",
+        "features f RIGHT JOIN drivers d ON ST_DWithin(d.p,f.g,2)",
+    ] {
+        check(
+            &format!("SELECT d.k,f.id FROM {from} ORDER BY d.k,f.id"),
+            "outer column",
+        );
+    }
+}
+
+#[test]
+fn spatial_dwithin_prepared_rebinds_geometry_and_radius() {
+    use crate::engine::api::QueryEngine as _;
+    use crate::engine::params::with_params;
+    let dir = tempfile::tempdir().unwrap();
+    let e = open_test_engine(dir.path());
+    e.execute("CREATE TABLE pts(id INT PRIMARY KEY,g POINT NOT NULL SRID 0,SPATIAL KEY sp(g))")
+        .unwrap();
+    e.execute("INSERT INTO pts SELECT n,POINT(n,0) FROM generate_series(1,512) s(n)")
+        .unwrap();
+    e.execute("ANALYZE TABLE pts").unwrap();
+    let sql =
+        "SELECT id FROM pts FORCE INDEX(sp) WHERE ST_DWithin(g,ST_GeomFromText(?),?) ORDER BY id";
+    let mut session = SessionContext::system_default();
+    let prepared = e.prepare_cached(&mut session, sql, 2).unwrap();
+    let mut run = |wkt: &str, radius: Value| {
+        with_params(vec![Value::String(wkt.into()), radius], || {
+            let result = e
+                .execute_prepared_statement(&mut session, sql, (*prepared).clone())
+                .unwrap()?;
+            let QueryResponse::ResultSet(rs) = result.materialize()? else {
+                panic!("rows")
+            };
+            Ok::<_, crate::types::QueryError>(
+                rs.rows
+                    .into_iter()
+                    .map(|r| r[0].to_display_string())
+                    .collect::<Vec<_>>(),
+            )
+        })
+    };
+    assert_eq!(run("POINT(4 0)", Value::Int(0)).unwrap(), ["4"]);
+    assert_eq!(
+        run("LINESTRING(10 1,12 1)", Value::Double(1.)).unwrap(),
+        ["10", "11", "12"]
+    );
+    assert!(run("POINT(4 0)", Value::Null).unwrap().is_empty());
+    assert_eq!(run("POINT(4 0)", Value::Int(-1)).unwrap_err().code(), 1690);
+    assert_eq!(
+        run("POINT(400 0)", Value::Int(1)).unwrap(),
+        ["399", "400", "401"]
+    );
+}
+
+#[test]
+fn spatial_coverage_relation_and_spheroid_contracts() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open_test_engine(dir.path());
+    let poly = "ST_GeomFromText('POLYGON((0 0,6 0,6 6,0 6,0 0),(2 2,2 4,4 4,4 2,2 2))')";
+    for (expr,want) in [
+        (format!("ST_Covers({poly},POINT(2,3))"),"1"),
+        (format!("ST_CoveredBy(POINT(0,0),{poly})"),"1"),
+        (format!("ST_Covers({poly},POINT(3,3))"),"0"),
+        (format!("ST_ContainsProperly({poly},POINT(0,1))"),"0"),
+        (format!("ST_Covers({poly},ST_GeomFromText('GEOMETRYCOLLECTION EMPTY'))"),"0"),
+        ("ST_Relate(POINT(0,0),POINT(0,0))".into(),"0FFFFFFF2"),
+        ("ST_Relate(POINT(0,0),POINT(1,0),'FF*FF****')".into(),"1"),
+        ("ST_RelateMatch('0FFFFFFF2','T********')".into(),"1"),
+        ("ST_Covers(NULL,POINT(0,1)) IS NULL".into(),"1"),
+        ("ST_DistanceSpheroid(ST_GeomFromText('POINT(0 0)',4326),ST_GeomFromText('POINT(0 1)',4326)) BETWEEN 111319.49 AND 111319.50".into(),"1"),
+        ("ST_AreaSpheroid(ST_GeomFromText('POLYGON((0 0,0 1,1 1,1 0,0 0))',4326)) BETWEEN 12308778360 AND 12308778362".into(),"1"),
+        ("ST_LengthSpheroid(ST_GeomFromText('LINESTRING(0 0,1 0)',4326)) BETWEEN 110574 AND 110575".into(),"1"),
+        ("ST_NumGeometries(ST_Subdivide(ST_GeomFromText('LINESTRING(0 0,1 0,2 0,3 0,4 0,5 0)'),5))".into(),"2"),
+    ]{assert_eq!(cell(&e,&format!("SELECT {expr}")),want,"{expr}");}
+    assert_eq!(
+        column_types(
+            &e,
+            "SELECT ST_Relate(POINT(0,0),POINT(0,0)),ST_Relate(POINT(0,0),POINT(0,0),'T********')"
+        ),
+        [ColumnType::VarString, ColumnType::LongLong]
+    );
+    for expr in ["ST_Relate(POINT(0,0),POINT(0,0),'x')","ST_DistanceSpheroid(POINT(0,0),POINT(0,1))","ST_DWithinSpheroid(ST_GeomFromText('POINT(0 0)',4326),ST_GeomFromText('POINT(0 0)',4326),-1)","ST_Covers(POINT(0,0),ST_GeomFromText('POINT(0 0)',3857))","ST_Subdivide(POINT(1,1),4)"]{
+        assert!(e.execute(&format!("SELECT {expr}")).is_err(),"{expr}");
+    }
+}
+
+#[test]
+fn spatial_filtered_shape_knn_and_dynamic_join() {
+    use crate::engine::executor::vec::config::{with_vec_mode, VecMode};
+    let dir = tempfile::tempdir().unwrap();
+    let e = open_test_engine(dir.path());
+    e.execute("CREATE TABLE targets(id INT PRIMARY KEY,tag INT,g GEOMETRY NOT NULL SRID 0,SPATIAL KEY sp(g))").unwrap();
+    e.execute("INSERT INTO targets SELECT n,MOD(n,7),POINT(n,0) FROM generate_series(1,1024) s(n)")
+        .unwrap();
+    e.execute("INSERT INTO targets VALUES (1050,NULL,POINT(26,0)),(1051,1,ST_GeomFromText('LINESTRING(21 -2,25 4)'))").unwrap();
+    e.execute("ANALYZE TABLE targets").unwrap();
+    e.execute("CREATE TABLE drivers(k INT PRIMARY KEY,p GEOMETRY SRID 0,r DOUBLE)")
+        .unwrap();
+    e.execute("INSERT INTO drivers VALUES (1,POINT(10,0),0),(2,POINT(1024,0),5),(3,ST_GeomFromText('LINESTRING(20 0,23 0)'),1.1),(4,POINT(33,0),NULL)").unwrap();
+    e.execute("ANALYZE TABLE drivers").unwrap();
+    for (sql,marker) in [
+        ("SELECT id FROM targets t WHERE tag=1 AND id>15 ORDER BY ST_Distance(g,ST_GeomFromText('LINESTRING(20 0,27 0)')),id LIMIT 4 OFFSET 1","R-tree KNN"),
+        ("SELECT id FROM targets t ORDER BY ST_Distance(ST_GeomFromText('POLYGON((20 -1,28 -1,28 1,20 1,20 -1))'),g),id DESC LIMIT 5","R-tree KNN"),
+        ("SELECT id FROM targets t WHERE ST_CoveredBy(g,ST_GeomFromText('LINESTRING(21 0,25 0)')) ORDER BY id","Spatial index scan"),
+        ("SELECT d.k,t.id FROM drivers d JOIN targets t ON ST_DWithin(t.g,d.p,d.r) ORDER BY d.k,t.id","outer column"),
+        ("SELECT d.k,t.id FROM drivers d LEFT JOIN targets t ON ST_Distance(d.p,t.g)<d.r AND t.tag=1 ORDER BY d.k,t.id","outer column"),
+        ("SELECT d.k,n.id FROM drivers d JOIN LATERAL (SELECT id FROM targets t ORDER BY ST_Distance(g,d.p),id LIMIT 1) n ON TRUE ORDER BY d.k",""),
+    ]{
+        let plan=cell(&e,&format!("EXPLAIN FORMAT=TREE {sql}"));
+        assert!(plan.contains(marker),"{sql} {plan}");
+        let expected=with_vec_mode(VecMode::Off,||rows(&e,&sql.replace("targets t","targets t IGNORE INDEX(sp)")));
+        for mode in [VecMode::Off,VecMode::On]{with_vec_mode(mode,||assert_eq!(rows(&e,sql),expected,"{sql}"));}
+    }
+    assert_eq!(
+        cell(&e, "SELECT ST_Area(ST_Extent(g)) FROM targets"),
+        "6138"
+    );
+}
+
+#[test]
+fn spatial_geographic_index_preserves_seam_and_pole_neighbors() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open_test_engine(dir.path());
+    e.execute("CREATE TABLE gps(id INT PRIMARY KEY,g POINT NOT NULL SRID 4326,SPATIAL KEY sp(g))")
+        .unwrap();
+    e.execute("INSERT INTO gps SELECT n,ST_GeomFromText('POINT(50 10)',4326) FROM generate_series(1,512) s(n)").unwrap();
+    e.execute("INSERT INTO gps VALUES (601,ST_GeomFromText('POINT(0 -179.99)',4326)),(602,ST_GeomFromText('POINT(89.99 180)',4326)),(603,ST_GeomFromText('POINT(0 179.99)',4326))").unwrap();
+    e.execute("ANALYZE TABLE gps").unwrap();
+    for (center, r, count) in [
+        ("0 179.99", 3000, 2),
+        ("89.99 0", 3000, 1),
+        ("0 179.99", 0, 1),
+    ] {
+        let sql=format!("SELECT id FROM gps FORCE INDEX(sp) WHERE ST_DWithinSpheroid(g,ST_GeomFromText('POINT({center})',4326),{r}) ORDER BY id");
+        let plan = cell(&e, &format!("EXPLAIN FORMAT=TREE {sql}"));
+        assert!(plan.contains("WGS84"), "{plan}");
+        let actual = rows(&e, &sql);
+        assert_eq!(actual.len(), count);
+        assert_eq!(actual, rows(&e, &sql.replace("FORCE", "IGNORE")));
+    }
+}
+
+#[test]
+fn spatial_optional_engines_preserve_srid_and_group_semantics() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open_test_engine(dir.path());
+    let transform = "ST_Transform(ST_GeomFromText('POINT(0 3)',4326),32631)";
+    if std::env::var_os("WB_PROJ_LIBRARY").is_some() {
+        assert_eq!(cell(&e, &format!("SELECT ST_SRID({transform})")), "32631");
+        assert_eq!(
+            cell(&e, &format!("SELECT ABS(ST_X({transform})-500000)<0.001")),
+            "1"
+        );
+        assert_eq!(cell(&e,&format!("SELECT ST_DistanceSpheroid(ST_Transform({transform},4326),ST_GeomFromText('POINT(0 3)',4326))<0.001")),"1");
+    } else {
+        assert_eq!(
+            e.execute(&format!("SELECT {transform}"))
+                .unwrap_err()
+                .code(),
+            3741
+        );
+    }
+    let repair = "ST_MakeValid(ST_GeomFromText('POLYGON((0 0,2 2,0 2,2 0,0 0))',3857))";
+    e.execute("CREATE TABLE shapes(k INT,g GEOMETRY)").unwrap();
+    e.execute("INSERT INTO shapes VALUES (1,POINT(1,1)),(1,NULL),(1,POINT(1,1)),(2,NULL)")
+        .unwrap();
+    assert_eq!(
+        cell(&e, "SELECT ST_Extent(g) IS NULL FROM shapes WHERE k=2"),
+        "1"
+    );
+    assert_eq!(
+        cell(&e, "SELECT ST_Union(g) IS NULL FROM shapes WHERE k=2"),
+        "1"
+    );
+    assert!(e
+        .execute("SELECT ST_Extent(DISTINCT g) FROM shapes")
+        .is_err());
+    assert!(e.execute("SELECT ST_Union(g) OVER() FROM shapes").is_err());
+    if std::env::var_os("WB_GEOS_LIBRARY").is_some() {
+        for (func, expected) in [("ST_IsValid", "1"), ("ST_SRID", "3857"), ("ST_Area", "2")] {
+            assert_eq!(cell(&e, &format!("SELECT {func}({repair})")), expected);
+        }
+        assert_eq!(
+            cell(
+                &e,
+                "SELECT ST_NumGeometries(ST_Union(g)) FROM shapes WHERE k=1"
+            ),
+            "1"
+        );
+        let shape = "ST_GeomFromText('POLYGON((0 0,6 0,6 6,0 6,0 0),(2 2,2 4,4 4,4 2,2 2))')";
+        assert_eq!(
+            cell(
+                &e,
+                &format!("SELECT ST_Equals(ST_UnaryUnion(ST_Subdivide({shape},5)),{shape})")
+            ),
+            "1"
+        );
+        assert_eq!(cell(&e,"SELECT ST_NumGeometries(ST_Intersection(ST_GeomFromText('GEOMETRYCOLLECTION(POINT(1 1),LINESTRING(0 2,3 2))'),ST_GeomFromText('POLYGON((0 0,2 0,2 3,0 3,0 0))')))"),"2");
+    } else {
+        for expr in [
+            format!("SELECT {repair}"),
+            "SELECT ST_Union(g) FROM shapes".into(),
+        ] {
+            assert!(e
+                .execute(&expr)
+                .unwrap_err()
+                .message()
+                .contains("WB_GEOS_LIBRARY"));
+        }
+    }
+}
+
+#[test]
+fn spatial_coverage_rejects_geographic_even_on_disjoint_probes() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open_test_engine(dir.path());
+    e.execute("CREATE TABLE sites(g POINT NOT NULL SRID 4326, SPATIAL KEY sp(g))")
+        .unwrap();
+    e.execute("INSERT INTO sites SELECT ST_GeomFromText('POINT(1 1)',4326) FROM generate_series(1,128) s(n)").unwrap();
+    e.execute("ANALYZE TABLE sites").unwrap();
+    for hint in ["FORCE", "IGNORE"] {
+        let sql=format!("SELECT COUNT(*) FROM sites {hint} INDEX(sp) WHERE ST_Covers(g,ST_GeomFromText('POINT(40 40)',4326))");
+        assert_eq!(e.execute(&sql).unwrap_err().code(), 3618);
+    }
+}
+
+#[test]
+fn spatial_wgs84_arc_intersection_containment_and_holes() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open_test_engine(dir.path());
+    let w = |s: &str| format!("ST_GeomFromText('{s}',4326)");
+    let polygon = "POLYGON((0 0,0 6,6 6,6 0,0 0),(2 2,4 2,4 4,2 4,2 2))";
+    for (a, b, want) in [
+        ("POINT(1 1)", polygon, true),
+        ("POINT(3 3)", polygon, false),
+        ("LINESTRING(3 2.5,3 3.5)", polygon, false),
+        ("LINESTRING(-1 3,7 3)", polygon, true),
+        ("LINESTRING(0 170,0 -170)", "LINESTRING(-5 180,5 180)", true),
+        ("POINT(0 180)", "LINESTRING(0 170,0 -170)", true),
+        (
+            "POINT(0 179)",
+            "POLYGON((-9 170,-9 -170,9 -170,9 170,-9 170))",
+            true,
+        ),
+        (
+            "POINT(0 0)",
+            "POLYGON((-9 170,-9 -170,9 -170,9 170,-9 170))",
+            false,
+        ),
+        (
+            "POINT(90 0)",
+            "POLYGON((85 -120,85 0,85 120,85 -120))",
+            true,
+        ),
+        (
+            "POINT(-90 0)",
+            "POLYGON((85 -120,85 0,85 120,85 -120))",
+            false,
+        ),
+        (
+            "GEOMETRYCOLLECTION(POINT(20 10),LINESTRING(0 0,0 1))",
+            "MULTILINESTRING((-1 0,1 0),(2 2,2 3))",
+            true,
+        ),
+        (
+            "MULTIPOLYGON(((0 0,0 1,1 1,1 0,0 0)))",
+            "MULTIPOINT((0 0),(10 20))",
+            true,
+        ),
+        ("LINESTRING(2 3,2 3)", "POINT(2 3)", true),
+    ] {
+        for (a, b) in [(a, b), (b, a)] {
+            let args = format!("{},{}", w(a), w(b));
+            for expr in [
+                format!("ST_DWithinSpheroid({args},0)"),
+                format!("ST_DistanceSpheroid({args})=0"),
+            ] {
+                assert_eq!(
+                    cell(&e, &format!("SELECT {expr}")),
+                    if want { "1" } else { "0" },
+                    "{expr}"
+                );
+            }
+        }
+    }
+    for (a, b, meters) in [
+        ("POINT(61 0)", "LINESTRING(60 -45,60 45)", 757228.52761771),
+        ("POINT(0 1)", "LINESTRING(0 0,2 2)", 78473.78439628),
+    ] {
+        let d = cell(
+            &e,
+            &format!("SELECT ST_DistanceSpheroid({},{})", w(a), w(b)),
+        )
+        .parse::<f64>()
+        .unwrap();
+        assert!((d - meters).abs() < 0.001, "{a} {b} {d}");
+    }
+    let empty = w("GEOMETRYCOLLECTION EMPTY");
+    let pt = w("POINT(1 1)");
+    assert_eq!(
+        cell(
+            &e,
+            &format!("SELECT ST_DistanceSpheroid({empty},{pt}) IS NULL")
+        ),
+        "1"
+    );
+    assert_eq!(
+        cell(&e, &format!("SELECT ST_DWithinSpheroid({empty},{pt},0)")),
+        "0"
+    );
+    assert!(e
+        .execute(&format!(
+            "SELECT ST_DistanceSpheroid({pt},{})",
+            w("LINESTRING(0 0,0 180)")
+        ))
+        .is_err());
+}
+
+#[test]
+fn spatial_wgs84_nonpoint_window_knn_join_and_retired_arc() {
+    use crate::engine::executor::vec::config::{with_vec_mode, VecMode};
+    let dir = tempfile::tempdir().unwrap();
+    let e = open_test_engine(dir.path());
+    e.execute(
+        "CREATE TABLE world(id INT PRIMARY KEY,g GEOMETRY NOT NULL SRID 4326,SPATIAL KEY sp(g))",
+    )
+    .unwrap();
+    e.execute("INSERT INTO world SELECT n,ST_GeomFromText('POINT(12 5)',4326) FROM generate_series(1,1024) s(n)").unwrap();
+    e.execute("INSERT INTO world VALUES(2001,ST_GeomFromText('LINESTRING(60 -45,60 45)',4326)),(2002,ST_GeomFromText('LINESTRING(0 179,0 -179)',4326)),(2003,ST_GeomFromText('POINT(67.792346 0)',4326)),(2004,ST_GeomFromText('POLYGON((-5 175,-5 -175,5 -175,5 175,-5 175))',4326))").unwrap();
+    e.execute("ANALYZE TABLE world").unwrap();
+    let arc = "ST_GeomFromText('LINESTRING(60 -45,60 45)',4326)";
+    let pt = "ST_GeomFromText('POINT(67.792346 0)',4326)";
+    let seam = "ST_GeomFromText('LINESTRING(-1 180,1 180)',4326)";
+    let near = format!(
+        "SELECT id FROM world FORCE INDEX(sp) WHERE ST_DWithinSpheroid(g,{pt},1) ORDER BY id"
+    );
+    assert_eq!(rows(&e, &near).len(), 2);
+    for (sql,marker) in [
+        (near.clone(),"WGS84"),
+        (format!("SELECT id FROM world FORCE INDEX(sp) WHERE 1>ST_DistanceSpheroid({arc},g) ORDER BY id"),"WGS84"),
+        (format!("SELECT id FROM world FORCE INDEX(sp) WHERE ST_DWithinSpheroid(g,{seam},0) ORDER BY id"),"WGS84"),
+        (format!("SELECT id FROM world FORCE INDEX(sp) ORDER BY ST_DistanceSpheroid({arc},g),id LIMIT 2"),"R-tree KNN"),
+        (format!("SELECT id FROM world FORCE INDEX(sp) ORDER BY ST_DistanceSpheroid(g,{seam}),id LIMIT 2"),"R-tree KNN"),
+    ]{
+        let plan=cell(&e,&format!("EXPLAIN FORMAT=TREE {sql}"));
+        assert!(plan.contains(marker),"{plan}");
+        let expected=rows(&e,&sql.replace("FORCE","IGNORE"));
+        for mode in [VecMode::Off,VecMode::On]{with_vec_mode(mode,||assert_eq!(rows(&e,&sql),expected,"{sql}"));}
+    }
+    e.execute("CREATE TABLE geo_driver(k INT PRIMARY KEY,p GEOMETRY SRID 4326,r DOUBLE)")
+        .unwrap();
+    e.execute(&format!(
+        "INSERT INTO geo_driver VALUES (1,{pt},1),(2,{seam},0),(3,NULL,100),(4,{pt},NULL)"
+    ))
+    .unwrap();
+    e.execute("ANALYZE TABLE geo_driver").unwrap();
+    for expr in [
+        "ST_DWithinSpheroid(w.g,d.p,d.r)",
+        "ST_DistanceSpheroid(d.p,w.g)<=d.r",
+    ] {
+        let sql = format!(
+            "SELECT d.k,w.id FROM geo_driver d LEFT JOIN world w ON {expr} ORDER BY d.k,w.id"
+        );
+        let plan = cell(&e, &format!("EXPLAIN FORMAT=TREE {sql}"));
+        assert!(plan.contains("outer column"), "{plan}");
+        let hits = rows(&e, &sql);
+        assert_eq!(hits.len(), 6);
+        assert_eq!(
+            hits,
+            rows(&e, &sql.replace("world w", "world w IGNORE INDEX(sp)"))
+        );
+    }
+    let mut writer = SessionContext::system_default();
+    writer.connection_id = 11358;
+    e.execute_with_session(&mut writer, "BEGIN").unwrap();
+    e.execute_with_session(&mut writer, "DELETE FROM world WHERE id=2001")
+        .unwrap();
+    assert_eq!(rows(&e, &near).len(), 2);
+    e.execute_with_session(&mut writer, "ROLLBACK").unwrap();
+    assert_eq!(rows(&e, &near).len(), 2);
+}
+
+#[test]
+fn spatial_exchange_and_linear_reference_contracts() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open_test_engine(dir.path());
+    let p = "ST_GeomFromEWKT('SRID=4326;POINT(120 30)')";
+    for order in ["NDR", "XDR"] {
+        let sql = format!("SELECT ST_Longitude(ST_GeomFromEWKB(ST_AsEWKB({p},'{order}')))");
+        assert_eq!(cell(&e, &sql), "120");
+    }
+    assert_eq!(
+        column_types(
+            &e,
+            &format!("SELECT ST_AsEWKB({p}),ST_AsEWKT({p}),ST_NPoints({p}),ST_Multi({p})")
+        ),
+        vec![
+            ColumnType::Blob,
+            ColumnType::Blob,
+            ColumnType::LongLong,
+            ColumnType::Geometry
+        ]
+    );
+    let l = "ST_GeomFromText('LINESTRING(0 0,0 0,3 0,3 4)')";
+    assert_eq!(
+        cell(
+            &e,
+            &format!("SELECT ST_Length(ST_LineSubstring({l},0.25,0.75))")
+        ),
+        "3.5"
+    );
+    assert_eq!(
+        cell(
+            &e,
+            &format!("SELECT ST_LineLocatePoint({l},ST_LineSubstring({l},0.5,0.5))")
+        ),
+        "0.5"
+    );
+    assert_eq!(cell(&e,"SELECT ST_NPoints(ST_Boundary(ST_GeomFromText('MULTILINESTRING((0 0,1 0),(1 0,2 0))')))"),"2");
+    assert_eq!(cell(&e,"SELECT ST_Perimeter(ST_GeomFromText('POLYGON((0 0,5 0,5 5,0 5,0 0),(1 1,2 1,2 2,1 2,1 1))'))"),"24");
+    for expr in [
+        "ST_GeomFromEWKT('SRID=-1;POINT(1 2)')",
+        "ST_GeomFromEWKT('POINT Z(0 1 2)')",
+        "ST_AsEWKB(POINT(1,2),'bad')",
+        "ST_MakeLine(POINT(0,0),ST_SRID(POINT(0,0),3857))",
+        "ST_Segmentize(ST_GeomFromText('LINESTRING(0 0,2 0)'),0.000000001)",
+        "ST_LineSubstring(ST_GeomFromText('LINESTRING(0 0,2 0)'),0.6,0.4)",
+    ] {
+        assert!(e.execute(&format!("SELECT {expr}")).is_err(), "{expr}");
+    }
+}
+#[test]
+fn spatial_dump_paths_lateral_and_aggregate_batches() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open_test_engine(dir.path());
+    e.execute("CREATE TABLE paths(id INT PRIMARY KEY,g GEOMETRY)")
+        .unwrap();
+    e.execute("INSERT INTO paths VALUES (1,ST_GeomFromText('LINESTRING(0 0,3 0,3 4)')),(2,NULL),(3,ST_GeomFromText('GEOMETRYCOLLECTION EMPTY'))").unwrap();
+    let got=rows(&e,"SELECT t.id, ST_X(d.geom) FROM paths t LEFT JOIN LATERAL ST_DumpPoints(t.g) d ON 1=1 ORDER BY t.id,ST_Y(d.geom),ST_X(d.geom)");
+    assert_eq!(got.len(), 5);
+    assert_eq!(got[0][1].to_display_string(), "0");
+    assert!(matches!(got[3][1], Value::Null) && matches!(got[4][1], Value::Null));
+    assert_eq!(
+        cell(
+            &e,
+            "SELECT SUM(ST_Length(d.geom)) FROM paths t JOIN ST_DumpSegments(t.g) d ON 1=1"
+        ),
+        "7"
+    );
+    assert_eq!(cell(&e,"SELECT COUNT(*) FROM ST_Dump(ST_GeomFromText('GEOMETRYCOLLECTION(POINT(1 1),MULTIPOINT((1 2),(3 4)))')) d"),"3");
+    assert_eq!(
+        cell(
+            &e,
+            "SELECT ST_Area(ST_Extent(POINT(n,n))) FROM generate_series(1,201) s(n)"
+        ),
+        "40000"
+    );
+    if std::env::var_os("WB_GEOS_LIBRARY").is_some() {
+        assert_eq!(
+            cell(
+                &e,
+                "SELECT ST_NPoints(ST_Union(POINT(MOD(n,7),0))) FROM generate_series(1,201) s(n)"
+            ),
+            "7"
+        );
+    }
+}
+
+#[test]
+fn spatial_geographic_batch_left_join_keeps_unmatched_and_nulls() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open_test_engine(dir.path());
+    for sql in [
+        "CREATE TABLE probes(k INT PRIMARY KEY,p GEOMETRY SRID 4326,r INT)",
+        "CREATE TABLE places(id INT PRIMARY KEY,g GEOMETRY NOT NULL SRID 4326, SPATIAL KEY sp(g))",
+        "INSERT INTO places SELECT n,ST_GeomFromEWKT('SRID=4326;POINT(80 30)') FROM generate_series(1,900) s(n)",
+        "INSERT INTO places VALUES(901,ST_GeomFromEWKT('SRID=4326;POINT(0 0)'))",
+        "INSERT INTO probes VALUES (1,ST_GeomFromEWKT('SRID=4326;LINESTRING(-1 0,1 0)'),0),(2,NULL,10),(3,ST_GeomFromEWKT('SRID=4326;POINT(0 0)'),NULL),(4,ST_GeomFromEWKT('SRID=4326;POINT(4 4)'),1),(5,ST_GeomFromEWKT('SRID=4326;GEOMETRYCOLLECTION EMPTY'),1)",
+        "ANALYZE TABLE places"
+    ]{e.execute(sql).unwrap();}
+    let sql="SELECT d.k,w.id FROM probes d LEFT JOIN places w FORCE INDEX(sp) ON ST_DWithinSpheroid(w.g,d.p,d.r) ORDER BY d.k,w.id";
+    let got = rows(&e, sql);
+    assert_eq!(got, rows(&e, &sql.replace("FORCE", "IGNORE")));
+    assert_eq!(got.len(), 5);
+    assert_eq!(got[0][1].to_display_string(), "901");
+    assert!(got[1..].iter().all(|r| matches!(r[1], Value::Null)));
+    assert_eq!(cell(&e,"SELECT COUNT(*) FROM places FORCE INDEX(sp) WHERE ST_DistanceSpheroid(g,ST_GeomFromEWKT('SRID=4326;POINT(0 0)'))<0"),"0");
+}
+
+#[test]
+fn spatial_dump_budget_failure_and_partial_consumption_release_memory() {
+    use crate::engine::executor::mem_budget::{with_query_budget, MemBudget};
+    use crate::engine::geo::sql::DumpRows;
+    use std::sync::Arc;
+
+    let line = crate::engine::geo::parse_wkt("LINESTRING(0 0,2 2,3 4)").unwrap();
+    let raw = crate::engine::geo::write_geometry(&wodenbase_geo::Geometry::new(0, line)).unwrap();
+    for limit in [1, 8192] {
+        let budget = Arc::new(MemBudget::new(limit));
+        with_query_budget(budget.clone(), || {
+            let cursor = DumpRows::new("ST_DUMPPOINTS", Value::Geometry(raw.clone()));
+            if limit == 1 {
+                assert!(cursor.is_err());
+            } else {
+                let mut cursor = cursor.unwrap();
+                assert!(cursor.next().unwrap().is_some());
+                assert!(budget.used() > 0);
+            }
+        });
+        assert_eq!(budget.used(), 0);
+    }
+}
+
+#[test]
+fn spatial_spheroid_radius_bounds_preserve_exact_ties() {
+    use crate::engine::geo::{parse_wkt, sql::GeographyProbe};
+    // Coordinates here use the internal latitude/longitude ordering.
+    let shapes = [
+        "POINT(0 0)",
+        "POINT(0.000000001 0)",
+        "POINT(0 179.9999999)",
+        "POINT(90 33)",
+        "POINT(-89.9999 -170)",
+        "MULTIPOINT((1 1),(80 45))",
+        "LINESTRING(60 179,60 -179)",
+        "POLYGON((70 -120,70 0,70 120,70 -120))",
+        "GEOMETRYCOLLECTION(POINT(30 30),LINESTRING(1 2,3 4))",
+    ]
+    .map(|s| parse_wkt(s).unwrap());
+    for b in &shapes {
+        let mut probe = GeographyProbe::new(b);
+        for a in &shapes {
+            let distance = probe.distance(a).unwrap().unwrap();
+            assert!(distance.is_finite());
+            for r in [
+                0.,
+                distance.next_down().max(0.),
+                distance,
+                distance.next_up(),
+                distance * 0.95,
+                distance * 1.05,
+                21_000_000.,
+            ] {
+                assert_eq!(probe.within(a, r, true).unwrap(), distance <= r);
+                assert_eq!(probe.within(a, r, false).unwrap(), distance < r);
+            }
+        }
+    }
+}
+
+#[test]
+fn spatial_point_union_preserves_distinct_coordinates_and_singletons() {
+    if std::env::var_os("WB_GEOS_LIBRARY").is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let e = open_test_engine(dir.path());
+    assert_eq!(
+        cell(
+            &e,
+            "SELECT ST_AsText(ST_Union(POINT(3,7))) FROM generate_series(1,257) s(n)"
+        ),
+        "POINT(3 7)"
+    );
+    assert_eq!(cell(&e,"SELECT ST_NPoints(ST_Union(ST_GeomFromText('MULTIPOINT((0 0),(-0 0),(0.0000000001 0),(1 1))'))) FROM generate_series(1,257) s(n)"),"3");
+    assert_eq!(cell(&e,"SELECT ST_Length(ST_Union(ST_GeomFromText('LINESTRING(0 0,3 4)'))) FROM generate_series(1,129) s(n)"),"5");
+}
+
+#[test]
+fn spatial_partition_filtered_knn_keeps_physical_identity_and_ties() {
+    use crate::engine::executor::vec::config::{with_vec_mode, VecMode};
+    let dir = tempfile::tempdir().unwrap();
+    let e = open_test_engine(dir.path());
+    for cmd in [
+        "CREATE TABLE k_parts(id INT PRIMARY KEY,tag INT,g POINT NOT NULL SRID 0,SPATIAL KEY sp(g)) PARTITION BY RANGE(id) (PARTITION a VALUES LESS THAN(513),PARTITION b VALUES LESS THAN MAXVALUE)",
+        "INSERT INTO k_parts SELECT n,MOD(n,9),POINT(MOD(n,32),0) FROM generate_series(1,1024) s(n)",
+        "ANALYZE TABLE k_parts"
+    ]{e.execute(cmd).unwrap();}
+    for predicate in ["", "WHERE tag>=2 AND tag<8", "WHERE tag=4", "WHERE id>600"] {
+        let q=format!("SELECT id FROM k_parts FORCE INDEX(sp) {predicate} ORDER BY ST_Distance(g,POINT(1,0)),tag,id DESC LIMIT 7 OFFSET 3");
+        let plan = cell(&e, &format!("EXPLAIN FORMAT=TREE {q}"));
+        assert!(plan.contains("R-tree KNN"), "{plan}");
+        let expected = rows(&e, &q.replace("FORCE", "IGNORE"));
+        assert_eq!(expected.len(), 7);
+        for mode in [VecMode::Off, VecMode::Auto] {
+            with_vec_mode(mode, || assert_eq!(rows(&e, &q), expected));
+        }
+    }
+}
+
+#[test]
+fn spatial_mixed_secondary_update_compensation_savepoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open_test_engine(dir.path());
+    use super::support::{execute_materialized, result_rows};
+    let mut session = SessionContext::system_default();
+    for cmd in [
+        "CREATE TABLE mix(id INT PRIMARY KEY,k INT,g POINT NOT NULL SRID 0,KEY ik(k),SPATIAL KEY sp(g))",
+        "INSERT INTO mix SELECT n,MOD(n,11),POINT(n,0) FROM generate_series(1,2500) s(n)",
+        "ANALYZE TABLE mix","BEGIN",
+        "UPDATE mix SET k=22,g=POINT(0,0) WHERE id<=1200",
+        "SAVEPOINT marker",
+        "UPDATE mix SET k=NULL,g=POINT(7,9) WHERE id<=2300",
+        "UPDATE mix SET k=24,g=POINT(8,10) WHERE id<=1300",
+        "DELETE FROM mix WHERE id BETWEEN 1100 AND 2200",
+        "ROLLBACK TO SAVEPOINT marker",
+    ] {
+        execute_materialized(&e, &mut session, cmd).unwrap();
+    }
+    let verify = |session: &mut SessionContext, n: usize| {
+        let mut read = |sql: &str| result_rows(execute_materialized(&e, session, sql).unwrap());
+        for (index, filter) in [("ik", "k=22"), ("sp", "ST_DWithin(g,POINT(0,0),0)")] {
+            let q = format!("SELECT id FROM mix FORCE INDEX({index}) WHERE {filter} ORDER BY id");
+            let got = read(&q);
+            assert_eq!(got.len(), n);
+            assert_eq!(got, read(&q.replace("FORCE", "IGNORE")));
+        }
+    };
+    verify(&mut session, 1200);
+    execute_materialized(&e, &mut session, "ROLLBACK").unwrap();
+    verify(&mut session, 0);
+    assert_eq!(
+        cell(
+            &e,
+            "SELECT COUNT(*) FROM mix WHERE k=MOD(id,11) AND ST_X(g)=id"
+        ),
+        "2500"
+    );
+    assert_eq!(rows(&e, "CHECK TABLE mix")[0][3].to_display_string(), "OK");
+}
+
+#[test]
+fn spatial_wgs84_topology_distances_and_local_domain() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open_test_engine(dir.path());
+    let w = |s: &str| format!("ST_GeomFromEWKT('SRID=4326;{s}')");
+    let a = w("POLYGON((170 -5,-170 -5,-170 5,170 5,170 -5))");
+    for (p, yes) in [
+        ("POINT(179 0)", "1"),
+        ("POINT(166 0)", "0"),
+        ("POINT(170 -5)", "1"),
+    ] {
+        for expr in [
+            format!("ST_CoversSpheroid({a},{})", w(p)),
+            format!("ST_CoveredBySpheroid({},{a})", w(p)),
+            format!("ST_IntersectsSpheroid({a},{})", w(p)),
+        ] {
+            assert_eq!(cell(&e, &format!("SELECT {expr}")), yes, "{expr}");
+        }
+    }
+    assert_eq!(
+        cell(&e, &format!("SELECT ST_PerimeterSpheroid({a})>4000000")),
+        "1"
+    );
+    assert_eq!(
+        cell(
+            &e,
+            &format!("SELECT ST_PerimeterSpheroid({})", w("LINESTRING(0 0,1 1)"))
+        ),
+        "0"
+    );
+    assert!(e
+        .execute(&format!("SELECT ST_BufferSpheroid({a},10)"))
+        .is_err());
+    assert!(e
+        .execute("SELECT ST_IntersectsSpheroid(POINT(0,0),POINT(0,0))")
+        .is_err());
+    assert_eq!(
+        cell(&e, "SELECT ST_IntersectsSpheroid(NULL,NULL) IS NULL"),
+        "1"
+    );
+}
+
+#[test]
+fn spatial_tile_grid_and_window_semantics() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open_test_engine(dir.path());
+    assert_eq!(
+        cell(
+            &e,
+            "SELECT ST_Area(ST_TileEnvelope(1,0,0,ST_MakeEnvelope(0,0,8,8),0.125))"
+        ),
+        "20.25"
+    );
+    assert_eq!(cell(&e, "SELECT ST_SRID(ST_TileEnvelope(2,1,2))"), "3857");
+    assert_eq!(
+        cell(
+            &e,
+            "SELECT ST_AsText(ST_AsMVTGeom(POINT(1,2),ST_MakeEnvelope(0,0,4,4)))"
+        ),
+        "POINT(1024 2048)"
+    );
+    assert_eq!(
+        cell(
+            &e,
+            "SELECT COUNT(*) FROM ST_HexagonGrid(1,ST_MakeEnvelope(0,0,2,2)) h"
+        ),
+        "6"
+    );
+    assert_eq!(
+        cell(
+            &e,
+            "SELECT COUNT(*) FROM ST_SquareGrid(1,ST_MakeEnvelope(0,0,2,2)) h"
+        ),
+        "9"
+    );
+    assert_eq!(
+        cell(
+            &e,
+            "SELECT ST_AsMVTGeom(POINT(5,5),ST_MakeEnvelope(0,0,1,1)) IS NULL"
+        ),
+        "1"
+    );
+    for arg in [
+        "ST_TileEnvelope(2,4,1)",
+        "ST_TileEnvelope(32,0,0)",
+        "ST_Square(-1,0,0)",
+        "ST_SquareGrid(0.00001,ST_MakeEnvelope(0,0,4,4))",
+    ] {
+        assert!(e.execute(&format!("SELECT {arg}")).is_err(), "{arg}");
+    }
+    e.execute("CREATE TABLE samples(id INT PRIMARY KEY,tag INT,g POINT SRID 0)")
+        .unwrap();
+    e.execute("INSERT INTO samples VALUES (1,0,POINT(1,0)),(2,0,POINT(2,0)),(3,0,POINT(30,0)),(4,1,POINT(1,0)),(5,1,NULL)").unwrap();
+    let q="SELECT id,ST_ClusterKMeans(g,2) OVER(PARTITION BY tag ORDER BY id) FROM samples ORDER BY id";
+    let got = rows(&e, q);
+    assert_eq!(got[0][1], got[1][1]);
+    assert_ne!(got[0][1], got[2][1]);
+    assert_eq!(got[3][1], Value::Int(0));
+    assert_eq!(got[4][1], Value::Null);
+    assert_eq!(
+        cell(
+            &e,
+            "SELECT OCTET_LENGTH(ST_AsMVT(g,'tile',4096,id,JSON_OBJECT('tag',tag)))>0 FROM samples"
+        ),
+        "1"
+    );
+    assert_eq!(
+        cell(
+            &e,
+            "SELECT OCTET_LENGTH(ST_AsMVT(g)) FROM samples WHERE id<0"
+        ),
+        "0"
+    );
+}
+
+#[test]
+fn spatial_partition_knn_bound_skips_far_rows_without_losing_late_ties() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open_test_engine(dir.path());
+    for sql in [
+        "CREATE TABLE ranked_parts(id INT PRIMARY KEY, tag INT, g GEOMETRY NOT NULL SRID 0, SPATIAL KEY sp(g)) PARTITION BY RANGE(id) (PARTITION a VALUES LESS THAN (513), PARTITION b VALUES LESS THAN (1025), PARTITION c VALUES LESS THAN (1537), PARTITION d VALUES LESS THAN MAXVALUE)",
+        "INSERT INTO ranked_parts SELECT n,MOD(n,5),POINT(n,100) FROM generate_series(1,2048) s(n)",
+        "UPDATE ranked_parts SET g=POINT(100,100) WHERE id<=8 OR id>=2030",
+        "UPDATE ranked_parts SET g=ST_GeomFromText('GEOMETRYCOLLECTION EMPTY') WHERE id=1700",
+        "ANALYZE TABLE ranked_parts",
+    ] {e.execute(sql).unwrap();}
+    for suffix in ["id DESC", "tag ASC,id DESC"] {
+        for pred in ["", "WHERE tag>=2", "WHERE tag=4 AND id>500", "WHERE tag=99"] {
+            let sql=format!("SELECT id FROM ranked_parts FORCE INDEX(sp) {pred} ORDER BY ST_Distance(g,POINT(100,100)),{suffix} LIMIT 5 OFFSET 2");
+            assert!(cell(&e, &format!("EXPLAIN FORMAT=TREE {sql}")).contains("R-tree KNN"));
+            assert_eq!(
+                rows(&e, &sql),
+                rows(&e, &sql.replace("FORCE", "IGNORE")),
+                "{sql}"
+            );
+        }
+    }
+    assert_eq!(cell(&e,"SELECT id FROM ranked_parts FORCE INDEX(sp) ORDER BY ST_Distance(g,POINT(100,100)),id DESC LIMIT 1"),"1700");
+}
+
+#[test]
+fn spatial_native_tile_merge_and_group_arguments() {
+    use crate::engine::executor::vec::config::{with_vec_mode, VecMode};
+    use crate::engine::geo::sql::TileLayer;
+    let dir = tempfile::tempdir().unwrap();
+    let e = open_test_engine(dir.path());
+    let cells = rows(
+        &e,
+        "SELECT POINT(n,0),JSON_OBJECT('tag',MOD(n,3)) FROM generate_series(1,100) s(n)",
+    );
+    let mut serial = TileLayer::default();
+    let mut partial = TileLayer::default();
+    let mut tail = TileLayer::default();
+    for (i, r) in cells.iter().enumerate() {
+        let params = [
+            Value::String("town".into()),
+            Value::Int(2048),
+            Value::Int(i as i64),
+            r[1].clone(),
+        ];
+        serial.push(&r[0], &params).unwrap();
+        let target = if i < 2 { &mut partial } else { &mut tail };
+        target.push(&r[0], &params).unwrap();
+    }
+    partial.merge(tail).unwrap();
+    assert_eq!(serial.finish().unwrap(), partial.finish().unwrap());
+    e.execute("CREATE TABLE tiledata(id INT PRIMARY KEY,layer_id INT,g POINT SRID 0)")
+        .unwrap();
+    e.execute("INSERT INTO tiledata VALUES(1,1,POINT(1,0)),(2,1,NULL),(3,2,POINT(2,0)),(4,3,NULL)")
+        .unwrap();
+    for mode in [VecMode::Off, VecMode::Auto] {
+        with_vec_mode(mode, || {
+            let sql="SELECT layer_id,ST_AsMVT(g,CONCAT('x',layer_id),2048,id,JSON_OBJECT('tag',layer_id)) FROM tiledata GROUP BY layer_id ORDER BY layer_id";
+            let result = rows(&e, sql);
+            assert_eq!(result.len(), 3);
+            for (i, id) in [(0, 1), (1, 3)] {
+                let layer = i + 1;
+                let expected=rows(&e,&format!("SELECT ST_AsMVT(POINT({layer},0),'x{layer}',2048,{id},JSON_OBJECT('tag',{layer}))"));
+                assert_eq!(result[i][1], expected[0][0]);
+            }
+            assert_eq!(result[2][1], Value::Bytes(vec![]));
+            assert!(e
+                .execute("SELECT ST_AsMVT(g,CONCAT('x',layer_id)) FROM tiledata")
+                .is_err());
+        });
+    }
+}
+
+#[test]
+fn spatial_heap_run_same_size_updates_and_delete_savepoint() {
+    use super::support::{execute_materialized, result_rows};
+    let dir = tempfile::tempdir().unwrap();
+    let open = || {
+        let mut config = memory_test_storage_config();
+        config.durability = crate::storage::DurabilityMode::Strict;
+        StorageQueryEngine::open_with_storage_config_without_background_workers(dir.path(), config)
+            .unwrap()
+    };
+    let e = open();
+    let counts = || {
+        crate::storage::TEST_INLINE_RUN_ROWS
+            .each_ref()
+            .map(|x| x.load(std::sync::atomic::Ordering::Relaxed))
+    };
+    let mut session = SessionContext::system_default();
+    for sql in [
+        "CREATE TABLE run_edits(id INT PRIMARY KEY,k INT, label VARCHAR(64), KEY ik(k))",
+        "INSERT INTO run_edits SELECT n,MOD(n,13),'abc' FROM generate_series(1,1600) s(n)",
+        "BEGIN",
+        "UPDATE run_edits SET k=k+1 WHERE MOD(id,3)<>0",
+        "ROLLBACK",
+    ] {
+        execute_materialized(&e, &mut session, sql).unwrap();
+    }
+    // Rollback leaves compact headers interleaved with reserved slots.
+    let initial = counts();
+    for sql in [
+        "BEGIN",
+        "UPDATE run_edits SET label='xyz',k=k+20 WHERE id<=1100",
+        "SAVEPOINT here",
+        "DELETE FROM run_edits WHERE id<=1350",
+        "ROLLBACK TO SAVEPOINT here",
+    ] {
+        execute_materialized(&e, &mut session, sql).unwrap();
+    }
+    if std::env::var_os("WB_WAL_TXN_BUFFER").is_none() {
+        let applied = counts();
+        if crate::planner::default_parallel_degree() > 1 {
+            assert!(applied[0] > initial[0], "no batched updates");
+        }
+        assert!(applied[1] > initial[1], "no batched deletes");
+    }
+    let read = "SELECT id FROM run_edits FORCE INDEX(ik) WHERE k>=20 AND label='xyz' ORDER BY id";
+    let r = result_rows(execute_materialized(&e, &mut session, read).unwrap());
+    assert_eq!(r.len(), 1100);
+    execute_materialized(&e, &mut session, "COMMIT").unwrap();
+    drop(e);
+    let reopened = open();
+    assert_eq!(rows(&reopened, read), r);
+    assert_eq!(rows(&reopened, &read.replace("FORCE", "IGNORE")), r);
+    assert_eq!(cell(&reopened, "SELECT COUNT(*) FROM run_edits"), "1600");
+    assert_eq!(
+        rows(&reopened, "CHECK TABLE run_edits")[0][3].to_display_string(),
+        "OK"
+    );
 }

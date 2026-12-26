@@ -31,6 +31,8 @@ chrono = "0.4"
 openssl-src = "=300.5.6"
 
 [dependencies]
+libloading = "0.8.9"
+geographiclib-rs = { version = "0.2.7", default-features = false }
 rmcp = { version = "=3.9.0", default-features = false, features = ["server", "transport-streamable-http-server"] }
 half = "=2.7.1"
 serde = { version = "1", features = ["derive", "rc"] }

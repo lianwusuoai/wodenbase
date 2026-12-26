@@ -1,6 +1,6 @@
 //! Page-backed R-tree. Page batches are redo-only; row undo performs logical compensation.
 use super::*;
-use crate::engine::geo::Mbr;
+use crate::engine::geo::{Mbr, SearchWindow};
 
 pub(super) const MAGIC: u32 = 0x52545031;
 const VERSION: u16 = crate::storage::format_versions::SPATIAL_PAGE_VERSION;
@@ -465,6 +465,7 @@ fn unpack(v: u64) -> RowId {
 
 #[derive(Debug)]
 pub(crate) struct SpatialCandidates {
+    pub(crate) pages_visited: u64,
     rows: Vec<RowId>,
     repair_budget: crate::engine::executor::mem_budget::ScopedCharge,
     _charge: crate::engine::executor::mem_budget::ControlledMemoryCharge,
@@ -499,6 +500,7 @@ impl SpatialCandidates {
         };
         Ok(Self {
             rows: Vec::new(),
+            pages_visited: 0,
             repair_budget: Self::repair_budget(),
             _charge: ControlledMemoryCharge::try_new(ControlledMemoryCategory::StorageScratch, 0)?,
         })
@@ -530,15 +532,15 @@ pub(crate) struct SpatialCursor {
     _structure: parking_lot::ArcRwLockReadGuard<parking_lot::RawRwLock, ()>,
     pool: Arc<BufferPool>,
     file_key: Arc<BufferPageFileKey>,
-    query: Mbr,
+    query: SearchWindow,
     next_page: u64,
     stack: Vec<(u64, u16)>,
     leaf: std::vec::IntoIter<Item>,
     _charge: crate::engine::executor::mem_budget::ControlledMemoryCharge,
 }
 impl SpatialCursor {
-    pub(super) fn new(handle: IndexHandle, query: Mbr) -> Result<Self, QueryError> {
-        validate_mbr(query)?;
+    pub(super) fn new(handle: IndexHandle, query: SearchWindow) -> Result<Self, QueryError> {
+        validate_mbr(query.bounds)?;
         let handle = handle.read_arc_recursive();
         handle.ensure_healthy()?;
         let tree = handle
@@ -604,7 +606,7 @@ impl SpatialCursor {
                 self.leaf = node
                     .items
                     .into_iter()
-                    .filter(|item| item.mbr.intersects(&self.query))
+                    .filter(|item| self.query.intersects(item.mbr))
                     .collect::<Vec<_>>()
                     .into_iter();
             } else {
@@ -612,7 +614,7 @@ impl SpatialCursor {
                     node.items
                         .into_iter()
                         .rev()
-                        .filter(|item| item.mbr.intersects(&self.query))
+                        .filter(|item| self.query.intersects(item.mbr))
                         .map(|item| (item.pointer, level - 1)),
                 );
             }
@@ -1065,30 +1067,41 @@ impl SpatialIndexFile {
                 None => self.encode_redo(&bytes)?,
             };
             drop(bytes);
-            let mut undo = if txn_id != 0 && !changes.is_empty() {
-                Some(LogManager::pre_encode_record(
-                    txn_id,
-                    WalPayload::SpatialIndexUndo {
-                        path: self.rel_path.clone(),
-                        bytes: encode_inverse(changes)?,
-                    },
-                )?)
-            } else {
-                None
-            };
+            // A leaf edit can span several existing undo records. Encode in
+            // forward order so walking the transaction chain reverses both
+            // records and operations. Never split a row replacement across
+            // records. No modified page can reach the pool before all undo.
+            let mut undo = smallvec::SmallVec::<[_; 1]>::new();
+            if txn_id != 0 {
+                let mut remaining = changes;
+                while !remaining.is_empty() {
+                    let mut n = remaining.len().min(16);
+                    if n < remaining.len() && remaining[n - 1].1.pointer == remaining[n].1.pointer {
+                        n -= 1;
+                    }
+                    undo.push(LogManager::pre_encode_record(
+                        txn_id,
+                        WalPayload::SpatialIndexUndo {
+                            path: self.rel_path.clone(),
+                            bytes: encode_inverse(&remaining[..n])?,
+                        },
+                    )?);
+                    remaining = &remaining[n..];
+                }
+            }
             let mut repairs = if txn_id != 0 && deletes.clone().next().is_some() {
                 debug_assert!(single_leaf_id.is_some());
                 self.prepare_leaf_repairs(txn_id, deletes)?
             } else {
                 Vec::new()
             };
-            // At most 15 unchanged images precede the undo and actual
-            // edit. Keep their distinct LSNs, retire buffers after unlock.
+            // Keep distinct LSNs for each retirement, then link the
+            // inverses and finally publish the leaf redo.
             let mut log = self.log.lock();
             for repair in &mut repairs {
                 log.append_pre_encoded_ref(repair)?;
             }
-            if let Some(undo) = undo.as_mut() {
+            for undo in &mut undo {
                 log.append_pre_encoded_ref(undo)?;
             }
             log.append_pre_encoded_ref(&mut record)?
@@ -1364,31 +1377,48 @@ impl SpatialIndexFile {
         self.healthy()?;
         let _guard = self.structure.read_recursive();
         let node = self.node(self.meta()?.root)?;
+        self.sample_overlap(&node, query, 4)
+    }
+
+    // Allocate at most four additional page reads across partial overlaps,
+    // including grandchildren of tall roots. This affects cost only.
+    fn sample_overlap(&self, node: &Node, query: Mbr, budget: usize) -> Result<f64, QueryError> {
         if node.items.is_empty() {
-            return Ok(0.0);
+            return Ok(0.);
         }
         let mut overlap = 0.0;
-        // Refine partial overlaps on small trees. Area ratios alone assign
-        // a zero hit rate to a point, even for a very frequent value.
-        let mut sample_budget = 4;
+        let partial = if budget > 0 && node.level > 0 {
+            node.items
+                .iter()
+                .filter(|item| item.mbr.intersects(&query) && !query.contains(&item.mbr))
+                .count()
+        } else {
+            0
+        };
+        let mut ordinal = 0;
         for item in &node.items {
             if !item.mbr.intersects(&query) {
                 continue;
             }
             if node.level == 0 || query.contains(&item.mbr) {
                 overlap += 1.0;
-            } else if node.level == 1 && sample_budget > 0 {
-                let leaf = self.node(item.pointer)?;
-                if leaf.level != 0 {
-                    return Err(corrupt("invalid sample leaf level"));
+                continue;
+            }
+            // Difference of cumulative quotas spreads the samples over the
+            // page. Spend one read on the child and pass on the remainder.
+            let quota = if partial == 0 {
+                0
+            } else {
+                let before = ordinal * budget / partial;
+                ordinal += 1;
+                ordinal * budget / partial - before
+            };
+            if quota > 0 {
+                let child = self.node(item.pointer)?;
+                if child.level != node.level - 1 {
+                    return Err(corrupt("invalid sample child level"));
                 }
-                overlap += leaf
-                    .items
-                    .iter()
-                    .filter(|e| e.mbr.intersects(&query))
-                    .count() as f64
-                    / leaf.items.len().max(1) as f64;
-                sample_budget -= 1;
+                overlap += self.sample_overlap(&child, query, quota - 1)?;
             } else {
                 let axis = |lo: f64, hi: f64, start: f64, end: f64| {
                     if lo == hi {
@@ -1413,19 +1443,26 @@ impl SpatialIndexFile {
     pub(super) fn count_pages(&self) -> u64 {
         self.next_page.load(Ordering::Acquire)
     }
-    pub(super) fn search(&self, query: Mbr) -> Result<SpatialCandidates, QueryError> {
-        self.search_impl(query, false)
+    pub(super) fn search(
+        &self,
+        query: impl Into<SearchWindow>,
+    ) -> Result<SpatialCandidates, QueryError> {
+        self.search_impl(query.into(), false)
     }
     pub(super) fn lookup(&self, key: &IndexKey) -> Result<Vec<RowId>, QueryError> {
-        Ok(self.search_impl(decode_key(key)?, true)?.rows)
+        Ok(self.search_impl(decode_key(key)?.into(), true)?.rows)
     }
     pub(super) fn is_empty(&self) -> Result<bool, QueryError> {
         let _guard = self.structure.read();
         Ok(self.node(self.meta()?.root)?.items.is_empty())
     }
-    fn search_impl(&self, query: Mbr, exact: bool) -> Result<SpatialCandidates, QueryError> {
+    fn search_impl(
+        &self,
+        query: SearchWindow,
+        exact: bool,
+    ) -> Result<SpatialCandidates, QueryError> {
         self.healthy()?;
-        validate_mbr(query)?;
+        validate_mbr(query.bounds)?;
         // Nested query probes may run while this thread owns a cursor lease.
         // A queued structural writer must not prevent that lease from draining.
         let _guard = self.structure.read_recursive();
@@ -1436,7 +1473,9 @@ impl SpatialIndexFile {
             crate::engine::executor::mem_budget::ControlledMemoryCategory::StorageScratch,
             PAGE_SIZE * 4,
         )?;
+        let mut pages_visited = 0;
         while let Some((id, expected_level)) = stack.pop() {
+            pages_visited += 1;
             crate::engine::cancel::check_cancelled()?;
             if id == 0 || id >= meta.next {
                 return Err(corrupt("invalid child id"));
@@ -1461,7 +1500,7 @@ impl SpatialIndexFile {
                         f64::from_bits(read_u64(bytes, p + 24)),
                     );
                     validate_mbr(m)?;
-                    if !m.intersects(&query) {
+                    if !query.intersects(m) {
                         continue;
                     }
                     let pointer = read_u64(bytes, p + 32);
@@ -1469,7 +1508,7 @@ impl SpatialIndexFile {
                         if pointer >> 48 != 0 {
                             return Err(corrupt("invalid row id"));
                         }
-                        if exact && !m.equals(&query) {
+                        if exact && !m.equals(&query.bounds) {
                             continue;
                         }
                         if out.len() == out.capacity() {
@@ -1491,6 +1530,7 @@ impl SpatialIndexFile {
             })?;
         }
         Ok(SpatialCandidates {
+            pages_visited,
             rows: out,
             repair_budget: SpatialCandidates::repair_budget(),
             _charge: charge,
@@ -1615,7 +1655,9 @@ impl SpatialIndexFile {
         if txn_id != 0 {
             // Reorder only independent rows. Preserve the caller's order
             // for multiple versions of the same physical row.
-            routed.sort_unstable_by_key(|(_, item)| item.pointer);
+            if !routed.is_sorted_by_key(|(_, item)| item.pointer) {
+                routed.sort_unstable_by_key(|(_, item)| item.pointer);
+            }
             if routed.windows(2).any(|w| w[0].1.pointer == w[1].1.pointer) {
                 drop(structure);
                 for chunk in entries.chunks(16) {
@@ -1648,15 +1690,25 @@ impl SpatialIndexFile {
                 {
                     return Err(corrupt("invalid restore child"));
                 }
+                let mut previous = None;
                 for (id, item) in group {
+                    if let Some((mbr, child)) = previous {
+                        if item.mbr == mbr {
+                            *id = child;
+                            continue;
+                        }
+                    }
                     // Zero requires structural descent. Only a chain of
                     // containing ancestors proves that a direct edit is safe.
                     *id = containing_child(&node.items, item.mbr).unwrap_or(0);
+                    previous = Some((item.mbr, *id));
                 }
             }
-            routed.sort_unstable_by_key(|(id, item)| (*id, item.pointer));
+            if !routed.is_sorted_by_key(|(id, item)| (*id, item.pointer)) {
+                routed.sort_unstable_by_key(|(id, item)| (*id, item.pointer));
+            }
         }
-        if meta.height == 1 {
+        if meta.height == 1 && txn_id == 0 {
             routed.sort_unstable_by_key(|(_, item)| item.pointer);
         }
         drop(structure);
@@ -1851,8 +1903,14 @@ impl SpatialIndexFile {
                 continue;
             };
             let mut order = Vec::with_capacity(chunk.len() / stride);
+            // A strictly increasing physical row stream is already unique.
+            let ordered = chunk
+                .iter()
+                .step_by(stride)
+                .map(|e| pack(e.row_id))
+                .is_sorted_by(|a, b| a < b);
             let mut seen = hashbrown::HashSet::with_capacity_and_hasher(
-                chunk.len() / stride,
+                if ordered { 0 } else { chunk.len() / stride },
                 ahash::RandomState::new(),
             );
             {
@@ -1860,7 +1918,7 @@ impl SpatialIndexFile {
                 if let Locator::Ready { rows, .. } = &*locator {
                     for offset in (0..chunk.len()).step_by(stride) {
                         let row = pack(chunk[offset].row_id);
-                        if !seen.insert(row) {
+                        if !ordered && !seen.insert(row) {
                             break;
                         }
                         let leaf = rows.get(&row).and_then(RowLocation::leaf).unwrap_or(0);
@@ -1872,15 +1930,17 @@ impl SpatialIndexFile {
                 self.apply(txn_id, chunk.iter().cloned())?;
                 continue;
             }
-            order.sort_unstable();
+            if !order.is_sorted() {
+                order.sort_unstable();
+            }
             let mut moved = Vec::new();
             for group in order.chunk_by(|a, b| a.0 == b.0) {
                 if txn_id != 0 && chunk.len() > 4096 {
                     crate::engine::cancel::check_cancelled()?;
                 }
-                // User inverses include both halves of a replacement. Redo-only
-                // compensation can coalesce more edits under the same latch.
-                let limit = if txn_id == 0 { 64 } else { 16 };
+                // Bound latch occupancy independently of the 16-operation
+                // limit of each individual WAL inverse.
+                let limit = 64;
                 for part in group.chunks(limit / stride) {
                     if part[0].0 != 0
                         && self.try_leaf_batch(txn_id, chunk, part, stride, &mut moved)?
@@ -1892,7 +1952,7 @@ impl SpatialIndexFile {
                     // so one empty leaf cannot force the entire compensation
                     // group through individual delete/insert publications.
                     let mut remaining = part;
-                    if txn_id == 0 && part[0].0 != 0 && part.len() > 1 {
+                    if part[0].0 != 0 && part.len() > 1 {
                         let (prefix, last) = part.split_at(part.len() - 1);
                         if self.try_leaf_batch(txn_id, chunk, prefix, stride, &mut moved)? {
                             remaining = last;
@@ -1942,7 +2002,7 @@ impl SpatialIndexFile {
         }
         let _charge = crate::engine::executor::mem_budget::ControlledMemoryCharge::try_new(
             crate::engine::executor::mem_budget::ControlledMemoryCategory::StorageScratch,
-            PAGE_SIZE * 4,
+            PAGE_SIZE * 4 + group.len().saturating_sub(8) * 512,
         )?;
         let mut leaf = LeafEdit::new(self.read(id)?, stride == 2)?;
         let start = moved.len();
@@ -3462,6 +3522,73 @@ mod tests {
         }
     }
 
+    #[test]
+    fn spatial_wide_leaf_preserves_all_repairs_and_reversible_wal_chunks() {
+        for replace in [false, true] {
+            let dir = directory();
+            let tree = open(dir.path(), true);
+            tree.apply(0, (0..160).map(|i| entry(i, WalIndexOpKind::Insert)))
+                .unwrap();
+            let mut initial = tree.entries().unwrap();
+            initial.sort();
+            let mut ops = Vec::new();
+            let mut expected = Vec::new();
+            for i in 1..=if replace { 32 } else { 64 } {
+                let old = entry(i, WalIndexOpKind::Delete);
+                expected.push((old.key.clone(), old.row_id));
+                ops.push(old);
+                if replace {
+                    ops.push(IndexBatchEntry {
+                        key: key(Mbr::new(200., 200., 201., 201.)),
+                        ..entry(i, WalIndexOpKind::Insert)
+                    });
+                }
+            }
+            let base = tree.log.lock().last_lsn();
+            tree.apply_batch(43, &ops).unwrap();
+            let last = tree.log.lock().last_lsn();
+            LogManager::sync_durable_to(&tree.log, last).unwrap();
+            let scan = LogManager::scan(dir.path()).unwrap();
+            let (mut keys, mut inverses, mut leaves) = (Vec::new(), Vec::new(), 0);
+            for record in scan.records.iter().filter(|r| r.lsn > base) {
+                match &record.payload {
+                    WalPayload::SpatialIndexUndo { bytes, .. } => {
+                        assert_eq!(record.txn_id, 43);
+                        let chunk = decode_inverse(bytes).unwrap();
+                        assert_eq!(chunk.len(), 16);
+                        inverses.push(chunk);
+                    }
+                    WalPayload::SpatialPageBatch { bytes, .. } => {
+                        let redo = batch_pages(bytes).unwrap();
+                        let (txn, key, row) = deleted_key(&redo).unwrap().unwrap();
+                        assert_eq!(txn, 43);
+                        keys.push((key, row));
+                        for (id, _) in redo.pages() {
+                            if id != 0 {
+                                assert_eq!(inverses.len(), 4);
+                                assert_eq!(keys, expected);
+                                leaves += 1;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(leaves, 1);
+            assert_eq!(
+                tree.entries().unwrap().len(),
+                if replace { 160 } else { 96 }
+            );
+            for inverse in inverses.into_iter().rev() {
+                tree.apply_batch(0, &inverse).unwrap();
+                tree.apply_batch(0, &inverse).unwrap();
+            }
+            let mut restored = tree.entries().unwrap();
+            restored.sort();
+            assert_eq!(restored, initial);
+            tree.validate().unwrap();
+        }
+    }
     #[test]
     fn spatial_grouped_leaf_wal_registers_every_key_before_removal() {
         for replace in [false, true] {

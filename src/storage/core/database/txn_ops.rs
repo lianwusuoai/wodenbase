@@ -535,6 +535,59 @@ where
     Ok(result)
 }
 
+// One fixed-width heap mutation, still one ordinary redo record per row.
+// The page is protected from before the mutation until the entire buffer
+// drains. Publish both ends: the first LSN is the checkpoint redo floor,
+// the last LSN is the page watermark. A savepoint cannot split this run
+// while we hold the same transaction buffer shard as a single-page write.
+fn try_buffer_heap_run(
+    log: &Arc<crate::wal::LogMutex>,
+    pool: &Arc<BufferPool>,
+    txn_id: u64,
+    key: PageKey,
+    records: Vec<WalPayload>,
+    apply: impl FnOnce(&mut [u8], &[TxnWalEntry]),
+) -> Result<bool, QueryError> {
+    debug_assert!(records.len() >= 2);
+    let Some(reservation) = pool.reserve_deferred_wal_pages(2) else {
+        return Ok(false);
+    };
+    if !pool.add_deferred_pin(&key) {
+        return Ok(false);
+    }
+    if !pool.add_deferred_pin(&key) {
+        pool.finalize_deferred(&key, 0);
+        return Ok(false);
+    }
+    let id = txn_wal_buffer_key(log, txn_id);
+    let mut shard = txn_wal_buffer_shard(id).lock();
+    let Some(buffer) = shard.get_mut(&id) else {
+        drop(shard);
+        pool.finalize_deferred(&key, 0);
+        pool.finalize_deferred(&key, 0);
+        return Ok(false);
+    };
+    buffer.hold_page_reservation(Some(reservation));
+    let start = buffer.entries.len();
+    let count = records.len();
+    buffer
+        .entries
+        .extend(records.into_iter().enumerate().map(|(j, record)| {
+            let pages = if j == 0 || j + 1 == count {
+                vec![key.clone()]
+            } else {
+                Vec::new()
+            };
+            (record, pages)
+        }));
+    buffer.drain_requested |= btree_logical_wal::take_txn_wal_drain_request();
+    pool.with_raw_page_mut(key, 0, |bytes| {
+        apply(bytes, &buffer.entries[start..]);
+        Ok(())
+    })?;
+    Ok(true)
+}
+
 fn txn_wal_buffer_len(log: &Arc<crate::wal::LogMutex>, txn_id: u64) -> usize {
     let key = txn_wal_buffer_key(log, txn_id);
     txn_wal_buffer_shard(key)

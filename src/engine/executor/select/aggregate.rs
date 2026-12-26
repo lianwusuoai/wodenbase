@@ -360,6 +360,16 @@ impl AggregateSlot {
                         }
                     }
                 }
+                // The ordered feed evaluates extra row expressions in source
+                // order on every path, including grouped and rollup inputs.
+                // TileLayer consumes their raw values without sorting.
+                if upper == "ST_ASMVT" && slot_args.len() > 1 {
+                    order_by.extend(slot_args.drain(1..).map(|expr| AggregateOrderKey {
+                        expr,
+                        asc: true,
+                        nulls_first: None,
+                    }));
+                }
                 if upper == "COUNT" && *distinct {
                     // DISTINCT equality for character values is defined by
                     // the argument's collation (including PAD SPACE), not by
@@ -875,12 +885,65 @@ fn accumulator_for(
             )),
             "JSON_ARRAYAGG" => Box::new(JsonArrayAggAcc::new(order_fields)),
             "JSON_OBJECTAGG" => Box::new(JsonObjectAggAcc::default()),
+            "ST_ASMVT" => Box::new(TileAcc::default()),
+            "ST_COVERAGEUNION" => Box::new(SpatialCollectAcc {
+                coverage: true,
+                ..Default::default()
+            }),
+            "ST_EXTENT" => Box::new(SpatialCollectAcc {
+                extent: true,
+                ..Default::default()
+            }),
+            "ST_UNIONAGG" => Box::new(SpatialCollectAcc {
+                union: true,
+                ..Default::default()
+            }),
             "ST_COLLECT" => Box::new(SpatialCollectAcc::new(distinct)),
             "__HIDDEN_FIRST_VALUE" => Box::new(FirstValueAcc::default()),
             _ => Box::new(UnsupportedAcc {
                 name: name.to_string(),
             }),
         },
+    }
+}
+
+#[derive(Clone, Default)]
+struct TileAcc {
+    layer: crate::engine::geo::sql::TileLayer,
+    merge_error: Option<QueryError>,
+}
+impl Accumulator for TileAcc {
+    fn update(&mut self, value: Value) -> Result<(), QueryError> {
+        self.update_ref(&value)
+    }
+    fn update_ref(&mut self, value: &Value) -> Result<(), QueryError> {
+        self.layer.push(value, &[])
+    }
+    fn update_ordered(&mut self, value: Value, fields: Vec<Value>) -> Result<(), QueryError> {
+        self.layer.push(&value, &fields)
+    }
+    fn finalize(self: Box<Self>) -> Result<Value, QueryError> {
+        if let Some(e) = self.merge_error {
+            return Err(e);
+        }
+        self.layer.finish()
+    }
+    fn heap_bytes(&self) -> usize {
+        self.layer.heap_bytes()
+    }
+    fn into_any(self: Box<Self>) -> Box<dyn std::any::Any + Send> {
+        self
+    }
+    fn merge_from(&mut self, other: Box<dyn std::any::Any + Send>) {
+        let other = *other.downcast::<Self>().expect("tile state type mismatch");
+        if self.merge_error.is_none() {
+            self.merge_error = other
+                .merge_error
+                .or_else(|| self.layer.merge(other.layer).err());
+        }
+    }
+    fn clone_box(&self) -> Box<dyn Accumulator> {
+        Box::new(self.clone())
     }
 }
 
@@ -894,6 +957,11 @@ struct SpatialDistinct {
 
 #[derive(Clone, Default)]
 pub(crate) struct SpatialCollectAcc {
+    coverage: bool,
+    extent: bool,
+    bounds: Option<wodenbase_geo::Mbr>,
+    union: bool,
+    levels: Vec<Option<Geom>>,
     payload_bytes: usize,
     distinct: Option<SpatialDistinct>,
     values: Vec<Geom>,
@@ -928,7 +996,16 @@ impl SpatialCollectAcc {
         }
     }
 
+    fn expand_bounds(&mut self, m: Option<wodenbase_geo::Mbr>) {
+        if let Some(m) = m {
+            self.bounds = Some(self.bounds.map_or(m, |b| b.union(&m)));
+        }
+    }
     fn retain(&mut self, geom: Geom) -> Result<(), QueryError> {
+        if self.extent {
+            self.expand_bounds(geom.mbr());
+            return Ok(());
+        }
         if let Some(seen) = &mut self.distinct {
             use wodenbase_geo::relate::{st_predicate, StOp};
             let key = geom.mbr().map_or([u64::MAX; 4], |m| {
@@ -952,6 +1029,27 @@ impl SpatialCollectAcc {
             .payload_bytes
             .saturating_add(geometry_payload_bytes(&geom));
         self.values.push(geom);
+        // Binary carry after each leaf batch. Never repeatedly union a
+        // growing prefix with one new object at a time.
+        if self.union && self.values.len() == 64 {
+            let mut partial =
+                crate::engine::geo::sql::merge_union(std::mem::take(&mut self.values))?;
+            let mut level = 0;
+            while let Some(Some(prev)) = self.levels.get_mut(level).map(Option::take) {
+                partial = crate::engine::geo::sql::merge_union(vec![prev, partial])?;
+                level += 1;
+            }
+            if level == self.levels.len() {
+                self.levels.push(None);
+            }
+            self.levels[level] = Some(partial);
+            self.payload_bytes = self
+                .levels
+                .iter()
+                .flatten()
+                .map(geometry_payload_bytes)
+                .sum();
+        }
         Ok(())
     }
 }
@@ -973,6 +1071,12 @@ impl Accumulator for SpatialCollectAcc {
         } else {
             self.srid = Some(geometry.srid);
         }
+        if self.extent || self.union {
+            crate::engine::geo::sql::require_planar(
+                if self.extent { "ST_Extent" } else { "ST_Union" },
+                &geometry,
+            )?;
+        }
         self.retain(geometry.geom)
     }
 
@@ -983,6 +1087,32 @@ impl Accumulator for SpatialCollectAcc {
         let Some(srid) = self.srid else {
             return Ok(Value::Null);
         };
+        if self.coverage {
+            return crate::engine::geo::sql::coverage_union(srid, self.values);
+        }
+        if self.extent || self.union {
+            let geom = if self.extent {
+                self.bounds
+                    .and_then(|b| {
+                        wodenbase_geo::algo::envelope(&Geom::MultiPoint(vec![
+                            wodenbase_geo::Coord {
+                                x: b.minx,
+                                y: b.miny,
+                            },
+                            wodenbase_geo::Coord {
+                                x: b.maxx,
+                                y: b.maxy,
+                            },
+                        ]))
+                    })
+                    .unwrap_or_else(|| Geom::GeometryCollection(vec![]))
+            } else {
+                let mut batch = self.values;
+                batch.extend(self.levels.into_iter().flatten());
+                crate::engine::geo::sql::merge_union(batch)?
+            };
+            return Ok(Value::Geometry(write_geometry(&Geometry::new(srid, geom))?));
+        }
         let geometries = self.values;
         drop(self.distinct);
         // Cover the narrowed component vector and the growing WKB buffer
@@ -1033,7 +1163,8 @@ impl Accumulator for SpatialCollectAcc {
     }
 
     fn heap_bytes(&self) -> usize {
-        self.values.capacity() * std::mem::size_of::<Geom>()
+        self.levels.capacity() * std::mem::size_of::<Option<Geom>>()
+            + self.values.capacity() * std::mem::size_of::<Geom>()
             + self.payload_bytes
             + self.distinct.as_ref().map_or(0, |d| {
                 d.heads.capacity() * (std::mem::size_of::<([u64; 4], usize)>() + 1)
@@ -1066,7 +1197,12 @@ impl Accumulator for SpatialCollectAcc {
         } else if self.srid.is_none() {
             self.srid = other.srid;
         }
-        for geom in other.values {
+        self.expand_bounds(other.bounds);
+        for geom in other
+            .values
+            .into_iter()
+            .chain(other.levels.into_iter().flatten())
+        {
             if let Err(error) = self.retain(geom) {
                 self.merge_error = Some(error);
                 break;

@@ -329,22 +329,26 @@ def measure(readers, pool, sql, args):
     }
 
 
-def distance_cases(table, kind, pg, vertices):
+def distance_cases(table, kind, engine, vertices):
+    pg = engine == "pg"
     for case in cases(table, kind, pg, vertices):
         if case[0] in ("radius_scan", "radius_box", "nearest_10"):
             yield case
-    if pg:
-        # Keep native PostGIS access paths separate from portable SQL.
-        center = geom("POINT(5000 5000)")
+    center = geom("POINT(5000 5000)")
+    if engine in ("wodenbase", "pg"):
         tail = f" FROM {table} WHERE ST_DWithin(g,{center},100)"
-        yield "pg_dwithin", "SELECT COUNT(*)" + tail, "SELECT id" + tail
+        yield "dwithin", "SELECT COUNT(*)" + tail, "SELECT id" + tail
+    if pg:
         yield "pg_knn", f"SELECT id FROM {table} ORDER BY g <-> {center},id LIMIT 10", None
 
 
-def read_suite(readers, pool, table, kind, pg, args, output):
-    conn = readers[0]
-    suite = distance_cases if args.distance_only else cases
-    for name, sql, membership in suite(table, kind, pg, args.vertices):
+def read_suite(readers, pool, table, kind, engine, args, output):
+    conn, pg = readers[0], engine == "pg"
+    suite = (
+        distance_cases(table, kind, engine, args.vertices)
+        if args.distance_only else cases(table, kind, pg, args.vertices)
+    )
+    for name, sql, membership in suite:
         if args.join_only and name != "zone_join":
             continue
         result, metrics = measure(readers, pool, sql, args)
@@ -365,10 +369,10 @@ def read_suite(readers, pool, table, kind, pg, args, output):
     if args.distance_only:
         if not output["radius_scan"]["hits"] or output["nearest_10"]["hits"] != min(10, args.rows):
             raise ValueError("Unexpected center radius or nearest row count")
-        if pg:
-            for native, portable in (("pg_dwithin", "radius_scan"), ("pg_knn", "nearest_10")):
-                if output[native]["digest"] != output[portable]["digest"]:
-                    raise ValueError(f"{native} disagrees with {portable}")
+        if engine in ("wodenbase", "pg") and output["dwithin"]["digest"] != output["radius_scan"]["digest"]:
+            raise ValueError("dwithin disagrees with radius_scan")
+        if pg and output["pg_knn"]["digest"] != output["nearest_10"]["digest"]:
+            raise ValueError("pg_knn disagrees with nearest_10")
     elif output["empty"]["hits"] or not output["intersects"]["hits"]:
         raise ValueError("Unexpected empty or center window result")
     if output["radius_box"]["digest"] != output["radius_scan"]["digest"]:
@@ -525,7 +529,7 @@ def run_kind(engine, readers, pool, kind, args, result):
             result["storage"][stage] = storage(conn, engine, table, args.rows, size)
             if stage != "changed":
                 result["reads"][stage] = {}
-                read_suite(readers, pool, table, kind, pg, args, result["reads"][stage])
+                read_suite(readers, pool, table, kind, engine, args, result["reads"][stage])
     finally:
         if not args.keep:
             query(conn, f"DROP TABLE {table}")

@@ -240,6 +240,10 @@ fn push_heap_column_patch(
     true
 }
 
+#[cfg(test)]
+pub(crate) static TEST_INLINE_RUN_ROWS: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 /// Operation-local preparation. No undo or heap mutation has been published.
 /// Spilled patch capacity remains charged until application or cancellation.
 struct PreparedHeapPatch {
@@ -2334,7 +2338,39 @@ impl HeapFile {
         Ok(())
     }
 
+    // Decode a short run of inline DML candidates under a single cached page
+    // view. Never traverse an external chain or take a transaction latch here.
+    // The caller still locks, rereads and rechecks every qualifying row.
+    fn inline_dml_candidates(&self,ids:&[RowId],out:&mut Vec<MvccStoredRow>)->Result<bool,QueryError>{
+        use crate::engine::executor::memory_footprint::AllocatedBytes;
+        let page_id=ids[0].page_id;
+        debug_assert!(ids.iter().all(|r|r.page_id==page_id));
+        if page_id as u64>=self.page_count()? {return Ok(false);}
+        let hit=self.buffer_pool.with_cached_heap_view_ref(self.page_key_ref(page_id as u64),self.verified_direct_checksums.as_ref(),|view|{
+            let Some(page)=view else {return Ok(false)};
+            let mut retained=0usize;
+            for &row_id in ids {
+                let Some(payload)=page.payload(row_id.slot_id as usize)? else{return Ok(false)};
+                if payload.first()!=Some(&MVCC_ROW_VERSION)||read_mvcc_header(payload)?.2{return Ok(false);}
+                let HeapPayload::Row(header,values)=decode_heap_payload(payload,&self.codec)? else{return Ok(false)};
+                retained=retained.saturating_add(values.allocated_bytes());
+                if retained>128*1024 {return Ok(false);}
+                out.push(MvccStoredRow{row_id,header,values});
+            }
+            Ok(true)
+        })?;
+        Ok(hit==Some(true))
+    }
+
     fn read_mvcc_cached(&self, row_id: RowId) -> Result<CachedMvccRead, QueryError> {
+        self.read_mvcc_cached_layout(row_id, None)
+    }
+
+    fn read_mvcc_cached_layout(
+        &self,
+        row_id: RowId,
+        layout: Option<&mut Option<DmlRowLayout>>,
+    ) -> Result<CachedMvccRead, QueryError> {
         if (row_id.page_id as u64) >= self.page_count()? {
             return Ok(CachedMvccRead::NotFound);
         }
@@ -2352,6 +2388,12 @@ impl HeapFile {
                     };
                     match decode_heap_payload(payload, &self.codec)? {
                         HeapPayload::Row(header, values) => {
+                            if let Some(layout) = layout {
+                                if payload.first() == Some(&MVCC_ROW_VERSION) {
+                                    let (_, len, external) = read_mvcc_header(payload)?;
+                                    *layout = Some(DmlRowLayout { reserved: len == 18, external });
+                                }
+                            }
                             Ok(CachedMvccRead::Hit(MvccStoredRow {
                                 row_id,
                                 header,
@@ -3338,6 +3380,287 @@ impl HeapFile {
         Ok(start)
     }
 
+    // Caller holds row locks and has published each undo record. Stage a
+    // complete same-page run before changing any bytes. Only the MVCC
+    // header may grow. Shrinks, migration and LOB ownership stay on
+    // the ordinary path. Slot offsets remain stable under the page latch.
+    fn try_write_inline_run<V: AsRef<[Value]>>(
+        &self,
+        txn_id: u64,
+        writes: &[HeapWrite<V>],
+    ) -> Result<bool, QueryError> {
+        use crate::engine::executor::mem_budget::{
+            ControlledMemoryCategory, ControlledMemoryCharge,
+        };
+        if writes.len() < 4
+            || txn_id == 0
+            || self.durability() == DurabilityMode::Memory
+            || !txn_wal_buffering_active(&self.log, txn_id)
+        {
+            return Ok(false);
+        }
+        let page_id = writes[0].row_id.page_id;
+        let deleted = writes[0].header.is_deleted();
+        if !writes.is_sorted_by(|a, b| a.row_id < b.row_id)
+            || writes.iter().any(|w| {
+                w.row_id.page_id != page_id
+                    || w.header.is_deleted() != deleted
+                    || w.header.undo_ptr.is_none()
+                    || w.external.iter().any(Option::is_some)
+            })
+            || (!deleted
+                && self
+                    .pending_shrinks
+                    .as_ref()
+                    .is_some_and(|r| r.active.load(Ordering::Acquire)))
+        {
+            return Ok(false);
+        }
+        let Some(_scratch) = ControlledMemoryCharge::try_new_optional(
+            ControlledMemoryCategory::StorageScratch,
+            4 * PAGE_SIZE + writes.len() * (std::mem::size_of::<WalPayload>() + 128),
+        ) else {
+            return Ok(false);
+        };
+        let _guard = self
+            .page_latch(page_id as u64)
+            .lock()
+            .map_err(|_| error(crate::error::catalog::ER_GET_ERRNO, "page latch poisoned"))?;
+        let mut records = Vec::with_capacity(writes.len());
+        let mut offsets = Vec::with_capacity(writes.len());
+        let path = self.relative_path();
+        let mut repacked = None;
+        let ready = self.with_page(page_id as u64, |page| {
+            let mut expand = false;
+            for w in writes {
+                let slot_id = w.row_id.slot_id;
+                let Some(body) = page.payload(slot_id as usize)? else {
+                    return Ok(false);
+                };
+                if body.first() != Some(&MVCC_ROW_VERSION) {
+                    return Ok(false);
+                }
+                let (old, width, external) = read_mvcc_header(body)?;
+                if !matches!(width, 10 | 18)
+                    || old.last_txn_id == 0
+                    || external
+                    || old.flags & MVCC_FLAG_ROW_PIECE != 0
+                {
+                    return Ok(false);
+                }
+                let offset =
+                    read_u16(page.bytes, PAGE_HEADER_SIZE + slot_id as usize * SLOT_SIZE) as usize;
+                let undo_lsn = w.header.undo_ptr;
+                if deleted && width == 18 {
+                    let before = &body[1..18];
+                    let mut after = <[u8; 17]>::try_from(before).unwrap();
+                    after[0] |=
+                        w.header.flags & (MVCC_FLAG_DELETED | MVCC_FLAG_RETAINED_INDEX_KEYS);
+                    after[1..9].copy_from_slice(&w.header.last_txn_id.to_le_bytes());
+                    after[9..].copy_from_slice(&undo_lsn.unwrap().to_le_bytes());
+                    offsets.push(offset);
+                    records.push(WalPayload::HeapUpdateLogical {
+                        path: path.clone(),
+                        page_id,
+                        slot_id,
+                        undo_lsn,
+                        patches: vec![WalColumnPatch {
+                            offset: 1,
+                            before: smallvec::SmallVec::from_slice(before),
+                            after: smallvec::SmallVec::from_slice(&after),
+                        }],
+                    });
+                } else {
+                    let after =
+                        encode_mvcc_row(w.header, w.values.as_ref(), &self.codec, &w.external)?;
+                    if after.len() != body.len() + (18 - width) {
+                        return Ok(false);
+                    }
+                    expand |= width == 10;
+                    offsets.push(offset);
+                    records.push(WalPayload::HeapUpdate {
+                        path: path.clone(),
+                        page_id,
+                        slot_id,
+                        before: body.to_vec(),
+                        after,
+                        undo_lsn,
+                    });
+                }
+            }
+            if expand {
+                if self
+                    .pending_shrinks
+                    .as_ref()
+                    .is_some_and(|r| r.active.load(Ordering::Acquire))
+                {
+                    return Ok(false);
+                }
+                // A previous rollback may have restored a compact header.
+                // Repack live slots once, keeping the same IDs. Redo can still
+                // replay each row independently: all size changes are growth
+                // and the complete result must fit before any record is staged.
+                let floor = read_u16(page.bytes, 22) as usize;
+                let mut end = PAGE_SIZE;
+                let mut image = vec![0u8; PAGE_SIZE];
+                image[..floor].copy_from_slice(&page.bytes[..floor]);
+                let mut next = 0;
+                for slot in 0..page.slot_count {
+                    let Some(body) = page.payload(slot)? else {
+                        continue;
+                    };
+                    let base = PAGE_HEADER_SIZE + slot * SLOT_SIZE;
+                    let changed = writes
+                        .get(next)
+                        .is_some_and(|w| w.row_id.slot_id as usize == slot);
+                    let n = if changed {
+                        match &records[next] {
+                            WalPayload::HeapUpdate { after, .. } => after.len(),
+                            WalPayload::HeapUpdateLogical { .. } => body.len(),
+                            _ => unreachable!(),
+                        }
+                    } else {
+                        body.len()
+                    };
+                    if n > end - floor {
+                        return Ok(false);
+                    }
+                    end -= n;
+                    if !changed || n == body.len() {
+                        image[end..end + n].copy_from_slice(body);
+                    }
+                    if changed {
+                        offsets[next] = end;
+                        next += 1;
+                    }
+                    write_u16(&mut image, base, end as u16);
+                    write_u16(&mut image, base + 2, n as u16);
+                }
+                if next != writes.len() {
+                    return Ok(false);
+                }
+                write_u16(&mut image, 24, end as u16);
+                repacked = Some(image);
+            }
+            Ok(true)
+        })?;
+        if !ready {
+            return Ok(false);
+        }
+        self.apply_inline_records(txn_id, page_id, records, offsets, deleted, repacked)
+    }
+
+    // The heap latch protects the checked slot offsets until mutation.
+    #[allow(clippy::too_many_arguments)]
+    fn apply_inline_records(
+        &self,
+        txn_id: u64,
+        page_id: u32,
+        records: Vec<WalPayload>,
+        offsets: Vec<usize>,
+        deleted: bool,
+        repacked: Option<Vec<u8>>,
+    ) -> Result<bool, QueryError> {
+        self.maybe_emit_heap_fpi(page_id)?;
+        let count = records.len() as u64;
+        let applied = try_buffer_heap_run(
+            &self.log,
+            &self.buffer_pool,
+            txn_id,
+            self.page_key(page_id as u64),
+            records,
+            |bytes, entries| {
+                if let Some(image) = repacked {
+                    // Leave the current page LSN and other header fields intact.
+                    write_u16(bytes, 24, read_u16(&image, 24));
+                    bytes[PAGE_HEADER_SIZE..].copy_from_slice(&image[PAGE_HEADER_SIZE..]);
+                }
+                for (offset, (record, _)) in offsets.into_iter().zip(entries) {
+                    match record {
+                        WalPayload::HeapUpdateLogical { patches, .. } => {
+                            for patch in patches {
+                                let start = offset + usize::from(patch.offset);
+                                bytes[start..start + patch.after.len()]
+                                    .copy_from_slice(&patch.after);
+                            }
+                        }
+                        WalPayload::HeapUpdate { after, .. } => {
+                            bytes[offset..offset + after.len()].copy_from_slice(after)
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+            },
+        )?;
+        #[cfg(test)]
+        if applied {
+            TEST_INLINE_RUN_ROWS[deleted as usize].fetch_add(count, Ordering::Relaxed);
+        }
+        if applied && !deleted {
+            UPDATE_IN_PLACE_TOTAL.fetch_add(count, Ordering::Relaxed);
+        }
+        Ok(applied)
+    }
+
+    fn try_apply_delta_run(
+        &self,
+        txn_id: u64,
+        prepared: &[(PreparedHeapPatch, u64)],
+    ) -> Result<bool, QueryError> {
+        let page_id = prepared[0].0.row_id.page_id;
+        let _guard = self
+            .page_latch(page_id as u64)
+            .lock()
+            .map_err(|_| error(crate::error::catalog::ER_GET_ERRNO, "page latch poisoned"))?;
+        let mut offsets = Vec::with_capacity(prepared.len());
+        let mut records = Vec::with_capacity(prepared.len());
+        let path = self.relative_path();
+        self.with_page(page_id as u64, |page| {
+            for (p, undo_id) in prepared {
+                let slot_id = p.row_id.slot_id;
+                let slot = slot_id as usize;
+                let body = page.payload(slot)?.ok_or_else(|| {
+                    error(crate::error::catalog::ER_KEY_NOT_FOUND, "row not found")
+                })?;
+                let mut before = [0u8; 16];
+                before[..8].copy_from_slice(&p.old_last_txn_id_bytes);
+                before[8..].copy_from_slice(&p.old_undo_ptr_bytes);
+                let mut after = [0u8; 16];
+                after[..8].copy_from_slice(&txn_id.to_le_bytes());
+                after[8..].copy_from_slice(&undo_id.to_le_bytes());
+                let patches = Self::wal_column_patches(&before, &after, &p.col_patches)?;
+                // Unrelated slots may have compacted this page while undo was
+                // appended. Resolve offsets again and verify all before images.
+                for patch in &patches {
+                    let start = usize::from(patch.offset);
+                    if patch.after.len() != patch.before.len()
+                        || body.get(start..start + patch.before.len())
+                            != Some(patch.before.as_slice())
+                    {
+                        return Err(error(
+                            crate::error::catalog::ER_GET_ERRNO,
+                            "heap patch source changed under row lock",
+                        ));
+                    }
+                }
+                offsets.push(read_u16(page.bytes, PAGE_HEADER_SIZE + slot * SLOT_SIZE) as usize);
+                records.push(WalPayload::HeapUpdateLogical {
+                    path: path.clone(),
+                    page_id,
+                    slot_id,
+                    patches,
+                    undo_lsn: Some(*undo_id),
+                });
+            }
+            Ok(())
+        })?;
+        let applied = self.apply_inline_records(txn_id, page_id, records, offsets, false, None)?;
+        if applied {
+            UPDATE_DELTA_HITS.fetch_add(prepared.len() as u64, Ordering::Relaxed);
+        }
+        Ok(applied)
+    }
+
     /// Preserve an inline row's body when installing its MVCC tombstone.
     /// External chains retain the full rewrite path: undo takes ownership
     /// of those chains, so a tombstone must not keep materializable refs.
@@ -3610,6 +3933,17 @@ impl HeapFile {
         new_values: &[Value],
         changed_cols: &[usize],
     ) -> Result<Option<PreparedHeapPatch>, QueryError> {
+        self.with_page(row_id.page_id as u64, |page| {
+            self.prepare_slot_patch(&page, row_id, new_values, changed_cols)
+        })
+    }
+    fn prepare_slot_patch(
+        &self,
+        page: &HeapPageView<'_>,
+        row_id: RowId,
+        new_values: &[Value],
+        changed_cols: &[usize],
+    ) -> Result<Option<PreparedHeapPatch>, QueryError> {
         if changed_cols.is_empty() {
             UPDATE_DELTA_MISSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return Ok(None);
@@ -3629,140 +3963,128 @@ impl HeapFile {
         };
         let mut charge =
             ControlledMemoryCharge::try_new(ControlledMemoryCategory::StorageScratch, spill_bytes)?;
-        let Some((old_last_txn_id_bytes, old_undo_ptr_bytes, col_patches)) =
-            self.with_page(row_id.page_id as u64, |page| {
-                let slot_bytes = page.payload(row_id.slot_id as usize)?.ok_or_else(|| {
-                    error(crate::error::catalog::ER_KEY_NOT_FOUND, "row not found")
-                })?;
-                if decode_heap_forwarding_stub(slot_bytes)?.is_some()
-                    || slot_bytes.first().copied() != Some(MVCC_ROW_VERSION)
+        let slot_bytes = page.payload(row_id.slot_id as usize)?.ok_or_else(|| {
+            error(crate::error::catalog::ER_KEY_NOT_FOUND, "row not found")
+        })?;
+        if decode_heap_forwarding_stub(slot_bytes)?.is_some()
+            || slot_bytes.first().copied() != Some(MVCC_ROW_VERSION)
+        {
+            UPDATE_DELTA_MISSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Ok(None);
+        }
+
+        let (header, header_len, has_external) = read_mvcc_header(slot_bytes)?;
+        if header_len != 18 || header.flags & MVCC_FLAG_ROW_PIECE != 0 {
+            UPDATE_DELTA_MISSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Ok(None);
+        }
+
+        let old_last_txn_id_bytes: [u8; 8] = slot_bytes
+            .get(2..10)
+            .ok_or_else(|| {
+                error(crate::error::catalog::ER_GET_ERRNO, "corrupt row header")
+            })?
+            .try_into()
+            .expect("eight-byte slice");
+        let old_undo_ptr_bytes: [u8; 8] = slot_bytes
+            .get(10..18)
+            .ok_or_else(|| {
+                error(crate::error::catalog::ER_GET_ERRNO, "corrupt row header")
+            })?
+            .try_into()
+            .expect("eight-byte slice");
+
+        let Some(layout) =
+            RowPatchLayout::parse(slot_bytes, &self.codec, header_len, has_external)?
+        else {
+            return Ok(None);
+        };
+        let mut col_patches = HeapColumnPatches::with_capacity(changed_cols.len());
+        for &col_idx in changed_cols {
+            let new_is_null = matches!(new_values.get(col_idx), Some(Value::Null));
+            let Some(range) = layout.column(col_idx)? else {
+                return Ok(None);
+            };
+            let (null_offset, null_mask) = (range.null_offset, range.null_mask);
+            // A variable NULL has zero encoded width. Preserve the
+            // canonical shrinking rewrite instead of retaining its
+            // former payload as unused bytes in a sparse patch.
+            if new_is_null && range.width != 0 && fixed_width_for_kind(range.kind).is_none()
+            {
+                return Ok(None);
+            }
+            let old_null_byte = slot_bytes[null_offset];
+            if (old_null_byte & null_mask != 0) != new_is_null {
+                if let Some((_, _, after)) = col_patches
+                    .iter_mut()
+                    .find(|(offset, _, _)| *offset == null_offset)
                 {
-                    UPDATE_DELTA_MISSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    return Ok(None);
-                }
-
-                let (header, header_len, has_external) = read_mvcc_header(slot_bytes)?;
-                if header_len != 18 || header.flags & MVCC_FLAG_ROW_PIECE != 0 {
-                    UPDATE_DELTA_MISSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    return Ok(None);
-                }
-
-                let old_last_txn_id_bytes: [u8; 8] = slot_bytes
-                    .get(2..10)
-                    .ok_or_else(|| {
-                        error(crate::error::catalog::ER_GET_ERRNO, "corrupt row header")
-                    })?
-                    .try_into()
-                    .expect("eight-byte slice");
-                let old_undo_ptr_bytes: [u8; 8] = slot_bytes
-                    .get(10..18)
-                    .ok_or_else(|| {
-                        error(crate::error::catalog::ER_GET_ERRNO, "corrupt row header")
-                    })?
-                    .try_into()
-                    .expect("eight-byte slice");
-
-                let Some(layout) =
-                    RowPatchLayout::parse(slot_bytes, &self.codec, header_len, has_external)?
-                else {
-                    return Ok(None);
-                };
-                let mut col_patches = HeapColumnPatches::with_capacity(changed_cols.len());
-                for &col_idx in changed_cols {
-                    let new_is_null = matches!(new_values.get(col_idx), Some(Value::Null));
-                    let Some(range) = layout.column(col_idx)? else {
-                        return Ok(None);
+                    if new_is_null {
+                        after[0] |= null_mask;
+                    } else {
+                        after[0] &= !null_mask;
+                    }
+                } else {
+                    let new_null_byte = if new_is_null {
+                        old_null_byte | null_mask
+                    } else {
+                        old_null_byte & !null_mask
                     };
-                    let (null_offset, null_mask) = (range.null_offset, range.null_mask);
-                    // A variable NULL has zero encoded width. Preserve the
-                    // canonical shrinking rewrite instead of retaining its
-                    // former payload as unused bytes in a sparse patch.
-                    if new_is_null && range.width != 0 && fixed_width_for_kind(range.kind).is_none()
-                    {
-                        return Ok(None);
-                    }
-                    let old_null_byte = slot_bytes[null_offset];
-                    if (old_null_byte & null_mask != 0) != new_is_null {
-                        if let Some((_, _, after)) = col_patches
-                            .iter_mut()
-                            .find(|(offset, _, _)| *offset == null_offset)
-                        {
-                            if new_is_null {
-                                after[0] |= null_mask;
-                            } else {
-                                after[0] &= !null_mask;
-                            }
-                        } else {
-                            let new_null_byte = if new_is_null {
-                                old_null_byte | null_mask
-                            } else {
-                                old_null_byte & !null_mask
-                            };
-                            if !push_heap_column_patch(
-                                &mut col_patches,
-                                &mut charge,
-                                (
-                                    null_offset,
-                                    HeapPatchBytes::from_slice(&[old_null_byte]),
-                                    HeapPatchBytes::from_slice(&[new_null_byte]),
-                                ),
-                            ) {
-                                return Err(crate::error::catalog::ER_OUTOFMEMORY
-                                    .error("heap patch scratch budget exhausted"));
-                            }
-                        }
-                    }
-                    if range.width > 16 {
-                        charge.try_grow(range.width.next_power_of_two().saturating_mul(2))?;
-                    }
-                    let mut after_bytes = HeapPatchBytes::from_elem(0u8, range.width);
-                    if !new_is_null
-                        && !encode_column_patch_into(
-                            range.kind,
-                            &new_values[col_idx],
-                            &mut after_bytes,
-                        )?
-                    {
-                        return Ok(None);
-                    }
-                    let end = range
-                        .offset_in_payload
-                        .checked_add(range.width)
-                        .ok_or_else(|| {
-                            error(
-                                crate::error::catalog::ER_GET_ERRNO,
-                                "corrupt heap patch range",
-                            )
-                        })?;
-                    let before_bytes = HeapPatchBytes::from_slice(
-                        slot_bytes
-                            .get(range.offset_in_payload..end)
-                            .ok_or_else(|| {
-                                error(
-                                    crate::error::catalog::ER_GET_ERRNO,
-                                    "corrupt heap patch range",
-                                )
-                            })?,
-                    );
                     if !push_heap_column_patch(
                         &mut col_patches,
                         &mut charge,
-                        (range.offset_in_payload, before_bytes, after_bytes),
+                        (
+                            null_offset,
+                            HeapPatchBytes::from_slice(&[old_null_byte]),
+                            HeapPatchBytes::from_slice(&[new_null_byte]),
+                        ),
                     ) {
                         return Err(crate::error::catalog::ER_OUTOFMEMORY
                             .error("heap patch scratch budget exhausted"));
                     }
                 }
-                Ok(Some((
-                    old_last_txn_id_bytes,
-                    old_undo_ptr_bytes,
-                    col_patches,
-                )))
-            })?
-        else {
-            return Ok(None);
-        };
-
+            }
+            if range.width > 16 {
+                charge.try_grow(range.width.next_power_of_two().saturating_mul(2))?;
+            }
+            let mut after_bytes = HeapPatchBytes::from_elem(0u8, range.width);
+            if !new_is_null
+                && !encode_column_patch_into(
+                    range.kind,
+                    &new_values[col_idx],
+                    &mut after_bytes,
+                )?
+            {
+                return Ok(None);
+            }
+            let end = range
+                .offset_in_payload
+                .checked_add(range.width)
+                .ok_or_else(|| {
+                    error(
+                        crate::error::catalog::ER_GET_ERRNO,
+                        "corrupt heap patch range",
+                    )
+                })?;
+            let before_bytes = HeapPatchBytes::from_slice(
+                slot_bytes
+                    .get(range.offset_in_payload..end)
+                    .ok_or_else(|| {
+                        error(
+                            crate::error::catalog::ER_GET_ERRNO,
+                            "corrupt heap patch range",
+                        )
+                    })?,
+            );
+            if !push_heap_column_patch(
+                &mut col_patches,
+                &mut charge,
+                (range.offset_in_payload, before_bytes, after_bytes),
+            ) {
+                return Err(crate::error::catalog::ER_OUTOFMEMORY
+                    .error("heap patch scratch budget exhausted"));
+            }
+        }
         finish_mvcc_patch(
             row_id,
             old_last_txn_id_bytes,
@@ -3770,6 +4092,34 @@ impl HeapFile {
             col_patches,
             charge,
         )
+    }
+
+    fn wal_column_patches(
+        old_header_bytes: &[u8; 16],
+        new_header_bytes: &[u8; 16],
+        col_patches: &HeapColumnPatches,
+    ) -> Result<Vec<WalColumnPatch>, QueryError> {
+        let mut wal_patches: Vec<WalColumnPatch> = Vec::with_capacity(1 + col_patches.len());
+        wal_patches.push(WalColumnPatch {
+            offset: 2,
+            before: smallvec::SmallVec::from_slice(old_header_bytes),
+            after: smallvec::SmallVec::from_slice(new_header_bytes),
+        });
+        for (off, before, after) in col_patches {
+            let offset = u16::try_from(*off).map_err(|_| {
+                error(
+                    crate::error::catalog::ER_GET_ERRNO,
+                    "heap patch offset exceeds u16 range",
+                )
+            })?;
+            wal_patches.push(WalColumnPatch {
+                offset,
+                before: smallvec::SmallVec::from_slice(before),
+                after: smallvec::SmallVec::from_slice(after),
+            });
+        }
+
+        Ok(wal_patches)
     }
 
     fn apply_prepared_mvcc_patch(
@@ -3831,25 +4181,8 @@ impl HeapFile {
         // WAL patches retain their own bytes until deferred append. Keep
         // fixed-width values and the 16-byte MVCC header inline; wider column
         // bodies spill without changing the serialized record format.
-        let mut wal_patches: Vec<WalColumnPatch> = Vec::with_capacity(1 + col_patches.len());
-        wal_patches.push(WalColumnPatch {
-            offset: 2,
-            before: smallvec::SmallVec::from_slice(&old_header_bytes),
-            after: smallvec::SmallVec::from_slice(&new_header_bytes),
-        });
-        for (off, before, after) in &col_patches {
-            let offset = u16::try_from(*off).map_err(|_| {
-                error(
-                    crate::error::catalog::ER_GET_ERRNO,
-                    "heap patch offset exceeds u16 range",
-                )
-            })?;
-            wal_patches.push(WalColumnPatch {
-                offset,
-                before: smallvec::SmallVec::from_slice(before),
-                after: smallvec::SmallVec::from_slice(after),
-            });
-        }
+        let wal_patches =
+            Self::wal_column_patches(&old_header_bytes, &new_header_bytes, &col_patches)?;
 
         self.maybe_emit_heap_fpi(row_id.page_id)?;
         let key = self.page_key(row_id.page_id as u64);

@@ -443,9 +443,7 @@ impl<'a> JsonLateral<'a> {
                 // A rejected LEFT JOIN candidate may still need a null-extended
                 // row. Otherwise the final flat match can take the input values.
                 if (condition.is_none() || kind != JoinType::Left || matched)
-                    && cursor.level.parent.is_none()
-                    && cursor.level.matches.len() == 0
-                    && cursor.level.payload.is_empty()
+                    && matches!(&cursor,JsonTableRows::Document(d) if d.level.parent.is_none() && d.level.matches.len()==0 && d.level.payload.is_empty())
                 {
                     fields.append(&mut left.fields);
                 } else {

@@ -3036,71 +3036,86 @@ impl Database {
             // an ordinary UPDATE batch, including resizing/LOB rewrites.
             self.publish_wal_before_eager_write(txn_id)?;
             return self.with_heap_mut(table_id, |heap| {
-                for write in writes {
+                for run in writes.chunk_by(|a, b| a.row_id.page_id == b.row_id.page_id) {
                     #[cfg(test)]
-                    if TEST_HEAP_WRITE_FAILURE.with(|remaining| match remaining.get() {
-                        Some(0) => {
-                            remaining.set(None);
-                            true
-                        }
-                        Some(n) => {
-                            remaining.set(Some(n - 1));
-                            false
-                        }
-                        None => false,
-                    }) {
-                        return Err(crate::error::catalog::ER_GET_ERRNO
-                            .error("injected heap batch write failure"));
+                    let inject = TEST_HEAP_WRITE_FAILURE.with(|n| n.get().is_some());
+                    #[cfg(not(test))]
+                    let inject = false;
+                    if !inject && heap.try_write_inline_run(txn_id, run)? {
+                        *written += run.len();
+                        continue;
                     }
+                    for write in run {
+                        #[cfg(test)]
+                        if TEST_HEAP_WRITE_FAILURE.with(|remaining| match remaining.get() {
+                            Some(0) => {
+                                remaining.set(None);
+                                true
+                            }
+                            Some(n) => {
+                                remaining.set(Some(n - 1));
+                                false
+                            }
+                            None => false,
+                        }) {
+                            return Err(crate::error::catalog::ER_GET_ERRNO
+                                .error("injected heap batch write failure"));
+                        }
 
+                        heap.write_mvcc_ext(
+                            txn_id,
+                            write.row_id,
+                            write.header,
+                            write.values.as_ref(),
+                            &write.external,
+                        )?;
+                        *written += 1;
+                    }
+                }
+                Ok(())
+            });
+        }
+        for run in writes.chunk_by(|a, b| a.row_id.page_id == b.row_id.page_id) {
+            let mut remaining = run;
+            while let Some(write) = remaining.first() {
+                // Only try the whole page once. A resizing or external row
+                // must not cause quadratic rescans of the remaining suffix.
+                if write.header.is_deleted() {
+                    let patched = self.with_heap_mut(table_id, |heap| {
+                        if remaining.len() == run.len() && heap.try_write_inline_run(txn_id, run)? {
+                            *written += run.len();
+                            return Ok(run.len());
+                        }
+                        let mut count = 0;
+                        for w in remaining {
+                            if !w.header.is_deleted()
+                                || !heap.try_write_mvcc_tombstone(txn_id, w.row_id, w.header)?
+                            {
+                                break;
+                            }
+                            *written += 1;
+                            count += 1;
+                        }
+                        Ok(count)
+                    })?;
+                    remaining = &remaining[patched..];
+                }
+                let Some((write, rest)) = remaining.split_first() else {
+                    break;
+                };
+                self.publish_wal_before_eager_write(txn_id)?;
+                self.with_heap_mut(table_id, |heap| {
                     heap.write_mvcc_ext(
                         txn_id,
                         write.row_id,
                         write.header,
                         write.values.as_ref(),
                         &write.external,
-                    )?;
-                    *written += 1;
-                }
-                Ok(())
-            });
-        }
-        let mut remaining = writes;
-        while let Some(write) = remaining.first() {
-            // Reuse the heap handle for each contiguous tombstone run. A
-            // layout requiring a full rewrite leaves the run before any
-            // mutation, so its WAL prefix can be published outside the handle.
-            if write.header.is_deleted() {
-                let patched = self.with_heap_mut(table_id, |heap| {
-                    let mut patched = 0;
-                    for write in remaining {
-                        if !write.header.is_deleted()
-                            || !heap.try_write_mvcc_tombstone(txn_id, write.row_id, write.header)?
-                        {
-                            break;
-                        }
-                        patched += 1;
-                        *written += 1;
-                    }
-                    Ok(patched)
+                    )
                 })?;
-                remaining = &remaining[patched..];
+                *written += 1;
+                remaining = rest;
             }
-            let Some((write, rest)) = remaining.split_first() else {
-                break;
-            };
-            self.publish_wal_before_eager_write(txn_id)?;
-            self.with_heap_mut(table_id, |heap| {
-                heap.write_mvcc_ext(
-                    txn_id,
-                    write.row_id,
-                    write.header,
-                    write.values.as_ref(),
-                    &write.external,
-                )
-            })?;
-            *written += 1;
-            remaining = rest;
         }
         Ok(())
     }
@@ -3544,24 +3559,18 @@ impl Database {
         if updates.is_empty() {
             return Ok(());
         }
-        let mut by_index = table
-            .indexes
-            .iter()
+        // Resolve affected indexes once, preserving row and schema order.
+        let mut affected = table.indexes.iter()
             .filter(|index| index_may_be_affected_by_columns(table, index, changed_columns))
-            .map(|index| (index.name.clone(), Vec::new()))
-            .collect::<BTreeMap<_, Vec<IndexBatchEntry>>>();
+            .map(|index| (index, normalize_name(&index.name), Vec::new()))
+            .collect::<Vec<_>>();
+        if affected.is_empty() { return Ok(()); }
         let mut repairs = Vec::new();
         for (offset, update) in updates.iter().enumerate() {
             if offset % 256 == 0 {
                 crate::engine::cancel::check_cancelled()?;
             }
-            for index in &table.indexes {
-                if !index_may_be_affected_by_columns(table, index, changed_columns) {
-                    continue;
-                }
-                let entries = by_index
-                    .get_mut(&index.name)
-                    .expect("affected index should have a batch entry");
+            for (index, normalized, entries) in &mut affected {
                 if index.predicate.is_some() || index.is_fulltext() || index.has_multi_valued_parts() {
                     // Token/MVI-set diff per updated row (see the single-row path).
                     let old_keys = table.stored_index_keys(index, &update.old_values)?;
@@ -3578,7 +3587,7 @@ impl Database {
                             repairs.push((
                                 IndexRepairKey {
                                     table_id: table.id,
-                                    index_name: normalize_name(&index.name),
+                                    index_name: normalized.clone(),
                                     key: key.clone(),
                                 },
                                 update.row_id,
@@ -3613,7 +3622,7 @@ impl Database {
                 repairs.push((
                     IndexRepairKey {
                         table_id: table.id,
-                        index_name: normalize_name(&index.name),
+                        index_name: normalized.clone(),
                         key: old_key.clone(),
                     },
                     update.row_id,
@@ -3631,6 +3640,7 @@ impl Database {
                 });
             }
         }
+        let by_index = affected.into_iter().map(|(index, _, entries)| (index.name.clone(), entries)).collect();
         if !repairs.is_empty() {
             self.register_index_repair_entries(txn_id, repairs)?;
         }
@@ -4552,26 +4562,18 @@ impl Database {
         if deletes.is_empty() {
             return Ok(());
         }
-        let mut by_index = table
-            .indexes
-            .iter()
-            .map(|index| (index.name.clone(), Vec::new()))
-            .collect::<BTreeMap<_, Vec<IndexBatchEntry>>>();
+        let mut affected = table.indexes.iter().map(|index| {
+            let single = !index.is_fulltext() && !index.has_multi_valued_parts();
+            (index, normalize_name(&index.name), index_supports_delete_mark(index), single, Vec::new())
+        }).collect::<Vec<_>>();
         let mut repairs = Vec::new();
         for (offset, delete) in deletes.iter().enumerate() {
             if offset % 256 == 0 {
                 crate::engine::cancel::check_cancelled()?;
             }
-            for index in &table.indexes {
-                if delete.retain_index_entries && index_supports_delete_mark(index) {
-                    continue;
-                }
-                let batch = by_index
-                    .get_mut(&index.name)
-                    .expect("index should have a batch entry");
-                let keys = table.stored_index_keys(index, &delete.values)?;
-                fulltext.observe(index, &keys, -1)?;
-                for key in keys {
+            for (index, normalized, mark, single, batch) in &mut affected {
+                if delete.retain_index_entries && *mark {continue;}
+                let mut retire = |key: IndexKey| {
                     batch.push(IndexBatchEntry {
                         kind: WalIndexOpKind::Delete,
                         key: key.clone(),
@@ -4580,15 +4582,23 @@ impl Database {
                     repairs.push((
                         IndexRepairKey {
                             table_id: table.id,
-                            index_name: normalize_name(&index.name),
+                            index_name: normalized.clone(),
                             key,
                         },
                         delete.row_id,
-                        !index.is_fulltext() && !index.has_multi_valued_parts(),
+                        *single,
                     ));
+                };
+                if *single && index.predicate.is_none() {
+                    retire(table.stored_index_key(index, &delete.values)?);
+                } else {
+                    let keys = table.stored_index_keys(index, &delete.values)?;
+                    fulltext.observe(index, &keys, -1)?;
+                    for key in keys {retire(key);}
                 }
             }
         }
+        let by_index = affected.into_iter().map(|(index, _, _, _, entries)| (index.name.clone(), entries)).collect();
         if !repairs.is_empty() {
             self.register_index_repair_entries(txn_id, repairs)?;
         }

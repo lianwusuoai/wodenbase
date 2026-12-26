@@ -4772,8 +4772,14 @@ fn format_plan_tree_nodes(
                 idx = index.name
             );
             let window = match query_probe {
-                planner::SpatialProbe::Radius { center, radius, .. } => format!(
-                    "distance radius {} around {}",
+                planner::SpatialProbe::Radius {
+                    center,
+                    radius,
+                    geographic,
+                    ..
+                } => format!(
+                    "{}distance radius {} around {}",
+                    if *geographic { "WGS84 metre " } else { "" },
                     explain_expr(radius),
                     explain_expr(center)
                 ),
@@ -4795,8 +4801,12 @@ fn format_plan_tree_nodes(
                 planner::SpatialProbe::Parameter { expr, .. } => {
                     format!("parameter {}", explain_expr(expr))
                 }
-                planner::SpatialProbe::OuterColumn { expr, .. } => {
-                    format!("outer column {}", explain_expr(expr))
+                planner::SpatialProbe::OuterColumn { expr, distance, .. } => {
+                    let mut window = format!("outer column {}", explain_expr(expr));
+                    if let Some(d) = distance {
+                        window.push_str(&format!(", distance radius {}", explain_expr(&d.radius)));
+                    }
+                    window
                 }
             };
             let mut details = vec![("window", window)];
@@ -6555,8 +6565,11 @@ fn format_plan_json_node(
             if let planner::SpatialProbe::Nearest { center, .. } = query_probe {
                 json_string_field(out, &indent, "rtree_knn", &explain_expr(center));
             }
-            if let planner::SpatialProbe::OuterColumn { expr, .. } = query_probe {
+            if let planner::SpatialProbe::OuterColumn { expr, distance, .. } = query_probe {
                 json_string_field(out, &indent, "outer_window", &explain_expr(expr));
+                if let Some(d) = distance {
+                    json_string_field(out, &indent, "distance_radius", &explain_expr(&d.radius));
+                }
             }
             json_possible_keys(out, possible_keys, &indent);
             json_scan_estimates(out, &indent, table, filter, *access_rows, *estimated_rows);

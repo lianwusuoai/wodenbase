@@ -2,10 +2,10 @@ pub(crate) mod capture;
 pub(crate) mod catalog;
 pub(crate) mod control;
 mod core;
-#[cfg(test)]
-pub(crate) use core::online_index_cutover_test_hook;
 pub(crate) use core::take_buffered_txn_begin;
 pub(crate) use core::BTREE_MAX_PAGE_KEY_BYTES;
+#[cfg(test)]
+pub(crate) use core::{online_index_cutover_test_hook, TEST_INLINE_RUN_ROWS};
 pub(crate) use core::{BufferPageDiagnostic, MappedVectorNavigation};
 pub(crate) mod data_dictionary;
 pub(crate) mod dir_lock;

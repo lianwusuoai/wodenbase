@@ -774,7 +774,14 @@ pub(super) fn collect_explain_rows(
             ..
         } => {
             let mut extra_str = "Using spatial index".to_string();
-            if matches!(query_probe, SpatialProbe::Radius { .. }) {
+            if matches!(
+                query_probe,
+                SpatialProbe::Radius { .. }
+                    | SpatialProbe::OuterColumn {
+                        distance: Some(_),
+                        ..
+                    }
+            ) {
                 append_extra(&mut extra_str, "Distance radius");
             }
             if matches!(query_probe, SpatialProbe::Nearest { .. }) {

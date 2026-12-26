@@ -1264,6 +1264,15 @@ impl Database {
         if !row_lock_sharding_enabled() {
             return self.lock_manager().lock_rows(txn_id, table_id, row_ids);
         }
+        // DML rechecks a single current row after each lock. Avoid two
+        // temporary vectors and a heap-backed one-row savepoint log.
+        let mut row_ids = row_ids.into_iter();
+        if row_ids.size_hint() == (1, Some(1)) {
+            if let Some(row_id) = row_ids.next() {
+                return self.row_lock_acquire_sharded(txn_id, table_id, row_id, LockMode::Exclusive, true);
+            }
+            return Ok(());
+        }
         let rows: Vec<RowId> = row_ids.into_iter().collect();
         let deferred = self.row_lock_batch_sharded(txn_id, table_id, &rows, LockMode::Exclusive)?;
         for row_id in deferred {

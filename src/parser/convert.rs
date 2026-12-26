@@ -5492,6 +5492,70 @@ fn convert_expr_inner(expr: &SqlExpr) -> Result<Expr, ParseError> {
                 return Ok(Expr::Default(Some(column)));
             }
             let upper_name = name.to_ascii_uppercase();
+            // Compose spatial aggregates from existing typed accumulators.
+            // Keep one feature per input row, including multi-geometries.
+            if matches!(
+                upper_name.as_str(),
+                "ST_ASMVT"
+                    | "ST_POLYGONIZE"
+                    | "ST_COVERAGEUNION"
+                    | "ST_CLUSTERWITHIN"
+                    | "ST_CLUSTERINTERSECTING"
+            ) {
+                let valid = match upper_name.as_str() {
+                    "ST_ASMVT" => (1..=5).contains(&args.len()),
+                    "ST_CLUSTERWITHIN" => args.len() == 2,
+                    _ => args.len() == 1,
+                };
+                if !valid
+                    || function.over.is_some()
+                    || function.filter.is_some()
+                    || function_args_distinct(&function.args)
+                {
+                    return Err(parse_error_at_zero(
+                        "Invalid spatial aggregate arguments or modifiers",
+                    ));
+                }
+                let call = |n: &str, args| Expr::Function {
+                    name: n.into(),
+                    args,
+                    distinct: false,
+                };
+                if matches!(upper_name.as_str(), "ST_ASMVT" | "ST_COVERAGEUNION") {
+                    return Ok(call(&upper_name, args));
+                }
+                let geom = args.remove(0);
+                args.insert(0, call("ST_COLLECT", vec![geom]));
+                return Ok(call(&upper_name, args));
+            }
+            // Keep the unary aggregates separate from binary overlay calls.
+            if upper_name == "ST_EXTENT" && args.len() != 1 {
+                return Err(parse_error_at_zero("ST_Extent requires one argument"));
+            }
+            // Preserve the binary scalar ST_Union overload.
+            if matches!(
+                upper_name.as_str(),
+                "ST_UNION" | "ST_EXTENT" | "ST_UNIONAGG"
+            ) && args.len() == 1
+            {
+                if function.over.is_some()
+                    || function.filter.is_some()
+                    || function_args_distinct(&function.args)
+                {
+                    return Err(parse_error_at_zero(
+                        "Unsupported spatial aggregate modifier",
+                    ));
+                }
+                return Ok(Expr::Function {
+                    name: if upper_name == "ST_EXTENT" {
+                        upper_name
+                    } else {
+                        "ST_UNIONAGG".into()
+                    },
+                    args,
+                    distinct: false,
+                });
+            }
             validate_mysql_function_arity(
                 &upper_name,
                 args.len(),
@@ -7396,7 +7460,7 @@ fn convert_table_factor(
             json_path,
             sample,
             index_hints,
-        } if object_name_is_generate_series(name) => {
+        } if object_name_is_generate_series(name) || spatial_rows_name(name).is_some() => {
             if !with_hints.is_empty()
                 || version.is_some()
                 || !partitions.is_empty()
@@ -7411,6 +7475,77 @@ fn convert_table_factor(
                 );
             }
             let exprs = generate_series_args(table_args)?;
+            if let Some(op) = spatial_rows_name(name) {
+                let subdivide = op == "ST_SUBDIVIDEROWS";
+                let grid = matches!(op, "ST_HEXAGONGRID" | "ST_SQUAREGRID");
+                if *with_ordinality
+                    || !table_alias_columns(alias.as_ref()).is_empty()
+                    || !(!grid && exprs.len() == 1 || (grid || subdivide) && exprs.len() == 2)
+                {
+                    return Err("Invalid spatial table function arguments or modifiers"
+                        .to_owned()
+                        .into());
+                }
+                let alias = alias
+                    .as_ref()
+                    .map(table_alias_name)
+                    .unwrap_or_else(|| op.to_owned());
+                let table = TableRef {
+                    name: alias.clone(),
+                    alias: Some(alias),
+                    system_time: None,
+                    sample: None,
+                    index_hints: vec![],
+                    partitions: vec![],
+                    column_aliases: vec![],
+                    generate_series: None,
+                    graph_table: None,
+                };
+                let field = |name: &str, data_type| JsonTableColumnDef::Named {
+                    name: name.into(),
+                    data_type,
+                    unsigned: false,
+                    path: "$".into(),
+                    exists: false,
+                    on_empty: JsonTableOnResponse::Null,
+                    on_error: JsonTableOnResponse::Error,
+                };
+                let expr = if subdivide || grid {
+                    Expr::Function {
+                        name: if grid {
+                            op.into()
+                        } else {
+                            "ST_SUBDIVIDE".into()
+                        },
+                        args: exprs,
+                        distinct: false,
+                    }
+                } else {
+                    exprs.into_iter().next().unwrap()
+                };
+                // Share the typed lateral cursor. A spatial selector is disjoint
+                // from JSON paths, which must begin with a dollar sign.
+                let source = JsonTableSource {
+                    expr,
+                    path: op.into(),
+                    columns: vec![
+                        field("path", DataType::Json),
+                        field(
+                            "geom",
+                            DataType::Geometry(
+                                crate::storage::schema::GeometrySubtype::Geometry,
+                                None,
+                            ),
+                        ),
+                    ],
+                };
+                let scan = Select {
+                    projection: vec![SelectItem::Wildcard],
+                    json_table: Some(source),
+                    ..Select::default()
+                };
+                return Ok((table, Some(SubQuery::Select(Box::new(scan))), true));
+            }
             if exprs.len() < 2 || exprs.len() > 3 {
                 return Err(format!(
                     "generate_series requires 2 or 3 arguments, got {}",
@@ -7448,7 +7583,7 @@ fn convert_table_factor(
         }
         TableFactor::Function {
             name, args, alias, ..
-        } if object_name_is_generate_series(name) => {
+        } if object_name_is_generate_series(name) || spatial_rows_name(name).is_some() => {
             // Table functions are implicitly LATERAL; the explicit spelling
             // uses a separate sqlparser AST variant with the same arguments.
             convert_table_factor(&TableFactor::Table {
@@ -7672,7 +7807,13 @@ fn convert_table_factor(
             let mut collations = std::collections::HashMap::new();
             let source = JsonTableSource {
                 expr: convert_expr(json_expr)?,
-                path: json_table_path_value(json_path)?,
+                path: {
+                    let path = json_table_path_value(json_path)?;
+                    if SPATIAL_SELECTORS.contains(&path.as_str()) {
+                        return Err(parse_error_at_zero("Invalid JSON_TABLE path").into());
+                    }
+                    path
+                },
                 columns: convert_json_table_columns(columns, &mut collations)?,
             };
             let table = TableRef {
@@ -9885,6 +10026,10 @@ pub fn is_aggregate_function(name: &str) -> bool {
             | "VAR_SAMP"
             | "PERCENTILE_CONT"
             | "ST_COLLECT"
+            | "ST_EXTENT"
+            | "ST_UNIONAGG"
+            | "ST_ASMVT"
+            | "ST_COVERAGEUNION"
             | "__HIDDEN_FIRST_VALUE"
     )
 }
@@ -9911,7 +10056,7 @@ fn validate_mysql_function_arity(
         "NTILE" | "FIRST_VALUE" | "LAST_VALUE" => arity == 1,
         "SUM" | "AVG" | "MIN" | "MAX" | "JSON_ARRAYAGG" | "BIT_AND" | "BIT_OR" | "BIT_XOR"
         | "STD" | "STDDEV" | "STDDEV_POP" | "STDDEV_SAMP" | "VARIANCE" | "VAR_POP" | "VAR_SAMP"
-        | "ST_COLLECT" | "ANY_VALUE" => arity == 1,
+        | "ST_COLLECT" | "ST_UNIONAGG" | "ANY_VALUE" => arity == 1,
         "GROUPING" => arity >= 1,
         _ => true,
     };
@@ -10081,6 +10226,29 @@ fn delete_target_name(table: &TableWithJoins) -> Result<String, String> {
 /// True for an unqualified, case-insensitive `generate_series` table-function
 /// name. Qualified names (`schema.generate_series`) are not treated as the
 /// builtin.
+const SPATIAL_SELECTORS: [&str; 7] = [
+    "ST_DUMP",
+    "ST_DUMPPOINTS",
+    "ST_DUMPRINGS",
+    "ST_DUMPSEGMENTS",
+    "ST_SUBDIVIDEROWS",
+    "ST_SQUAREGRID",
+    "ST_HEXAGONGRID",
+];
+fn spatial_rows_name(name: &ObjectName) -> Option<&'static str> {
+    let [ObjectNamePart::Identifier(id)] = name.0.as_slice() else {
+        return None;
+    };
+    SPATIAL_SELECTORS
+        .into_iter()
+        .find(|n| n.eq_ignore_ascii_case(&id.value))
+}
+impl JsonTableSource {
+    pub(crate) fn spatial_selector(&self) -> Option<&'static str> {
+        SPATIAL_SELECTORS.into_iter().find(|n| *n == self.path)
+    }
+}
+
 fn object_name_is_generate_series(name: &ObjectName) -> bool {
     matches!(name.0.as_slice(), [ObjectNamePart::Identifier(ident)]
         if ident.value.eq_ignore_ascii_case("generate_series"))

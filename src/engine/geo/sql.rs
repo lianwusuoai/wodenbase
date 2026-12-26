@@ -32,6 +32,7 @@ pub(crate) enum SpatialResultClass {
     String,
     XAccessor,
     SridAccessor,
+    Relation,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -50,6 +51,7 @@ pub(crate) struct SpatialFunctionSpec {
 pub(crate) enum SpatialPredicate {
     Mbr(MbrOp),
     Topology(StOp),
+    Coverage(&'static str),
 }
 
 impl SpatialPredicate {
@@ -64,6 +66,9 @@ impl SpatialPredicate {
             "MBROVERLAPS" => Self::Mbr(MbrOp::Overlaps),
             "MBRCOVEREDBY" => Self::Mbr(MbrOp::CoveredBy),
             "MBRCOVERS" => Self::Mbr(MbrOp::Covers),
+            "ST_COVERS" => Self::Coverage("ST_COVERS"),
+            "ST_COVEREDBY" => Self::Coverage("ST_COVEREDBY"),
+            "ST_CONTAINSPROPERLY" => Self::Coverage("ST_CONTAINSPROPERLY"),
             "ST_INTERSECTS" => Self::Topology(StOp::Intersects),
             "ST_DISJOINT" => Self::Topology(StOp::Disjoint),
             "ST_CONTAINS" => Self::Topology(StOp::Contains),
@@ -93,6 +98,7 @@ impl SpatialPredicate {
         };
         let result = match self {
             Self::Mbr(op) => mbr_pred_decoded(name, a, b, op),
+            Self::Coverage(id) => extensions::relation(id, a, b, None),
             Self::Topology(op) => st_pred_decoded(name, a, b, op),
         }?;
         Ok(matches!(result, Value::Int(1)))
@@ -106,6 +112,12 @@ impl SpatialPredicate {
         }
         std::panic::catch_unwind(|| match self {
             Self::Mbr(op) => mbr_pred_refs(name, left, right, op),
+            Self::Coverage(id) => extensions::relation(
+                id,
+                &geom_value(left, name)?,
+                &geom_value(right, name)?,
+                None,
+            ),
             Self::Topology(op) => st_pred_refs(name, left, right, op),
         })
         .map_err(|_| super::invalid_gis_data(name))?
@@ -122,6 +134,13 @@ impl SpatialFunctionSpec {
 
     fn result_type(self, arity: usize) -> ColumnType {
         match self.result {
+            SpatialResultClass::Relation => {
+                if arity == 2 {
+                    ColumnType::VarString
+                } else {
+                    ColumnType::LongLong
+                }
+            }
             SpatialResultClass::Geometry => ColumnType::Geometry,
             SpatialResultClass::Double => ColumnType::Double,
             SpatialResultClass::Integer => ColumnType::LongLong,
@@ -181,6 +200,73 @@ macro_rules! spatial_functions {
 }
 
 spatial_functions! {
+    "ST_PERIMETERSPHEROID" => (1, 1, AnyNull, Double);
+    "ST_INTERSECTSSPHEROID" => (2, 2, AnyNull, Integer);
+    "ST_COVERSSPHEROID" => (2, 2, AnyNull, Integer);
+    "ST_COVEREDBYSPHEROID" => (2, 2, AnyNull, Integer);
+    "ST_INTERSECTIONSPHEROID" => (2, 2, AnyNull, Geometry);
+    "ST_BUFFERSPHEROID" => (2, 3, AnyNull, Geometry);
+    "ST_NODE" => (1, 1, AnyNull, Geometry);
+    "ST_POLYGONIZE" => (1, 1, AnyNull, Geometry);
+    "ST_BUILDAREA" => (1, 1, AnyNull, Geometry);
+    "ST_COVERAGEUNION" => (1, 1, AnyNull, Geometry);
+    "ST_CLUSTERINTERSECTING" => (1, 1, AnyNull, Geometry);
+    "ST_SPLIT" => (2, 2, AnyNull, Geometry);
+    "ST_CLUSTERWITHIN" => (2, 2, AnyNull, Geometry);
+    "ST_COVERAGEEDGES" => (1, 2, AnyNull, Geometry);
+    "ST_COVERAGEINVALIDEDGES" => (1, 2, AnyNull, Geometry);
+    "ST_COVERAGESIMPLIFY" => (2, 3, AnyNull, Geometry);
+    "ST_COVERAGECLEAN" => (1, 4, AnyNull, Geometry);
+    "ST_CLUSTERDBSCAN" => (3, 3, AnyNull, Json);
+    "ST_CLUSTERKMEANS" => (2, 3, AnyNull, Json);
+    "ST_CLUSTERINTERSECTINGWIN" => (1, 1, AnyNull, Json);
+    "ST_CLUSTERWITHINWIN" => (2, 2, AnyNull, Json);
+    "ST_CLUSTERRELATEWIN" => (2, 2, AnyNull, Json);
+    "ST_TILEENVELOPE" => (3, 5, AnyNull, Geometry);
+    "ST_SQUARE" => (3, 4, AnyNull, Geometry);
+    "ST_HEXAGON" => (3, 4, AnyNull, Geometry);
+    "ST_SQUAREGRID" => (2, 2, AnyNull, Geometry);
+    "ST_HEXAGONGRID" => (2, 2, AnyNull, Geometry);
+    "ST_ASMVTGEOM" => (2, 5, AnyNull, Geometry);
+    "ST_MVTFEATURE" => (1, 5, Evaluate, Json);
+    "ST_ASMVT" => (1, 5, Evaluate, Blob);
+    "ST_GEOMFROMEWKT" => (1, 1, AnyNull, Geometry);
+    "ST_GEOMFROMEWKB" => (1, 1, AnyNull, Geometry);
+    "ST_BOUNDARY" => (1, 1, AnyNull, Geometry);
+    "ST_POINTONSURFACE" => (1, 1, AnyNull, Geometry);
+    "ST_REVERSE" => (1, 1, AnyNull, Geometry);
+    "ST_MULTI" => (1, 1, AnyNull, Geometry);
+    "ST_COLLECTIONHOMOGENIZE" => (1, 1, AnyNull, Geometry);
+    "ST_FORCECOLLECTION" => (1, 1, AnyNull, Geometry);
+    "ST_COLLECTIONEXTRACT" => (1, 2, AnyNull, Geometry);
+    "ST_LINEMERGE" => (1, 2, AnyNull, Geometry);
+    "ST_REMOVEREPEATEDPOINTS" => (1, 2, AnyNull, Geometry);
+    "ST_CLOSESTPOINT" => (2, 2, AnyNull, Geometry);
+    "ST_SHORTESTLINE" => (2, 2, AnyNull, Geometry);
+    "ST_SEGMENTIZE" => (2, 2, AnyNull, Geometry);
+    "ST_MAKELINE" => (2, 2, AnyNull, Geometry);
+    "ST_REDUCEPRECISION" => (2, 2, AnyNull, Geometry);
+    "ST_SIMPLIFYPRESERVETOPOLOGY" => (2, 2, AnyNull, Geometry);
+    "ST_SNAPTOGRID" => (2, 2, AnyNull, Geometry);
+    "ST_LINESUBSTRING" => (3, 3, AnyNull, Geometry);
+    "ST_PROJECT" => (3, 3, AnyNull, Geometry);
+    "ST_SNAP" => (3, 3, AnyNull, Geometry);
+    "ST_MAKEPOLYGON" => (1, 1, AnyNull, Geometry);
+    "ST_PERIMETER" => (1, 1, AnyNull, Double);
+    "ST_LINELOCATEPOINT" => (2, 2, AnyNull, Double);
+    "ST_AZIMUTH" => (2, 2, AnyNull, Double);
+    "ST_NPOINTS" => (1, 1, AnyNull, Integer);
+    "ST_NRINGS" => (1, 1, AnyNull, Integer);
+    "ST_NDIMS" => (1, 1, AnyNull, Integer);
+    "ST_COORDDIM" => (1, 1, AnyNull, Integer);
+    "ST_ISCOLLECTION" => (1, 1, AnyNull, Integer);
+    "ST_ISRING" => (1, 1, AnyNull, Integer);
+    "ST_ASEWKT" => (1, 1, AnyNull, Text);
+    "ST_ISVALIDREASON" => (1, 1, AnyNull, Text);
+    "ST_ASHEXEWKB" => (1, 2, AnyNull, Text);
+    "ST_ASEWKB" => (1, 2, AnyNull, Blob);
+    "ST_ISVALIDDETAIL" => (1, 2, AnyNull, Json);
+    "ST_ISSIMPLEDETAIL" => (1, 2, AnyNull, Json);
     "ST_GEOMFROMTEXT" | "ST_GEOMETRYFROMTEXT" => (1, 3, AnyNull, Geometry);
     "ST_GEOMCOLLFROMTEXT" | "ST_GEOMCOLLFROMTXT" | "ST_GEOMETRYCOLLECTIONFROMTEXT" => (1, 3, AnyNull, Geometry);
     "ST_POINTFROMTEXT" => (1, 3, AnyNull, Geometry);
@@ -231,13 +317,26 @@ spatial_functions! {
     "ST_AREA" => (1, 1, AnyNull, Double);
     "ST_LENGTH" => (1, 2, AnyNull, Double);
     "ST_DISTANCE" => (2, 3, AnyNull, Double);
+    "ST_COVERS" => (2, 2, AnyNull, Integer);
+    "ST_COVEREDBY" => (2, 2, AnyNull, Integer);
+    "ST_CONTAINSPROPERLY" => (2, 2, AnyNull, Integer);
+    "ST_RELATE" => (2, 3, AnyNull, Relation);
+    "ST_RELATEMATCH" => (2, 2, AnyNull, Integer);
+    "ST_DISTANCESPHEROID" => (2, 2, AnyNull, Double);
+    "ST_DWITHINSPHEROID" => (3, 3, AnyNull, Integer);
+    "ST_AREASPHEROID" => (1, 1, AnyNull, Double);
+    "ST_LENGTHSPHEROID" => (1, 1, AnyNull, Double);
+    "ST_MAKEVALID" => (1, 2, AnyNull, Geometry);
+    "ST_UNARYUNION" => (1, 1, AnyNull, Geometry);
+    "ST_SUBDIVIDE" => (1, 2, AnyNull, Geometry);
+    "ST_DWITHIN" => (3, 3, AnyNull, Integer);
     "ST_DISTANCE_SPHERE" => (2, 3, AnyNull, Double);
     "ST_FRECHETDISTANCE" => (2, 2, AnyNull, Double);
     "ST_HAUSDORFFDISTANCE" => (2, 2, AnyNull, Double);
     "ST_CENTROID" => (1, 1, AnyNull, Geometry);
     "ST_ENVELOPE" => (1, 1, AnyNull, Geometry);
     "ST_CONVEXHULL" => (1, 1, AnyNull, Geometry);
-    "ST_MAKEENVELOPE" => (2, 2, AnyNull, Geometry);
+    "ST_MAKEENVELOPE" => (2, 5, AnyNull, Geometry);
     "ST_SWAPXY" => (1, 1, AnyNull, Geometry);
     "ST_VALIDATE" => (1, 1, AnyNull, Geometry);
     "ST_LINEINTERPOLATEPOINT" => (2, 2, AnyNull, Geometry);
@@ -268,10 +367,10 @@ spatial_functions! {
     "ST_POINTFROMGEOHASH" => (1, 2, AnyNull, Geometry);
     "ST_BUFFER_STRATEGY" => (1, 3, AnyNull, Blob);
     "ST_COLLECT" => (1, 1, AnyNull, Geometry);
-    "ST_UNION" => (2, 2, AnyNull, Geometry);
-    "ST_INTERSECTION" => (2, 2, AnyNull, Geometry);
-    "ST_DIFFERENCE" => (2, 2, AnyNull, Geometry);
-    "ST_SYMDIFFERENCE" => (2, 2, AnyNull, Geometry);
+    "ST_UNION" => (2, 3, AnyNull, Geometry);
+    "ST_INTERSECTION" => (2, 3, AnyNull, Geometry);
+    "ST_DIFFERENCE" => (2, 3, AnyNull, Geometry);
+    "ST_SYMDIFFERENCE" => (2, 3, AnyNull, Geometry);
     "ST_BUFFER" => (2, u8::MAX, AnyNull, Geometry);
 }
 
@@ -368,6 +467,9 @@ fn eval_checked(upper: &str, name: &str, values: &[Value]) -> Result<Value, Quer
     if values.len() < usize::from(spec.min_args) || values.len() > usize::from(spec.max_args) {
         return Err(wrong_count(name));
     }
+    if spec.canonical_id == "ST_MAKEENVELOPE" && values.len() == 3 {
+        return Err(wrong_count(name));
+    }
     match spec.null_policy {
         SpatialNullPolicy::AnyNull if values.iter().any(|v| matches!(v, Value::Null)) => {
             return Ok(Value::Null);
@@ -376,6 +478,69 @@ fn eval_checked(upper: &str, name: &str, values: &[Value]) -> Result<Value, Quer
         SpatialNullPolicy::Evaluate => {}
     }
     let result = match spec.canonical_id {
+        "ST_PERIMETERSPHEROID"
+        | "ST_INTERSECTSSPHEROID"
+        | "ST_COVERSSPHEROID"
+        | "ST_COVEREDBYSPHEROID"
+        | "ST_INTERSECTIONSPHEROID"
+        | "ST_BUFFERSPHEROID" => extensions::geography::geographic(spec.canonical_id, values),
+        "ST_NODE"
+        | "ST_POLYGONIZE"
+        | "ST_BUILDAREA"
+        | "ST_COVERAGEUNION"
+        | "ST_CLUSTERINTERSECTING"
+        | "ST_SPLIT"
+        | "ST_CLUSTERWITHIN"
+        | "ST_COVERAGEEDGES"
+        | "ST_COVERAGEINVALIDEDGES"
+        | "ST_COVERAGESIMPLIFY"
+        | "ST_COVERAGECLEAN"
+        | "ST_CLUSTERDBSCAN"
+        | "ST_CLUSTERKMEANS"
+        | "ST_CLUSTERINTERSECTINGWIN"
+        | "ST_CLUSTERWITHINWIN"
+        | "ST_CLUSTERRELATEWIN" => analytics::evaluate(spec.canonical_id, values),
+        "ST_TILEENVELOPE" | "ST_SQUARE" | "ST_HEXAGON" | "ST_SQUAREGRID" | "ST_HEXAGONGRID"
+        | "ST_ASMVTGEOM" | "ST_MVTFEATURE" | "ST_ASMVT" => {
+            tile::evaluate(spec.canonical_id, values)
+        }
+        "ST_GEOMFROMEWKT"
+        | "ST_GEOMFROMEWKB"
+        | "ST_BOUNDARY"
+        | "ST_POINTONSURFACE"
+        | "ST_REVERSE"
+        | "ST_MULTI"
+        | "ST_COLLECTIONHOMOGENIZE"
+        | "ST_FORCECOLLECTION"
+        | "ST_COLLECTIONEXTRACT"
+        | "ST_LINEMERGE"
+        | "ST_REMOVEREPEATEDPOINTS"
+        | "ST_CLOSESTPOINT"
+        | "ST_SHORTESTLINE"
+        | "ST_SEGMENTIZE"
+        | "ST_MAKELINE"
+        | "ST_REDUCEPRECISION"
+        | "ST_SIMPLIFYPRESERVETOPOLOGY"
+        | "ST_SNAPTOGRID"
+        | "ST_LINESUBSTRING"
+        | "ST_PROJECT"
+        | "ST_SNAP"
+        | "ST_MAKEPOLYGON"
+        | "ST_PERIMETER"
+        | "ST_LINELOCATEPOINT"
+        | "ST_AZIMUTH"
+        | "ST_NPOINTS"
+        | "ST_NRINGS"
+        | "ST_NDIMS"
+        | "ST_COORDDIM"
+        | "ST_ISCOLLECTION"
+        | "ST_ISRING"
+        | "ST_ASEWKT"
+        | "ST_ISVALIDREASON"
+        | "ST_ASHEXEWKB"
+        | "ST_ASEWKB"
+        | "ST_ISVALIDDETAIL"
+        | "ST_ISSIMPLEDETAIL" => planar::eval(spec.canonical_id, values),
         // ---- constructors ----
         "ST_GEOMFROMTEXT" => from_text(name, values, None),
         "ST_POINTFROMTEXT" => from_text(name, values, Some(WKB_POINT)),
@@ -471,6 +636,17 @@ fn eval_checked(upper: &str, name: &str, values: &[Value]) -> Result<Value, Quer
         "ST_AREA" => st_area(name, values),
         "ST_LENGTH" => st_length(name, values),
         "ST_DISTANCE" => st_distance(name, values),
+        op @ ("ST_COVERS"
+        | "ST_COVEREDBY"
+        | "ST_CONTAINSPROPERLY"
+        | "ST_RELATE"
+        | "ST_RELATEMATCH") => extensions::relate(op, values),
+        op @ ("ST_DISTANCESPHEROID"
+        | "ST_DWITHINSPHEROID"
+        | "ST_AREASPHEROID"
+        | "ST_LENGTHSPHEROID") => extensions::spheroid(op, values),
+        op @ ("ST_MAKEVALID" | "ST_UNARYUNION" | "ST_SUBDIVIDE") => native::edit(op, values),
+        "ST_DWITHIN" => dwithin_impl(name, &values[0], &values[1], &values[2]),
         "ST_DISTANCE_SPHERE" => st_distance_sphere(name, values),
         "ST_FRECHETDISTANCE" => discrete_curve_distance(name, values, true),
         "ST_HAUSDORFFDISTANCE" => discrete_curve_distance(name, values, false),
@@ -1231,6 +1407,33 @@ where
 }
 
 fn make_envelope(name: &str, values: &[Value]) -> Result<Value, QueryError> {
+    if values.len() >= 4 {
+        let srid = values
+            .get(4)
+            .map(|v| as_srid(v, name))
+            .transpose()?
+            .unwrap_or(0);
+        let a = Coord {
+            x: as_f64(&values[0])?,
+            y: as_f64(&values[1])?,
+        };
+        let b = Coord {
+            x: as_f64(&values[2])?,
+            y: as_f64(&values[3])?,
+        };
+        let mut g = Geometry::new(
+            srid,
+            Geom::Polygon(vec![vec![
+                a,
+                Coord { x: a.x, y: b.y },
+                b,
+                Coord { x: b.x, y: a.y },
+                a,
+            ]]),
+        );
+        planar::external_axes(&mut g)?;
+        return geom_to_value(g);
+    }
     let (left, right) = two_geoms(name, values)?;
     require_planar(name, &left)?;
     require_planar(name, &right)?;
@@ -1466,6 +1669,47 @@ fn st_length(name: &str, values: &[Value]) -> Result<Value, QueryError> {
     Ok(Value::Double(length * scale))
 }
 
+pub(crate) fn dwithin_refs(
+    name: &str,
+    left: &Value,
+    right: &Value,
+    radius: &Value,
+) -> Result<Value, QueryError> {
+    if matches!(left, Value::Null) || matches!(right, Value::Null) || matches!(radius, Value::Null)
+    {
+        return Ok(Value::Null);
+    }
+    std::panic::catch_unwind(|| dwithin_impl(name, left, right, radius))
+        .map_err(|_| super::invalid_gis_data(name))?
+}
+
+fn dwithin_impl(
+    name: &str,
+    left: &Value,
+    right: &Value,
+    radius: &Value,
+) -> Result<Value, QueryError> {
+    let a = geom_value(left, name)?;
+    let b = geom_value(right, name)?;
+    if a.srid != b.srid {
+        return Err(srid_mismatch(name, a.srid, b.srid));
+    }
+    require_planar(name, &a)?;
+    let r = as_f64(radius)?;
+    if !r.is_finite() || r < 0.0 {
+        return Err(geo_err(
+            crate::error::catalog::ER_DATA_OUT_OF_RANGE,
+            format!("{name} requires a finite nonnegative distance"),
+        ));
+    }
+    Ok(Value::Int(i64::from(algo::dwithin_checked(
+        &a.geom,
+        &b.geom,
+        r,
+        crate::engine::cancel::check_cancelled,
+    )?)))
+}
+
 fn st_distance(name: &str, values: &[Value]) -> Result<Value, QueryError> {
     check_range(name, values, 2, 3)?;
     distance_impl(name, &values[0], &values[1], values.get(2))
@@ -1481,13 +1725,9 @@ pub(crate) fn distance_refs(name: &str, left: &Value, right: &Value) -> Result<V
 
 /// Both operands have already been checked against the same fixed planar
 /// SRS. Share the scalar distance algorithm, empty semantics and cancellation.
-pub(crate) fn planar_point_distance(geom: &Geom, point: Coord) -> Result<Option<f64>, QueryError> {
+pub(crate) fn planar_distance(geom: &Geom, probe: &Geom) -> Result<Option<f64>, QueryError> {
     std::panic::catch_unwind(|| {
-        algo::distance_checked(
-            geom,
-            &Geom::Point(point),
-            crate::engine::cancel::check_cancelled,
-        )
+        algo::distance_checked(geom, probe, crate::engine::cancel::check_cancelled)
     })
     .map_err(|_| super::invalid_gis_data("ST_DISTANCE"))?
 }
@@ -1581,6 +1821,10 @@ fn reject_geographic_srs(name: &str, srs: &super::srs::SrsDefinition) -> Result<
 }
 
 mod constructive;
+mod extensions;
+mod planar;
+pub(crate) use extensions::geography::GeographyProbe;
+mod native;
 
 fn st_buffer_strategy(name: &str, values: &[Value]) -> Result<Value, QueryError> {
     let strategy = unit_argument_display(
@@ -2052,6 +2296,7 @@ fn transform_geometry(name: &str, values: &[Value]) -> Result<Value, QueryError>
                 coord.y = 180.0;
             }
         }),
+        _ if native::proj_enabled() => native::transform(&mut geometry, target)?,
         _ => {
             return Err(geo_err(
                 crate::error::catalog::ER_TRANSFORM_SOURCE_SRS_NOT_SUPPORTED,
@@ -2352,7 +2597,90 @@ mod registry_tests {
         let mut names = GEO_FUNCTIONS.to_vec();
         names.sort_unstable();
         names.dedup();
-        assert_eq!(names.len(), 111);
+        let extensions = [
+            "ST_PERIMETERSPHEROID",
+            "ST_INTERSECTSSPHEROID",
+            "ST_COVERSSPHEROID",
+            "ST_COVEREDBYSPHEROID",
+            "ST_INTERSECTIONSPHEROID",
+            "ST_BUFFERSPHEROID",
+            "ST_NODE",
+            "ST_POLYGONIZE",
+            "ST_BUILDAREA",
+            "ST_COVERAGEUNION",
+            "ST_CLUSTERINTERSECTING",
+            "ST_SPLIT",
+            "ST_CLUSTERWITHIN",
+            "ST_COVERAGEEDGES",
+            "ST_COVERAGEINVALIDEDGES",
+            "ST_COVERAGESIMPLIFY",
+            "ST_COVERAGECLEAN",
+            "ST_CLUSTERDBSCAN",
+            "ST_CLUSTERKMEANS",
+            "ST_CLUSTERINTERSECTINGWIN",
+            "ST_CLUSTERWITHINWIN",
+            "ST_CLUSTERRELATEWIN",
+            "ST_TILEENVELOPE",
+            "ST_SQUARE",
+            "ST_HEXAGON",
+            "ST_SQUAREGRID",
+            "ST_HEXAGONGRID",
+            "ST_ASMVTGEOM",
+            "ST_MVTFEATURE",
+            "ST_ASMVT",
+            "ST_GEOMFROMEWKT",
+            "ST_GEOMFROMEWKB",
+            "ST_BOUNDARY",
+            "ST_POINTONSURFACE",
+            "ST_REVERSE",
+            "ST_MULTI",
+            "ST_COLLECTIONHOMOGENIZE",
+            "ST_FORCECOLLECTION",
+            "ST_COLLECTIONEXTRACT",
+            "ST_LINEMERGE",
+            "ST_REMOVEREPEATEDPOINTS",
+            "ST_CLOSESTPOINT",
+            "ST_SHORTESTLINE",
+            "ST_SEGMENTIZE",
+            "ST_MAKELINE",
+            "ST_REDUCEPRECISION",
+            "ST_SIMPLIFYPRESERVETOPOLOGY",
+            "ST_SNAPTOGRID",
+            "ST_LINESUBSTRING",
+            "ST_PROJECT",
+            "ST_SNAP",
+            "ST_MAKEPOLYGON",
+            "ST_PERIMETER",
+            "ST_LINELOCATEPOINT",
+            "ST_AZIMUTH",
+            "ST_NPOINTS",
+            "ST_NRINGS",
+            "ST_NDIMS",
+            "ST_COORDDIM",
+            "ST_ISCOLLECTION",
+            "ST_ISRING",
+            "ST_ASEWKT",
+            "ST_ISVALIDREASON",
+            "ST_ASHEXEWKB",
+            "ST_ASEWKB",
+            "ST_ISVALIDDETAIL",
+            "ST_ISSIMPLEDETAIL",
+            "ST_DWITHIN",
+            "ST_COVERS",
+            "ST_COVEREDBY",
+            "ST_CONTAINSPROPERLY",
+            "ST_RELATE",
+            "ST_RELATEMATCH",
+            "ST_DISTANCESPHEROID",
+            "ST_DWITHINSPHEROID",
+            "ST_AREASPHEROID",
+            "ST_LENGTHSPHEROID",
+            "ST_MAKEVALID",
+            "ST_UNARYUNION",
+            "ST_SUBDIVIDE",
+        ];
+        assert!(extensions.iter().all(|name| names.contains(name)));
+        assert_eq!(names.len(), 111 + extensions.len());
         assert_eq!(names.len(), GEO_FUNCTIONS.len(), "duplicate GIS function");
         assert!(!names.contains(&"ST_POINT"));
     }
@@ -2407,4 +2735,37 @@ mod registry_contract_tests {
         assert_eq!(result_type("ST_ASWKT", 1), Some(ColumnType::VarString));
         assert_eq!(result_type("ST_ASWKB", 1), Some(ColumnType::Blob));
     }
+}
+
+mod analytics;
+mod tile;
+pub(crate) use analytics::{coverage_union, window_values};
+pub(crate) use tile::TileLayer;
+mod dump;
+pub(crate) use dump::DumpRows;
+
+pub(crate) fn merge_union(batch: Vec<Geom>) -> Result<Geom, QueryError> {
+    let vertices = batch.iter().map(constructive::vertex_count).sum();
+    let _charge = constructive::reserve("ST_Union", vertices)?;
+    // Point-set union only needs coordinate equality. Avoid a GEOS context,
+    // two WKB conversions and topology construction at every merge level.
+    // Keep the same optional-library contract for all aggregate inputs.
+    if vertices != 0
+        && batch
+            .iter()
+            .all(|g| matches!(g, Geom::Point(_) | Geom::MultiPoint(_)))
+    {
+        native::require_geos()?;
+        let mut points = Vec::with_capacity(vertices);
+        for g in batch {
+            match g {
+                Geom::Point(p) => points.push(p),
+                Geom::MultiPoint(ps) => points.extend(ps),
+                _ => unreachable!(),
+            }
+        }
+        return Ok(constructive::points(points));
+    }
+    let g = Geom::GeometryCollection(batch);
+    native::operate("ST_UNARYUNION", &g, None)
 }

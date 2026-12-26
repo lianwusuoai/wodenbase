@@ -36,4 +36,4 @@ Result: approximately 1.4142135623730951
 
 ## Related Functions
 
-[`ST_AREA`](st_area.md), [`ST_LENGTH`](st_length.md), [`ST_DISTANCE_SPHERE`](st_distance_sphere.md).
+[`ST_DWITHIN`](st_dwithin.md), [`ST_AREA`](st_area.md), [`ST_LENGTH`](st_length.md), [`ST_DISTANCE_SPHERE`](st_distance_sphere.md).

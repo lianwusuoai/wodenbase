@@ -336,8 +336,9 @@ impl Database {
         &self,
         table_id: u64,
         index_name: &str,
-        query: crate::engine::geo::Mbr,
+        query: impl Into<crate::engine::geo::SearchWindow>,
     ) -> Result<spatial_index::SpatialCandidates, QueryError> {
+        let query=query.into();
         self.with_index_read(table_id, index_name, |index| {
             index
                 .spatial
@@ -356,12 +357,12 @@ impl Database {
         &self,
         table: &TableSchema,
         index: &IndexSchema,
-        point: wodenbase_geo::Coord,
+        envelope: impl Into<crate::engine::geo::SearchWindow>,
         may_have_empty: bool,
         txn: TxnView,
     ) -> Result<spatial_index::SpatialKnnCursor, QueryError> {
-        let cursor = self.spatial_scan_cursor(table, index, crate::engine::geo::Mbr::of_coord(point), txn)?;
-        Ok(spatial_index::SpatialKnnCursor::new(cursor, point, may_have_empty))
+        let cursor = self.spatial_scan_cursor(table, index, envelope, txn)?;
+        Ok(spatial_index::SpatialKnnCursor::new(cursor, may_have_empty))
     }
 
     /// Estimate spatial selectivity from persisted R-tree pages.
@@ -384,9 +385,10 @@ impl Database {
         &self,
         table: &TableSchema,
         index: &IndexSchema,
-        query: crate::engine::geo::Mbr,
+        query: impl Into<crate::engine::geo::SearchWindow>,
         txn: TxnView,
     ) -> Result<spatial_index::SpatialCursor, QueryError> {
+        let query=query.into();
         self.check_index_read_view(table, index, txn)?;
         spatial_index::SpatialCursor::new(self.index_handle(table.id, &index.name)?, query)
     }
@@ -394,9 +396,10 @@ impl Database {
         &self,
         table: &TableSchema,
         index: &IndexSchema,
-        query: crate::engine::geo::Mbr,
+        query: impl Into<crate::engine::geo::SearchWindow>,
         txn: TxnView,
     ) -> Result<SpatialCandidates, QueryError> {
+        let query=query.into();
         let mut rows = SpatialCandidates::empty()?;
         self.append_spatial_repairs(table, index, query, txn, &mut rows)?;
         Ok(rows)
@@ -410,16 +413,17 @@ impl Database {
         &self,
         table: &TableSchema,
         index: &IndexSchema,
-        query: crate::engine::geo::Mbr,
+        query: impl Into<crate::engine::geo::SearchWindow>,
         txn: TxnView,
         rows: &mut SpatialCandidates,
     ) -> Result<(), QueryError> {
+        let query=query.into();
         // The visitors hold registry read guards. Admission may reject
         // the query here, but may not reenter storage for reclamation.
         let _admission = crate::engine::executor::mem_budget::StorageLatchAdmissionScope::enter();
         let previous_len = rows.len();
         let key_matches =
-            |key: &IndexKey| decode_mbr_key(key).is_some_and(|mbr| mbr.intersects(&query));
+            |key: &IndexKey| decode_mbr_key(key).is_some_and(|mbr| query.intersects(mbr));
         self.index_repair_state
             .visit_retired_rows(table.id, &index.name, key_matches, |row| {
                 rows.extend_checked([row])
@@ -448,9 +452,10 @@ impl Database {
         &self,
         table: &TableSchema,
         index: &IndexSchema,
-        query: crate::engine::geo::Mbr,
+        query: impl Into<crate::engine::geo::SearchWindow>,
         txn: TxnView,
     ) -> Result<spatial_index::SpatialCandidates, QueryError> {
+        let query=query.into();
         self.check_index_read_view(table, index, txn)?;
         let version = self.index_repair_version();
         if !txn.historical && version & 1 == 0 {

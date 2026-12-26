@@ -3829,6 +3829,62 @@ fn evaluate_window_per_partition_inner(
     };
     for partition in partitions.iter() {
         crate::engine::cancel::check_cancelled()?;
+        if matches!(
+            upper.as_str(),
+            "ST_CLUSTERDBSCAN"
+                | "ST_CLUSTERKMEANS"
+                | "ST_CLUSTERWITHINWIN"
+                | "ST_CLUSTERRELATEWIN"
+                | "ST_CLUSTERINTERSECTINGWIN"
+                | "ST_COVERAGECLEAN"
+                | "ST_COVERAGESIMPLIFY"
+                | "ST_COVERAGEINVALIDEDGES"
+        ) {
+            let mut charge = crate::engine::executor::mem_budget::ScopedCharge::new(0);
+            charge.add_non_spillable(partition.len().saturating_mul(192))?;
+            let Some((source, parameters)) = args.split_first() else {
+                return Err(crate::error::catalog::ER_WRONG_ARGUMENTS.error("Expected a geometry"));
+            };
+            let pos = expr_column_position(source, columns);
+            let constants = parameters.iter().all(|e| matches!(e, Expr::Literal(_)));
+            let mut input = Vec::with_capacity(partition.len());
+            let mut params = None;
+            for &i in partition {
+                crate::engine::cancel::check_cancelled()?;
+                // The input rows outlive this partition. Computed expressions
+                // still run once per row and in the original argument order.
+                let g = match pos.and_then(|p| rows[i].get(p)) {
+                    Some(v) => std::borrow::Cow::Borrowed(v),
+                    None => std::borrow::Cow::Owned(eval_expr_against_columns(
+                        source, columns, &rows[i],
+                    )?),
+                };
+                if params.is_none() || !constants {
+                    let row = parameters
+                        .iter()
+                        .map(|e| eval_expr_against_columns(e, columns, &rows[i]))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    if params.as_ref().is_some_and(|prev| prev != &row) {
+                        return Err(crate::error::catalog::ER_WRONG_ARGUMENTS
+                            .error("Spatial window parameters must be constant per partition"));
+                    }
+                    params = Some(row);
+                }
+                charge.add_non_spillable(g.as_ref().allocated_bytes().saturating_mul(4))?;
+                input.push(g);
+            }
+            let out =
+                crate::engine::geo::sql::window_values(&upper, input, &params.unwrap_or_default())?;
+            if out.len() != partition.len() {
+                return Err(crate::error::catalog::ER_INTERNAL_ERROR
+                    .error("Spatial window cardinality mismatch"));
+            }
+            for (&i, v) in partition.iter().zip(out) {
+                value_payload_charge.add_non_spillable(v.allocated_bytes())?;
+                result[i] = v;
+            }
+            continue;
+        }
         // Pre-compute per-row frame [start, end] within the partition for
         // aggregate/value-style functions.
         let frame_ranges: Vec<WindowFrameRange> = if ignore_frame {

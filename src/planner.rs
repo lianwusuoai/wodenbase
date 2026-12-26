@@ -1336,6 +1336,7 @@ pub enum PhysicalPlan {
 pub enum SpatialProbe {
     /// A conservative candidate window. The original comparison stays live.
     Radius {
+        geographic: bool,
         center: Expr,
         radius: Box<Expr>,
         inclusive: bool,
@@ -1352,6 +1353,8 @@ pub enum SpatialProbe {
     /// Correlated R-tree window. Only the enclosing nested loop binds it,
     /// once per outer row, and retains the complete ON predicate.
     OuterColumn {
+        /// Distance joins expand the outer envelope by this live radius.
+        distance: Option<Box<SpatialJoinDistance>>,
         expr: Expr,
         function: String,
         column_first: bool,
@@ -1367,6 +1370,12 @@ pub enum SpatialProbe {
         function: String,
         column_first: bool,
     },
+}
+
+#[derive(Debug, Clone)]
+pub struct SpatialJoinDistance {
+    pub radius: Expr,
+    pub inclusive: bool,
 }
 
 /// Runtime re-resolution indices for LIMIT / OFFSET counts that were
@@ -7174,10 +7183,16 @@ fn build_physical_plan_checked(db: &Database, select: &Select) -> Result<Physica
         // to ordinary scan selection when the shape doesn't match.
         let knn =
             try_knn_vector_scan(db, &tables[0], select, base_predicates[0].clone()).or_else(|| {
-                if base_predicates[0].is_some() || !residual_predicates.is_empty() {
+                if !residual_predicates.is_empty() {
                     return None;
                 }
-                spatial_distance::nearest(db, &tables[0], select, &single_table_hints)
+                spatial_distance::nearest(
+                    db,
+                    &tables[0],
+                    select,
+                    &single_table_hints,
+                    base_predicates[0].as_ref(),
+                )
             });
         let scan = match knn {
             Some(plan) => plan,
@@ -12489,6 +12504,9 @@ fn is_spatial_index_predicate(upper: &str) -> bool {
             | "MBREQUALS"
             | "MBRTOUCHES"
             | "MBROVERLAPS"
+            | "ST_COVERS"
+            | "ST_COVEREDBY"
+            | "ST_CONTAINSPROPERLY"
             | "ST_CONTAINS"
             | "ST_WITHIN"
             | "ST_INTERSECTS"
@@ -12567,8 +12585,20 @@ fn find_spatial_index_scan<'a>(
     hints: &ScanHints<'_>,
     storage_ids: Option<&[u64]>,
 ) -> Option<(&'a IndexSchema, SpatialProbe, f64)> {
-    if let Some(probe) = spatial_distance::range(db, table, expr, hints) {
-        return Some(probe);
+    // Keep a leading DWithin live even when its operands cannot be bound.
+    // A later, disjoint binary window could otherwise mask a radius error.
+    let mut first = expr;
+    while let Expr::Binary {
+        left,
+        op: BinaryOp::And,
+        ..
+    } = first
+    {
+        first = left;
+    }
+    if matches!(first, Expr::Function {name, ..} if name.eq_ignore_ascii_case("ST_DWITHIN")||name.eq_ignore_ascii_case("ST_DWITHINSPHEROID"))
+    {
+        return spatial_distance::range(db, table, first, hints);
     }
     let mut best = None;
     let mut best_fraction = f64::INFINITY;
@@ -12593,7 +12623,13 @@ fn find_spatial_index_scan<'a>(
                 subtype,
             } = column.data_type
             {
-                if subtype != crate::storage::schema::GeometrySubtype::Point
+                // Coverage is planar even for two points. A disjoint window
+                // must never suppress its geographic-SRS error.
+                let planar_only = matches!(
+                    name.to_ascii_uppercase().as_str(),
+                    "ST_COVERS" | "ST_COVEREDBY" | "ST_CONTAINSPROPERLY"
+                );
+                if (subtype != crate::storage::schema::GeometrySubtype::Point || planar_only)
                     && crate::engine::geo::srs::find(srid)
                         .ok()
                         .flatten()
@@ -12686,7 +12722,7 @@ fn find_spatial_index_scan<'a>(
             break;
         }
     }
-    best
+    best.or_else(|| spatial_distance::range(db, table, first, hints))
 }
 
 /// Enumerate every public vector index over `column` whose persisted distance
@@ -21856,6 +21892,7 @@ fn spatial_join_fraction(
     outer: &PhysicalPlan,
     expr: &Expr,
     function: &str,
+    distance: Option<&spatial_distance::Bound<'_>>,
 ) -> Option<f64> {
     let PhysicalPlan::CteScan {
         name,
@@ -21869,6 +21906,15 @@ fn spatial_join_fraction(
     if table.is_partitioned() {
         return None;
     }
+    let radius = match distance {
+        Some(bound)
+            if expr_has_placeholder(bound.limit) || expr_column_name(bound.limit).is_some() =>
+        {
+            return None
+        }
+        Some(bound) => Some(spatial_distance::radius(table, bound.limit)?),
+        None => None,
+    };
     let cte = crate::engine::executor::cte::lookup_cte(name)?;
     let n = cte.store.nrows();
     if n == 0 || cte.spill.is_some() {
@@ -21890,6 +21936,10 @@ fn spatial_join_fraction(
             .ok()?
             .geom
             .mbr()?;
+        let window = match radius {
+            Some(r) => spatial_distance::window(window, r)?,
+            None => window,
+        };
         total += db.spatial_estimate_fraction(table.id, &index.name, window)?;
     }
     Some(total / samples as f64)
@@ -21918,17 +21968,23 @@ fn spatial_join_access(
     {
         first = left;
     }
-    let Expr::Function { name, args, .. } = first else {
-        return None;
+    let distance = spatial_distance::bound(first);
+    let (function, args) = if let Some(bound) = &distance {
+        (bound.name.to_owned(), bound.args)
+    } else {
+        let Expr::Function { name, args, .. } = first else {
+            return None;
+        };
+        let function = name.to_ascii_uppercase();
+        if args.len() != 2 || !is_spatial_index_predicate(&function) {
+            return None;
+        }
+        (function, args.as_slice())
     };
-    let function = name.to_ascii_uppercase();
-    if args.len() != 2 || !is_spatial_index_predicate(&function) {
-        return None;
-    }
     let candidate = |inner: &PhysicalPlan, outer: &PhysicalPlan, inner_left: bool| {
         let PhysicalPlan::SeqScan {
             table,
-            filter: None,
+            filter,
             runtime_filters,
             projected_columns,
             possible_keys,
@@ -21940,6 +21996,11 @@ fn spatial_join_access(
         };
         if table.system_time.is_some() || table.sample.is_some() || !runtime_filters.is_empty() {
             return None;
+        }
+        if let Some(filter) = filter {
+            if distance.is_none() || !spatial_distance::safe_inner_filter(&table.schema, filter) {
+                return None;
+            }
         }
         let hints = ScanHints {
             index_hints: table.join_index_hints.as_deref().unwrap_or_default(),
@@ -21953,6 +22014,14 @@ fn spatial_join_access(
                 && expr_can_resolve_in_plan(&args[1 - i], outer)
                 && !expr_can_resolve_in_plan(&args[1 - i], inner)
         })?;
+        if let Some(bound) = &distance {
+            if expr_column_name(bound.limit).is_some()
+                && (!expr_can_resolve_in_plan(bound.limit, outer)
+                    || expr_can_resolve_in_plan(bound.limit, inner))
+            {
+                return None;
+            }
+        }
         let column = expr_column_name(&args[pos])?;
         let index = find_spatial_index_for_column(&table.schema, column, &hints)?;
         let DataTypeKind::Geometry {
@@ -21961,9 +22030,12 @@ fn spatial_join_access(
         else {
             return None;
         };
+        let geographic = function.ends_with("SPHEROID");
         if index.predicate.is_some()
-            || crate::engine::geo::srs::find(srid).ok()??.kind
-                == crate::engine::geo::srs::SrsKind::Geographic
+            || (geographic && srid != 4326)
+            || (!geographic
+                && crate::engine::geo::srs::find(srid).ok()??.kind
+                    == crate::engine::geo::srs::SrsKind::Geographic)
         {
             return None;
         }
@@ -21971,8 +22043,19 @@ fn spatial_join_access(
         let inner_rows = estimated_rows(inner).max(1.);
         // Repeated random heap lookups and row-id deduplication lose to
         // batched evaluation when windows cover much of the indexed input.
-        let fraction =
-            spatial_join_fraction(db, &table.schema, index, outer, &args[1 - pos], &function);
+        let fraction = if geographic {
+            None
+        } else {
+            spatial_join_fraction(
+                db,
+                &table.schema,
+                index,
+                outer,
+                &args[1 - pos],
+                &function,
+                distance.as_ref(),
+            )
+        };
         if fraction.is_some_and(|f| f >= 0.2) || (probes > inner_rows && inner_rows < 32.) {
             return None;
         }
@@ -21986,7 +22069,8 @@ fn spatial_join_access(
             table_heap_pages_for_cost(&table.schema),
             inner.output_width(),
         );
-        let residual_cpu = hits * qual_cost_per_row(condition);
+        let residual_cpu =
+            hits * (qual_cost_per_row(condition) + filter.as_ref().map_or(0., qual_cost_per_row));
         lookup.total += residual_cpu;
         lookup.cpu_units += residual_cpu;
         let cost = operator_cost::index_nested_loop_join(
@@ -22000,11 +22084,17 @@ fn spatial_join_access(
             table: table.clone(),
             index: index.clone(),
             query_probe: SpatialProbe::OuterColumn {
+                distance: distance.as_ref().map(|bound| {
+                    Box::new(SpatialJoinDistance {
+                        radius: bound.limit.clone(),
+                        inclusive: bound.inclusive,
+                    })
+                }),
                 expr: args[1 - pos].clone(),
                 function: function.clone(),
                 column_first: pos == 0,
             },
-            filter: None,
+            filter: filter.clone(),
             estimated_rows: hits,
             access_rows: hits,
             cost: lookup,

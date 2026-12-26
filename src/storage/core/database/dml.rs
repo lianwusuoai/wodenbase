@@ -678,8 +678,13 @@ impl Database {
         old_values: &[Value],
         new_values: &[Value],
         changed_columns: Option<&[usize]>,
+        layout: Option<DmlRowLayout>,
     ) -> Result<(u64, Vec<Option<LobRef>>, Vec<LobRef>), QueryError> {
-        let before_external = self.read_row_external_refs(storage_id, row_id)?;
+        let before_external = if layout.is_some_and(|l| !l.external) {
+            Vec::new()
+        } else {
+            self.read_row_external_refs(storage_id, row_id)?
+        };
         // Undo shape depends on ownership and changed columns, not on whether
         // the heap payload can be overwritten at equal width.
         if undo_delta_rewrite_enabled()
@@ -833,14 +838,15 @@ impl Database {
         old_header: RowHeader,
         current_values: &'a [Value],
         retain_index_entries: bool,
-        cached_heap: Option<&HeapHandle>,
+        layout: Option<DmlRowLayout>,
+        prepaid: Option<&mut crate::storage::undo::UndoResidentReservation>,
     ) -> Result<(u64, std::borrow::Cow<'a, [Value]>, bool), QueryError> {
-        let header_only = match cached_heap {
-            Some(heap) => heap.read().has_reserved_undo_slot(row_id)?,
+        let header_only = match layout {
+            Some(l) => l.reserved && !l.external,
             None => self.with_heap_read(storage_id, |heap| heap.has_reserved_undo_slot(row_id))?,
         };
         if header_only {
-            let undo_id = self.push_undo_ext(
+            let undo_id = self.push_undo_with_flush(
                 txn_id,
                 if retain_index_entries {
                     UndoKind::DeleteHeaderRetained
@@ -852,6 +858,8 @@ impl Database {
                 Some(old_header),
                 None,
                 Vec::new(),
+                Vec::new(),
+                prepaid,
             )?;
             return Ok((
                 undo_id,
@@ -859,7 +867,11 @@ impl Database {
                 retain_index_entries,
             ));
         }
-        let before_external = self.read_row_external_refs(storage_id, row_id)?;
+        let before_external = if layout.is_some_and(|l| !l.external) {
+            Vec::new()
+        } else {
+            self.read_row_external_refs(storage_id, row_id)?
+        };
         let mut tombstone = current_values.to_vec();
         for (i, _) in &before_external {
             if let Some(slot) = tombstone.get_mut(*i) {
@@ -2333,6 +2345,9 @@ impl Database {
         self.acquire_table_write_binding(txn.txn_id, &table)?;
         let result = (|| {
             let rows = self.dml_candidate_rows(&table, txn, candidates, &mut retained)?;
+            let update_heap = self.heap_handle(table.id)?;
+            // An earlier write to a repeated slot could invalidate a layout.
+            let capture = txn.txn_id != 0 && rows.is_sorted_by(|a, b| a.row_id < b.row_id);
             let mut updates = Vec::new();
             // Constraint probes only see keys already in the index. Reserve
             // new keys from earlier rows in this batch before any heap write.
@@ -2390,7 +2405,10 @@ impl Database {
                 if txn.txn_id != 0 {
                     self.lock_rows_nonblocking(txn.txn_id, table.id, std::iter::once(row.row_id))?;
                 }
-                let mut current = match self.read_mvcc_row(table.id, row.row_id)? {
+                let mut layout = None;
+                let mut current = match Self::read_mvcc_row_layout(
+                    &update_heap, row.row_id, capture.then_some(&mut layout),
+                )? {
                     Some(current) => current,
                     None => {
                         if !held_before {
@@ -2526,6 +2544,7 @@ impl Database {
                 }
                 let bytes = current.values.allocated_bytes().saturating_add(new_values.allocated_bytes());
                 retained.push_owned(&mut updates, DmlUpdate {
+                    layout,
                     row_id: row.row_id,
                     header: current.header,
                     old_values: current.values,
@@ -2544,6 +2563,7 @@ impl Database {
             // it would leak. Free them explicitly here instead.
             let mut staged_new_chains: Vec<LobRef> = Vec::new();
             let patch_eligible = update_delta_enabled()
+                && updates.iter().any(|u| u.layout.is_none_or(|l| l.reserved))
                 && effective_changed_columns
                     .map(|c| !c.is_empty())
                     .unwrap_or(false);
@@ -2572,7 +2592,7 @@ impl Database {
             } else {
                 false
             };
-            if patch_eligible && updates.len() >= 64 && patch_degree > 1 && distinct_patch_rows {
+            if distinct_patch_rows {
                 // Locks and semantic checks are complete. Sparse heap/WAL/undo
                 // patches on distinct rows can use the configured fixed worker
                 // topology; governor pressure never changes that topology.
@@ -2603,27 +2623,32 @@ impl Database {
                             let _cancel_scope = cancellation.enter();
                             let start = chunk_index * chunk_rows;
                             let mut results = Vec::with_capacity(chunk.len());
-                            for (offset, update) in chunk.iter().enumerate() {
-                                crate::engine::cancel::check_cancelled()?;
-                                let patched = if !self.row_has_externalizable_changes(
-                                    &table_ref.row_codec,
-                                    &update.old_values,
-                                    &update.new_values,
-                                    effective_changed_columns.expect("patch columns"),
-                                ) {
-                                    self.try_in_place_update_delta(
-                                        txn,
-                                        table_ref.id,
-                                        update.row_id,
-                                        update.header,
-                                        &update.old_values,
-                                        &update.new_values,
-                                        effective_changed_columns.expect("patch columns"),
-                                    )?
-                                } else {
-                                    false
-                                };
-                                results.push((start + offset, patched));
+                            let handle = self.heap_handle(table_ref.id)?;
+                            let cols = effective_changed_columns.expect("patch columns");
+                            for page in chunk.chunk_by(|a, b| a.row_id.page_id == b.row_id.page_id) {
+                                for run in page.chunks(64) {
+                                    crate::engine::cancel::check_cancelled()?;
+                                    if self.try_delta_run(txn, table_ref, &handle, run, cols)? {
+                                        let first = start + results.len();
+                                        results.extend((first..first + run.len()).map(|i| (i, true)));
+                                        continue;
+                                    }
+                                    for update in run {
+                                        crate::engine::cancel::check_cancelled()?;
+                                        let patched = update.layout.is_none_or(|l| l.reserved)
+                                            && !self.row_has_externalizable_changes(
+                                                &table_ref.row_codec,
+                                                &update.old_values,
+                                                &update.new_values,
+                                                cols,
+                                            )
+                                            && self.try_in_place_update_delta(
+                                                txn, table_ref.id, update.row_id, update.header,
+                                                &update.old_values, &update.new_values, cols,
+                                            )?;
+                                        results.push((start + results.len(), patched));
+                                    }
+                                }
                             }
                             Ok::<_, QueryError>(results)
                         }));
@@ -2651,7 +2676,7 @@ impl Database {
             for (chunk_index, chunk) in updates.chunks(256).enumerate() {
                 crate::engine::cancel::check_cancelled()?;
                 let mut chain_ends = Vec::with_capacity(chunk.len());
-                let prepare_result = (|| -> Result<Vec<HeapWrite>, QueryError> {
+                let prepare_result = (|| -> Result<Vec<HeapWrite<&[Value]>>, QueryError> {
                     let mut heap_writes = Vec::with_capacity(chunk.len());
                     for (offset, update) in chunk.iter().enumerate() {
                         let update_index = chunk_index * 256 + offset;
@@ -2663,7 +2688,10 @@ impl Database {
                         if patched_rows[update_index] {
                             continue;
                         }
-                        if patch_eligible
+                        // Workers already tried every eligible distinct row.
+                        // A miss requires a full rewrite, not another probe.
+                        if patch_eligible && !distinct_patch_rows
+                            && update.layout.is_none_or(|l| l.reserved)
                             && !self.row_has_externalizable_changes(
                                 &table.row_codec,
                                 &update.old_values,
@@ -2696,6 +2724,7 @@ impl Database {
                             &update.old_values,
                             &update.new_values,
                             effective_changed_columns,
+                            update.layout,
                         )?;
                         // BUG-2 — stage only the freshly-allocated chains for
                         // failure cleanup. Reused old chains in `new_external`
@@ -2710,7 +2739,7 @@ impl Database {
                                 last_txn_id: txn.txn_id,
                                 undo_ptr: Some(undo_id),
                             },
-                            values: update.new_values.clone(),
+                            values: &update.new_values[..],
                             external: new_external,
                         });
                     }
@@ -2930,6 +2959,7 @@ impl Database {
         self.acquire_table_write_binding(txn.txn_id, &table)?;
         let delete_heap = self.heap_handle(table.id)?;
         let rows = self.dml_candidate_rows(&table, txn, candidates, &mut retained)?;
+        let capture = txn.txn_id != 0 && rows.is_sorted_by(|a, b| a.row_id < b.row_id);
         let mut deletes = Vec::new();
         for row in rows {
             let _candidate = retained.split(row.values.allocated_bytes());
@@ -2947,7 +2977,10 @@ impl Database {
             if txn.txn_id != 0 {
                 self.lock_rows_nonblocking(txn.txn_id, table.id, std::iter::once(row.row_id))?;
             }
-            let Some(mut current) = Self::read_mvcc_row_with_handle(&delete_heap, row.row_id)?
+            let mut layout = None;
+            let Some(mut current) = Self::read_mvcc_row_layout(
+                &delete_heap, row.row_id, capture.then_some(&mut layout),
+            )?
             else {
                 continue;
             };
@@ -2970,6 +3003,7 @@ impl Database {
             }
             let bytes = current.values.allocated_bytes();
             retained.push_owned(&mut deletes, DmlDelete {
+                layout,
                 row_id: row.row_id,
                 header: current.header,
                 values: current.values,
@@ -2988,6 +3022,12 @@ impl Database {
         for chunk in deletes.chunks_mut(256) {
             crate::engine::cancel::check_cancelled()?;
             heap_writes.clear();
+            let mut prepaid = if !is_temp_table_id(table.id)
+                && self.config.durability != DurabilityMode::Memory
+                && self.undo_concurrent_append_eligible.load(Ordering::Acquire)
+                && chunk.iter().all(|d| d.layout.is_some_and(|l| l.reserved && !l.external)) {
+                self.undo_resident_admission.try_headers(chunk.len())
+            } else { None };
             for delete in chunk {
                 let (undo_id, tombstone, retained) = self.prepare_delete_lob(
                     txn.txn_id,
@@ -2996,7 +3036,8 @@ impl Database {
                     delete.header,
                     &delete.values,
                     retain_index_entries,
-                    Some(&delete_heap),
+                    delete.layout,
+                    prepaid.as_mut(),
                 )?;
                 delete.retain_index_entries = retained;
                 if let Some(ids) = &mut vector_undo_ids {
@@ -4765,6 +4806,7 @@ impl Database {
             old_values,
             &new_values,
             effective_changed_columns,
+            None,
         )?;
         let write_result = self
             .publish_wal_before_eager_write(txn.txn_id)
@@ -4822,6 +4864,92 @@ impl Database {
             )?;
         }
         Ok(())
+    }
+
+    // Parallel workers already proved all row IDs distinct and own their
+    // locks. Only report a miss before publishing any undo. After that point
+    // a pin miss must reuse the prepared patches and the original undo IDs.
+    fn try_delta_run(
+        &self,
+        txn: TxnView,
+        table: &TableSchema,
+        handle: &HeapHandle,
+        run: &[DmlUpdate],
+        cols: &[usize],
+    ) -> Result<bool, QueryError> {
+        use crate::engine::executor::mem_budget::{
+            ControlledMemoryCategory, ControlledMemoryCharge,
+        };
+        if run.len() < 4
+            || cols.len() > 4
+            || self.config.durability == DurabilityMode::Memory
+            || !txn_wal_buffering_active(&self.log, txn.txn_id)
+            || run.iter().any(|u| {
+                u.layout.is_none_or(|l| !l.reserved || l.external)
+                    || self.row_has_externalizable_changes(
+                        &table.row_codec,
+                        &u.old_values,
+                        &u.new_values,
+                        cols,
+                    )
+            })
+        {
+            return Ok(false);
+        }
+        let bytes = run.len()
+            * (std::mem::size_of::<(PreparedHeapPatch, u64)>()
+                + std::mem::size_of::<WalPayload>()
+                + 9 * std::mem::size_of::<WalColumnPatch>()
+                + 64);
+        let Some(_scratch) = ControlledMemoryCharge::try_new_optional(
+            ControlledMemoryCategory::StorageScratch,
+            bytes + 2 * PAGE_SIZE,
+        ) else {
+            return Ok(false);
+        };
+        let mut prepared = Vec::with_capacity(run.len());
+        {
+            let heap = handle.read();
+            if !heap.with_page(run[0].row_id.page_id as u64, |page| {
+                for u in run {
+                    let Some(p) = heap.prepare_slot_patch(&page, u.row_id, &u.new_values, cols)?
+                    else {
+                        return Ok(false);
+                    };
+                    prepared.push((p, 0));
+                }
+                Ok(true)
+            })? {
+                return Ok(false);
+            }
+        }
+        for ((_, id), u) in prepared.iter_mut().zip(run) {
+            let before = cols
+                .iter()
+                .map(|&i| u.old_values.get(i).cloned().unwrap_or(Value::Null))
+                .collect();
+            *id = self.push_undo_ext(
+                txn.txn_id,
+                UndoKind::UpdateDelta {
+                    before_cols: cols
+                        .iter()
+                        .map(|&i| u16::try_from(i).unwrap_or(u16::MAX))
+                        .collect(),
+                },
+                table.id,
+                u.row_id,
+                Some(u.header),
+                Some(before),
+                Vec::new(),
+            )?;
+        }
+        let heap = handle.read();
+        if !heap.try_apply_delta_run(txn.txn_id, &prepared)? {
+            for (p, id) in prepared {
+                heap.apply_prepared_mvcc_patch(txn.txn_id, id, p, self)?;
+            }
+        }
+        Ok(true)
     }
 
     /// Conservative LOB-changes detector for the column-delta UPDATE
@@ -5007,6 +5135,7 @@ impl Database {
             current.header,
             &current.values,
             false,
+            None,
             None,
         )?;
         self.with_heap_mut(storage_id, |heap| {

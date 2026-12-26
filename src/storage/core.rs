@@ -575,8 +575,17 @@ impl RowId {
     }
 }
 
+// Observed on a direct slot during the locked current read. Never infer
+// physical layout from an older visible version or a forwarding target.
+#[derive(Debug, Clone, Copy)]
+struct DmlRowLayout {
+    reserved: bool,
+    external: bool,
+}
+
 #[derive(Debug, Clone)]
 struct DmlUpdate {
+    layout: Option<DmlRowLayout>,
     row_id: RowId,
     header: RowHeader,
     old_values: Vec<Value>,
@@ -585,6 +594,7 @@ struct DmlUpdate {
 
 #[derive(Debug, Clone)]
 struct DmlDelete {
+    layout: Option<DmlRowLayout>,
     row_id: RowId,
     header: RowHeader,
     values: Vec<Value>,

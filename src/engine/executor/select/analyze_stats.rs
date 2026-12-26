@@ -136,6 +136,40 @@ impl FilteredVectorStats {
     }
 }
 
+#[derive(Default, Debug, Clone, Copy)]
+pub(crate) struct SpatialStats {
+    pub pages: u64,
+    pub candidates: u64,
+    pub decoded: u64,
+    pub exact: u64,
+    pub binding_fallbacks: u64,
+    pub mvcc_retries: u64,
+}
+impl SpatialStats {
+    fn merge(&mut self, b: Self) {
+        self.pages += b.pages;
+        self.candidates += b.candidates;
+        self.decoded += b.decoded;
+        self.exact += b.exact;
+        self.binding_fallbacks += b.binding_fallbacks;
+        self.mvcc_retries += b.mvcc_retries;
+    }
+    fn append_to(self, text: &mut String) {
+        if self.pages + self.binding_fallbacks + self.candidates != 0 {
+            text.push_str(&format!(" spatial_pages={} spatial_candidates={} spatial_decoded={} spatial_exact={} spatial_binding_fallbacks={} spatial_mvcc_retries={}",self.pages,self.candidates,self.decoded,self.exact,self.binding_fallbacks,self.mvcc_retries));
+        }
+    }
+}
+pub(super) fn add_spatial_stats(key: Option<PlanNodeId>, work: SpatialStats) {
+    let Some(key) = key else { return };
+    STATS_COLLECTOR.with(|cell| {
+        if let Some(c) = cell.borrow().as_ref() {
+            if let Ok(mut stats) = c.stats.lock() {
+                stats.entry(key).or_default().spatial.merge(work);
+            }
+        }
+    });
+}
 pub(super) fn add_filtered_vector_stats(plan: &PhysicalPlan, work: FilteredVectorStats) {
     let Some(key) = plan_key(plan) else {
         return;
@@ -273,6 +307,7 @@ pub(crate) struct NodeStats {
     pub rowid_duplicates_removed: u64,
     pub rowid_misses: u64,
     pub rowid_rows_fetched: u64,
+    pub spatial: SpatialStats,
     pub filtered_vector: FilteredVectorStats,
     pub fulltext: FulltextStats,
     pub rrf: RrfWork,
@@ -2121,6 +2156,7 @@ pub(super) fn mirror_key(from_key: PlanNodeId, to_key: PlanNodeId) {
                     let entry = map.entry(to_key).or_default();
                     entry.fulltext.add(stats.fulltext);
                     entry.filtered_vector.merge(stats.filtered_vector);
+                    entry.spatial.merge(stats.spatial);
                     entry.source = StatsSource::Mirrored;
                     entry.first_row_ns = entry.first_row_ns.saturating_add(stats.first_row_ns);
                     entry.time_ns = entry.time_ns.saturating_add(stats.time_ns);
@@ -2376,6 +2412,7 @@ pub(super) fn format_tree_suffix(stats: Option<NodeStats>) -> String {
                 None => String::from(" (included in fused operator)"),
             };
             s.fulltext.append_to(&mut suffix);
+            s.spatial.append_to(&mut suffix);
             suffix
         }
         Some(s) if s.loops == 0 => String::from(" (never executed)"),
@@ -2416,6 +2453,7 @@ pub(super) fn format_tree_suffix(stats: Option<NodeStats>) -> String {
                 ));
             }
             s.fulltext.append_to(&mut suffix);
+            s.spatial.append_to(&mut suffix);
             if s.index_entries_examined > 0 {
                 suffix.push_str(&format!(
                     " index_entries_examined={}",

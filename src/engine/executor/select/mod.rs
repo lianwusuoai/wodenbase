@@ -6319,7 +6319,8 @@ fn const_projection_type(expr: &Expr) -> ColumnType {
                 // final projection boundary. These functions evaluate to
                 // Value::String/Bytes internally, so value-shape inference
                 // alone would incorrectly advertise VAR_STRING.
-                "ST_ASTEXT" | "ST_ASWKT" | "ST_ASBINARY" | "ST_ASWKB" => ColumnType::Blob,
+                "ST_ASTEXT" | "ST_ASWKT" | "ST_ASEWKT" | "ST_ASHEXEWKB" | "ST_ISVALIDREASON"
+                | "ST_ASBINARY" | "ST_ASWKB" => ColumnType::Blob,
                 _ => crate::engine::geo::sql::result_type(normalized.as_str(), args.len())
                     .unwrap_or_else(|| const_expr_type(expr)),
             }
@@ -6391,7 +6392,9 @@ pub(crate) fn validate_json_table_paths(
 }
 
 pub(crate) fn json_table_columns(source: &JsonTableSource) -> Result<Vec<Column>, QueryError> {
-    validate_json_table_paths(&source.path, &source.columns)?;
+    if source.spatial_selector().is_none() {
+        validate_json_table_paths(&source.path, &source.columns)?;
+    }
     let mut columns = Vec::new();
     push_json_table_columns(&source.columns, &mut columns);
     let mut seen = std::collections::HashSet::new();
@@ -6479,7 +6482,11 @@ pub(super) fn json_table_doc_arg(value: &Value) -> Result<Vec<u8>, QueryError> {
 
 // All matches are ranges into the same immutable binary document. Keep one
 // parent per active NESTED PATH, never a queue of all its expanded rows.
-struct JsonTableRows {
+enum JsonTableRows {
+    Spatial(crate::engine::geo::sql::DumpRows),
+    Document(JsonDocumentRows),
+}
+struct JsonDocumentRows {
     doc: Vec<u8>,
     level: JsonTableLevel,
     _charge: super::mem_budget::ScopedCharge,
@@ -6513,6 +6520,11 @@ impl JsonTableRows {
     }
 
     fn from_value(source: &JsonTableSource, value: Value) -> Result<Self, QueryError> {
+        if let Some(op) = source.spatial_selector() {
+            return Ok(Self::Spatial(crate::engine::geo::sql::DumpRows::new(
+                op, value,
+            )?));
+        }
         let doc = match value {
             Value::Null => Vec::new(),
             Value::Json(bytes) => bytes,
@@ -6521,15 +6533,18 @@ impl JsonTableRows {
         let mut charge = super::mem_budget::ScopedCharge::new(0);
         charge.add_non_spillable(doc.capacity())?;
         let level = JsonTableLevel::new(&doc, 0..doc.len(), &source.path)?;
-        Ok(Self {
+        Ok(Self::Document(JsonDocumentRows {
             doc,
             level,
             _charge: charge,
-        })
+        }))
     }
 
     fn next(&mut self, source: &JsonTableSource) -> Result<Option<Vec<Value>>, QueryError> {
-        self.level.next(&self.doc, &source.columns)
+        match self {
+            Self::Document(d) => d.level.next(&d.doc, &source.columns),
+            Self::Spatial(rows) => rows.next(),
+        }
     }
 }
 

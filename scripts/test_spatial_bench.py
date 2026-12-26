@@ -19,7 +19,7 @@ class SpatialBenchTests(unittest.TestCase):
             "spatial_bench.membership_digest", return_value="verified"
         ) as checked:
             conn = MagicMock()
-            bench.read_suite([conn], None, "t", "point", False, args, output)
+            bench.read_suite([conn], None, "t", "point", "mysql", args, output)
         self.assertEqual(list(output), ["zone_join"])
         self.assertEqual(output["zone_join"]["digest"], "verified")
         self.assertEqual(timed.call_count, 1)
@@ -33,14 +33,23 @@ class SpatialBenchTests(unittest.TestCase):
         with patch("spatial_bench.measure", side_effect=runs), patch(
             "spatial_bench.membership_digest", return_value="same"
         ) as checked:
-            bench.read_suite([conn], None, "t", "point", False, args, output)
+            bench.read_suite([conn], None, "t", "point", "mysql", args, output)
         self.assertEqual(list(output), ["radius_scan", "radius_box", "nearest_10"])
         self.assertEqual(checked.call_count, 2)
         self.assertEqual(output["nearest_10"]["digest"], bench.digest([(2,), (1,)]))
         with patch("spatial_bench.measure", side_effect=runs), patch(
             "spatial_bench.membership_digest", side_effect=["a", "b"]
         ), self.assertRaisesRegex(ValueError, "Bounding box"):
-            bench.read_suite([conn], None, "t", "point", False, args, {})
+            bench.read_suite([conn], None, "t", "point", "mysql", args, {})
+
+    def test_wodenbase_distance_only_checks_dwithin_membership(self):
+        args = bench.arguments(["--distance-only", "--rows", "2"])
+        runs = [([(1,)], {}), ([(1,)], {}), ([(2,), (1,)], {}), ([(1,)], {})]
+        with patch("spatial_bench.measure", side_effect=runs) as timed, patch(
+            "spatial_bench.membership_digest", side_effect=["a", "a", "b"]
+        ), self.assertRaisesRegex(ValueError, "dwithin disagrees"):
+            bench.read_suite([MagicMock()], None, "t", "point", "wodenbase", args, {})
+        self.assertIn("ST_DWithin", timed.call_args_list[3].args[2])
 
     def test_postgis_distance_alternatives_must_match_portable_sql(self):
         args = bench.arguments(["--distance-only", "--rows", "2"])
@@ -48,7 +57,7 @@ class SpatialBenchTests(unittest.TestCase):
         with patch("spatial_bench.measure", side_effect=runs) as timed, patch(
             "spatial_bench.membership_digest", return_value="same"
         ), self.assertRaisesRegex(ValueError, "pg_knn disagrees"):
-            bench.read_suite([MagicMock()], None, "t", "point", True, args, {})
+            bench.read_suite([MagicMock()], None, "t", "point", "pg", args, {})
         self.assertIn("ST_DWithin", timed.call_args_list[3].args[2])
         self.assertIn("<->", timed.call_args_list[4].args[2])
 

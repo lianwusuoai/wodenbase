@@ -1222,13 +1222,37 @@ impl Database {
         if let Some(ids) = candidates {
             if !ids.is_empty() {
                 let heap = self.heap_handle(table.id)?;
-                for id in ids {
-                    self.ensure_writable()?;
-                    examined.add(1);
-                    let Some(row) = Self::read_mvcc_row_with_handle(&heap, id)? else { continue };
-                    if let Some(mut row) = self.dml_candidate_from_mvcc(row, txn, table.id)? {
-                        Self::pad_full_row_to_schema(&mut row.values, table);
-                        retain(table.id, row)?;
+                use crate::engine::executor::mem_budget::{ControlledMemoryCategory,ControlledMemoryCharge};
+                let lease=if ids.len()>=8 {ControlledMemoryCharge::try_new_optional(ControlledMemoryCategory::StorageScratch,256*1024)} else {None};
+                let mut page_rows=Vec::new();
+                let mut consume=|row|->Result<(),QueryError>{
+                    if let Some(mut row)=self.dml_candidate_from_mvcc(row,txn,table.id)?{
+                        Self::pad_full_row_to_schema(&mut row.values,table);
+                        retain(table.id,row)?;
+                    }
+                    Ok(())
+                };
+                for run in ids.chunk_by(|a,b|a.page_id==b.page_id){
+                    for chunk in run.chunks(64){
+                        crate::engine::cancel::check_cancelled()?;
+                        // On any speculative decode failure, retry in original
+                        // order so diagnostics and partial effects are unchanged.
+                        let hit=lease.is_some() && chunk.len()>=4 &&
+                            heap.read().inline_dml_candidates(chunk,&mut page_rows).unwrap_or(false);
+                        if hit {
+                            for row in page_rows.drain(..){
+                                self.ensure_writable()?;
+                                examined.add(1);
+                                consume(row)?;
+                            }
+                        }else{
+                            page_rows.clear();
+                            for &id in chunk{
+                                self.ensure_writable()?;
+                                examined.add(1);
+                                if let Some(row)=Self::read_mvcc_row_with_handle(&heap,id)?{consume(row)?;}
+                            }
+                        }
                     }
                 }
             }

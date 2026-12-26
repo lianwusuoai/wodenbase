@@ -1035,7 +1035,9 @@ and temporals should be explicitly `CAST(... AS JSON)`.
 
 **GIS / `ST_*`**
 
-The GIS inventory registers 111 function names and aliases. wodenbase uses
+The GIS inventory includes 111 MySQL function names and aliases plus
+[`ST_DWithin`](function/spatial/st_dwithin.md), a wodenbase extension for
+inclusive planar distance filters and joins. Additional [spatial extensions](function/spatial/README.md) include coverage, DE-9IM, WGS84 spheroid measurements, subdivision, repair, aggregates, two-dimensional EWKT/EWKB interchange, linear referencing and table functions for geometry expansion. wodenbase uses
 the `SRID + WKB` storage/protocol format and supports column-level `SRID n`,
 strict Geometry coercion, 5,152 SRS definitions, 47 unit definitions, the
 `ST_Collect` aggregate, and persistent R-trees covered by WAL and physical
@@ -1057,8 +1059,7 @@ MySQL can read this spelling. Typed empty values require conversion before
 export to MySQL.
 
 SRS DDL and its dynamic privileges are unsupported. For `ST_Transform`,
-the supported nonidentity transformation pair is EPSG:4326 and EPSG:3857 in
-either direction. [ST_Collect](function/aggregate-window/st_collect.md) supports
+the built-in nonidentity pair is EPSG:4326 and EPSG:3857 in either direction. Additional EPSG pairs require PROJ. [ST_Collect](function/aggregate-window/st_collect.md) supports
 grouped and window aggregation with spatial DISTINCT. WKT/WKB constructors
 and serializers support axis-order options.
 
@@ -1611,8 +1612,7 @@ degenerate into no-ops.
 - Non-SQL LANGUAGE for stored routines and UNDO handlers; triggers have no `FOR EACH STATEMENT`
   (MySQL 8.0 itself also lacks the latter two).
 - GIS gaps include geographic `ST_Area`, `ST_Length`, and `ST_Distance`,
-  geographic buffers and overlays, some mixed-dimension overlays, and
-  nonidentity transforms outside EPSG:4326 ↔ EPSG:3857.
+  geographic buffers and overlays. Mixed-dimension overlays and further EPSG conversions may require [optional libraries](configuration.md#optional-spatial-libraries).
 
 **Transactions and Storage**
 

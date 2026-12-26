@@ -8,6 +8,7 @@ Constructs a rectangular envelope from two corner points.
 
 ```sql
 ST_MAKEENVELOPE(point1, point2)
+ST_MAKEENVELOPE(xmin, ymin, xmax, ymax [, srid])
 ```
 
 ## Parameters
@@ -19,7 +20,7 @@ ST_MAKEENVELOPE(point1, point2)
 
 ## Return Value
 
-Both points must have the same planar SRID. The result has SRID 0 even for projected inputs. A NULL argument returns NULL.
+The coordinate overload constructs a polygon and takes an optional SRID (default 0). Geographic coordinates use longitude first. For the two-point overload, both points must have the same planar SRID. The result has SRID 0 even for projected inputs. A NULL argument returns NULL.
 
 ## Examples
 

@@ -815,46 +815,42 @@ impl IndexRepairState {
         let mut rows = self.row_shard(row_id).lock();
         let row_key = (key.table_id, key.index_name.as_str(), row_id);
         let hash = rows.map.hasher().hash_one(row_key);
-        let exists = rows
-            .map
-            .raw_entry()
-            .from_hash(hash, |(table, name, row)| {
-                (*table, name.as_str(), *row) == row_key
-            })
-            .is_some();
-        if !exists {
-            let charge = ControlledMemoryCharge::try_new_recoverable(
-                ControlledMemoryCategory::SystemMetadata,
-                key.index_name.len(),
-            )?;
-            if rows.map.len() == rows.map.capacity() {
-                let additional = rows.map.capacity().max(4);
-                let bytes = (additional * 2 + 8)
-                    * (std::mem::size_of::<((u64, String, RowId), IndexRepairRowChain)>() + 1);
-                rows.charge.try_grow_recoverable(bytes)?;
-                if rows.map.try_reserve(additional).is_err() {
-                    rows.charge.shrink(bytes);
-                    return Err(index_repair_bucket::memory_error());
-                }
+        // Grow only for a new key. Re-registering a row in a full shard
+        // must not fail admission for a larger map that it does not need.
+        let matches =
+            |(table, name, row): &(u64, String, RowId)| (*table, name.as_str(), *row) == row_key;
+        if rows.map.len() == rows.map.capacity()
+            && rows.map.raw_entry().from_hash(hash, matches).is_none()
+        {
+            let additional = rows.map.capacity().max(4);
+            let bytes = (additional * 2 + 8)
+                * (std::mem::size_of::<((u64, String, RowId), IndexRepairRowChain)>() + 1);
+            rows.charge.try_grow_recoverable(bytes)?;
+            if rows.map.try_reserve(additional).is_err() {
+                rows.charge.shrink(bytes);
+                return Err(index_repair_bucket::memory_error());
             }
-            rows.map.insert(
-                (key.table_id, key.index_name.clone(), row_id),
-                IndexRepairRowChain {
-                    entries: SmallVec::new(),
-                    charge,
-                },
-            );
         }
-        let chain = rows
-            .map
-            .raw_entry_mut()
-            .from_hash(hash, |(table, name, row)| {
-                (*table, name.as_str(), *row) == row_key
-            });
-        let hashbrown::hash_map::RawEntryMut::Occupied(mut chain) = chain else {
-            unreachable!()
+        use hashbrown::hash_map::RawEntryMut;
+        let chain = match rows.map.raw_entry_mut().from_hash(hash, matches) {
+            RawEntryMut::Occupied(entry) => entry.into_mut(),
+            RawEntryMut::Vacant(entry) => {
+                let charge = ControlledMemoryCharge::try_new_recoverable(
+                    ControlledMemoryCategory::SystemMetadata,
+                    key.index_name.len(),
+                )?;
+                entry
+                    .insert_hashed_nocheck(
+                        hash,
+                        (key.table_id, key.index_name.clone(), row_id),
+                        IndexRepairRowChain {
+                            entries: SmallVec::new(),
+                            charge,
+                        },
+                    )
+                    .1
+            }
         };
-        let chain = chain.get_mut();
         if chain.entries.len() == chain.entries.capacity() {
             let additional = chain.entries.capacity();
             let old_heap = if chain.entries.spilled() {
@@ -965,11 +961,11 @@ impl IndexRepairState {
         let result = (|| {
             for (key, row_id, single_key) in repairs {
                 let mut shard = self.entry_shard(&key).write();
-                if shard
-                    .get(&key)
-                    .is_some_and(|entries| entries.contains(txn_id, row_id))
-                {
-                    continue;
+                let entry = shard.entry(key.clone());
+                if let std::collections::btree_map::Entry::Occupied(bucket) = &entry {
+                    if bucket.get().contains(txn_id, row_id) {
+                        continue;
+                    }
                 }
                 // Cover the ordered key node, duplicated key payload and log
                 // capacity slack in addition to each bucket's own allocation.
@@ -984,7 +980,7 @@ impl IndexRepairState {
                 )?;
                 log.try_reserve(1)
                     .map_err(|_| index_repair_bucket::memory_error())?;
-                let entries = shard.entry(key.clone()).or_default();
+                let entries = entry.or_default();
                 let new_key = entries.is_empty();
                 let reserved = entries.reserve_one();
                 if let Err(err) = reserved {

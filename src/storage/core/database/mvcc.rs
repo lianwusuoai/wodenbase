@@ -22,7 +22,7 @@ const SPATIAL_ROLLBACK_EXTRA: usize =
 
 // Only inline rows whose other indexes do not change can cross the
 // index/heap boundary together. The stored header is the restore target.
-struct SpatialUpdateRollback {
+struct IndexUpdateRollback {
     table: Arc<TableSchema>,
     rows: Vec<DmlUpdate>,
     row_ids: HashSet<RowId>,
@@ -1211,6 +1211,7 @@ impl Database {
             before_values,
             before_external,
             Vec::new(),
+            None,
         )
     }
 
@@ -1234,6 +1235,7 @@ impl Database {
             before_values,
             before_external,
             borrowed_external,
+            None,
         )
     }
 
@@ -1255,6 +1257,7 @@ impl Database {
             before_values,
             Vec::new(),
             Vec::new(),
+            None,
         )
     }
 
@@ -1481,6 +1484,7 @@ impl Database {
         before_values: Option<Vec<Value>>,
         before_external: Vec<(usize, LobRef)>,
         borrowed_external: Vec<(usize, LobRef)>,
+        prepaid: Option<&mut crate::storage::undo::UndoResidentReservation>,
     ) -> Result<u64, QueryError> {
         // Reuse a live handle, including eagerly registered empty writers;
         // otherwise fetch it under the txns read lock. Appends serialize only
@@ -1578,7 +1582,10 @@ impl Database {
                 // Admission owns the manager's stable shared charge, so it
                 // needs no undo-directory latch. Publication still takes the
                 // exclusive latch and rechecks the runtime admission policies.
-                let reservation = self.undo_resident_admission.reserve(&record)?;
+                let reservation = match prepaid.and_then(|lease| lease.take_header(&record)) {
+                    Some(r) => r,
+                    None => self.undo_resident_admission.reserve(&record)?,
+                };
                 let frame = crate::storage::undo::UndoManager::write_leased_persistent_frame(
                     &shard,
                     &mut encoded,
@@ -1694,7 +1701,7 @@ impl Database {
         let mut touched_tables = HashSet::new();
         let mut expression_compensation = None;
         let mut delete_batch: Option<RollbackDeleteBatch> = None;
-        let mut updates: Option<SpatialUpdateRollback> = None;
+        let mut updates: Option<IndexUpdateRollback> = None;
         let mut compensated = Vec::new();
         let mut sync_compensation = false;
         let mut walk = UndoChainWalk::default();
@@ -1770,7 +1777,7 @@ impl Database {
                     || batch.table.id != record.table_id
                     || batch.row_ids.contains(&record.row_id)
             }) {
-                self.flush_spatial_updates(&mut updates)?;
+                self.flush_index_updates(&mut updates)?;
             }
             // Restoring an earlier update can leave a compact header without
             // a reserved undo slot. Its next delete has an inline before-image.
@@ -1824,7 +1831,7 @@ impl Database {
                             && current_external.is_empty()
                             && old_external.is_empty()
                             && table.id == record.table_id
-                            && self.queue_spatial_update(
+                            && self.queue_index_update(
                                 &mut updates,
                                 &table,
                                 record.row_id,
@@ -1835,7 +1842,7 @@ impl Database {
                         {
                             break 'restore;
                         }
-                        self.flush_spatial_updates(&mut updates)?;
+                        self.flush_index_updates(&mut updates)?;
                         let current_keys = self.rollback_index_values(
                             &table,
                             record.table_id,
@@ -2032,7 +2039,7 @@ impl Database {
                             && current_external.is_empty()
                             && old_external.is_empty()
                             && table.id == record.table_id
-                            && self.queue_spatial_update(
+                            && self.queue_index_update(
                                 &mut updates,
                                 &table,
                                 record.row_id,
@@ -2043,7 +2050,7 @@ impl Database {
                         {
                             break 'restore;
                         }
-                        self.flush_spatial_updates(&mut updates)?;
+                        self.flush_index_updates(&mut updates)?;
                         let current_keys = self.rollback_index_values(
                             &table,
                             record.table_id,
@@ -2099,7 +2106,7 @@ impl Database {
                 && undo_ptr.is_some()
                 && !self.undo_boundary_matches(undo_ptr, stop_at)
             {
-                self.flush_spatial_updates(&mut updates)?;
+                self.flush_index_updates(&mut updates)?;
                 self.flush_rollback_deletes(txn_id, &mut delete_batch)?;
                 self.persist_rollback_progress(
                     txn_id,
@@ -2123,7 +2130,7 @@ impl Database {
             ));
         }
         if batch_records != 0 {
-            self.flush_spatial_updates(&mut updates)?;
+            self.flush_index_updates(&mut updates)?;
             self.flush_rollback_deletes(txn_id, &mut delete_batch)?;
             self.persist_rollback_progress(
                 txn_id,
@@ -2138,9 +2145,9 @@ impl Database {
         Ok(touched_tables)
     }
 
-    fn queue_spatial_update(
+    fn queue_index_update(
         &self,
-        pending: &mut Option<SpatialUpdateRollback>,
+        pending: &mut Option<IndexUpdateRollback>,
         table: &Arc<TableSchema>,
         row_id: RowId,
         header: RowHeader,
@@ -2154,7 +2161,9 @@ impl Database {
         if ROLLBACK_RECORD_TEST_HOOK.with(|hook| hook.borrow().is_some()) {
             return Ok(false);
         }
-        if !table.indexes.iter().any(|i| i.is_spatial()) {
+        // Secondary BTREE entries are identified by (key, row ID).
+        // No uniqueness transition is allowed to cross this barrier.
+        if !table.indexes.iter().any(|i| !i.unique && !i.primary) {
             return Ok(false);
         }
         // Never reorder uniqueness checks, expression evaluation, online
@@ -2170,9 +2179,9 @@ impl Database {
             }
             if !index.is_spatial()
                 && (!index.index_type.eq_ignore_ascii_case("BTREE")
-                    || !table
+                    || ((index.primary || index.unique) && !table
                         .stored_index_key(index, current)?
-                        .same_stored_value(&table.index_key(index, restored)?))
+                        .same_stored_value(&table.index_key(index, restored)?)))
             {
                 return Ok(false);
             }
@@ -2186,7 +2195,7 @@ impl Database {
                 || batch.rows.len() == SPATIAL_ROLLBACK_ROWS
                 || batch.bytes + bytes > ROLLBACK_DELETE_BATCH_BYTES
         }) {
-            self.flush_spatial_updates(pending)?;
+            self.flush_index_updates(pending)?;
         }
         if pending.is_none() {
             let Some(scratch) = ControlledMemoryCharge::try_new_optional(
@@ -2195,7 +2204,7 @@ impl Database {
             ) else {
                 return Ok(false);
             };
-            *pending = Some(SpatialUpdateRollback {
+            *pending = Some(IndexUpdateRollback {
                 table: table.clone(),
                 rows: Vec::new(),
                 row_ids: HashSet::new(),
@@ -2203,10 +2212,11 @@ impl Database {
                 _scratch: scratch,
             });
         }
-        let batch = pending.as_mut().expect("spatial update batch admitted");
+        let batch = pending.as_mut().expect("index update batch admitted");
         batch.row_ids.insert(row_id);
         batch.bytes += bytes;
         batch.rows.push(DmlUpdate {
+            layout: None,
             row_id,
             header,
             old_values: current.to_vec(),
@@ -2215,9 +2225,9 @@ impl Database {
         Ok(true)
     }
 
-    fn flush_spatial_updates(
+    fn flush_index_updates(
         &self,
-        pending: &mut Option<SpatialUpdateRollback>,
+        pending: &mut Option<IndexUpdateRollback>,
     ) -> Result<(), QueryError> {
         let Some(batch) = pending.take() else {
             return Ok(());
@@ -2225,7 +2235,7 @@ impl Database {
         let maintenance = txn_id_for_ddl();
         // Retain row locks and repair entries until every index has redo
         // for the restored keys. Heap redo must precede rollback progress.
-        for index in batch.table.indexes.iter().filter(|i| i.is_spatial()) {
+        for index in batch.table.indexes.iter().filter(|i| !i.unique && !i.primary) {
             let mut entries = Vec::with_capacity(batch.rows.len() * 2);
             for row in &batch.rows {
                 let old = batch.table.stored_index_key(index, &row.old_values)?;

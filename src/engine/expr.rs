@@ -22879,7 +22879,13 @@ fn expr_collation_checked(
         }
         if matches!(
             name.to_ascii_uppercase().as_str(),
-            "ST_ASTEXT" | "ST_ASWKT" | "ST_GEOMETRYTYPE" | "ST_GEOHASH"
+            "ST_ASTEXT"
+                | "ST_ASWKT"
+                | "ST_ASEWKT"
+                | "ST_ASHEXEWKB"
+                | "ST_ISVALIDREASON"
+                | "ST_GEOMETRYTYPE"
+                | "ST_GEOHASH"
         ) {
             let info = connection_collation_info();
             return Some(ExprCollation {
@@ -25470,6 +25476,9 @@ fn fold_constant_subexprs_inner_checked(expr: &mut Expr) {
         || matches!(expr, Expr::Function { name, .. }
             if retains_ast(name.to_ascii_uppercase().as_str())
                 || name.eq_ignore_ascii_case("ST_ASTEXT")
+                || name.eq_ignore_ascii_case("ST_ASEWKT")
+                || name.eq_ignore_ascii_case("ST_ASHEXEWKB")
+                || name.eq_ignore_ascii_case("ST_ISVALIDREASON")
                 || name.eq_ignore_ascii_case("ST_ASWKT"))
     {
         return;

@@ -2058,3 +2058,90 @@ fn snapshot_index_reads_discard_transient_miss() {
     assert_eq!(matches, vec![true]);
     db.rollback_txn(reader.txn_id).unwrap();
 }
+
+#[test]
+fn bulk_layout_update_delete_keeps_external_versions_and_repeated_keys() {
+    let dir = test_dir();
+    let engine = open_engine(dir.path(), DurabilityMode::Strict);
+    engine
+        .execute("CREATE TABLE mixed(id INT PRIMARY KEY, k INT, b LONGBLOB, KEY sk(k))")
+        .unwrap();
+    let db = engine.database();
+    let seed = db.begin_txn().unwrap();
+    let name = "test.mixed";
+    db.insert_rows(
+        seed,
+        name,
+        (0..530)
+            .map(|id| {
+                let body = match id % 11 {
+                    0 => Value::Bytes(vec![id as u8; 20_000]),
+                    1 => Value::Null,
+                    _ => Value::Bytes(vec![id as u8; 18]),
+                };
+                vec![Value::Int(id), Value::Int(id % 3), body]
+            })
+            .collect(),
+    )
+    .unwrap();
+    db.commit_txn(seed.txn_id).unwrap();
+    let snapshot = TxnView {
+        isolation: IsolationLevel::RepeatableRead,
+        ..db.begin_txn().unwrap()
+    };
+    let contents = |txn| {
+        let mut all = db.scan_rows(name, txn).unwrap();
+        all.sort_by_key(|r| r.row_id);
+        all.into_iter().map(|r| r.values).collect::<Vec<_>>()
+    };
+    let original = contents(snapshot);
+    let writer = db.begin_txn().unwrap();
+    let change = |k| {
+        assert_eq!(
+            db.update_rows_with_changed_columns(
+                writer,
+                name,
+                None,
+                Some(&[1, 2]),
+                |_| Ok(true),
+                |row| {
+                    let Value::Int(id) = row[0] else {
+                        unreachable!()
+                    };
+                    let body = match id % 13 {
+                        0 => Value::Bytes(vec![k as u8; 23_000]),
+                        1 => Value::Null,
+                        2 => Value::Bytes(vec![k as u8; 117]),
+                        _ => Value::Bytes(vec![k as u8; 18]),
+                    };
+                    Ok(vec![row[0].clone(), Value::Int(k), body])
+                }
+            )
+            .unwrap(),
+            530
+        );
+    };
+    change(5);
+    let changed = contents(writer);
+    assert_eq!(changed.len(), 530);
+    assert!(changed.iter().all(|row| row[1] == Value::Int(5)));
+    let sp = db.statement_savepoint(writer.txn_id).unwrap();
+    change(7);
+    assert_eq!(
+        db.delete_rows(writer, name, None, |_| Ok(true)).unwrap(),
+        530
+    );
+    assert!(contents(writer).is_empty());
+    assert_eq!(contents(snapshot), original);
+    db.rollback_to_statement_savepoint(writer.txn_id, sp)
+        .unwrap();
+    assert_eq!(contents(writer), changed);
+    db.commit_txn(writer.txn_id).unwrap();
+    assert_eq!(contents(snapshot), original);
+    db.rollback_txn(snapshot.txn_id).unwrap();
+    assert_eq!(
+        contents(db.read_only_statement_view(IsolationLevel::ReadCommitted, None)),
+        changed
+    );
+    db.check_consistency().unwrap();
+}

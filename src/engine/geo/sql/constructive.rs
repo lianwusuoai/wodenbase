@@ -12,7 +12,7 @@ fn empty() -> Geom {
 fn coord(c: geo::Coord) -> Coord {
     Coord { x: c.x, y: c.y }
 }
-fn points(mut v: Vec<Coord>) -> Geom {
+pub(super) fn points(mut v: Vec<Coord>) -> Geom {
     v.sort_unstable_by(|a, b| {
         a.x.partial_cmp(&b.x)
             .unwrap()
@@ -64,19 +64,23 @@ fn unsupported(name: &str) -> QueryError {
         format!("{name} does not support these geometry types"),
     )
 }
-fn vertex_count(g: &Geom) -> usize {
+pub(super) fn vertex_count(g: &Geom) -> usize {
     let mut count = 0;
     g.for_each_coord(&mut |_| count += 1);
     count
 }
-fn reserve(name: &str, n: usize) -> Result<ScopedCharge, QueryError> {
-    crate::engine::cancel::check_cancelled()?;
+pub(super) fn check_vertices(name: &str, n: usize) -> Result<(), QueryError> {
     if n > 1_048_576 {
         return Err(geo_err(
             crate::error::catalog::ER_DATA_OUT_OF_RANGE,
             format!("{name} exceeds the overlay workspace limit"),
         ));
     }
+    Ok(())
+}
+pub(super) fn reserve(name: &str, n: usize) -> Result<ScopedCharge, QueryError> {
+    crate::engine::cancel::check_cancelled()?;
+    check_vertices(name, n)?;
     let mut charge = ScopedCharge::new(0);
     charge.add_non_spillable(4096 + n * 256)?;
     Ok(charge)
@@ -406,7 +410,7 @@ fn buffer(name: &str, g: &Geom, values: &[Value]) -> Result<Geom, QueryError> {
 }
 
 pub(super) fn evaluate(name: &str, values: &[Value]) -> Result<Value, QueryError> {
-    check_range(name, values, 2, if name == "ST_BUFFER" { 5 } else { 2 })?;
+    check_range(name, values, 2, if name == "ST_BUFFER" { 5 } else { 3 })?;
     let a = geom_value(&values[0], name)?;
     let b = if name == "ST_BUFFER" {
         None
@@ -429,7 +433,17 @@ pub(super) fn evaluate(name: &str, values: &[Value]) -> Result<Value, QueryError
         return Err(invalid_gis_data(name));
     }
     let geom = if let Some(b) = b {
-        overlay(name, &a.geom, &b.geom)?
+        if values.len() == 3 {
+            let grid = as_f64(&values[2])?;
+            if !grid.is_finite() || grid <= 0. {
+                return Err(invalid_gis_data(name));
+            }
+            native::grid_overlay(name, &a.geom, &b.geom, grid)?
+        } else if native::geos_enabled() {
+            native::operate(name, &a.geom, Some(&b.geom))?
+        } else {
+            overlay(name, &a.geom, &b.geom)?
+        }
     } else {
         buffer(name, &a.geom, values)?
     };

@@ -1957,6 +1957,15 @@ impl Database {
         heap: &HeapHandle,
         row_id: RowId,
     ) -> Result<Option<MvccStoredRow>, QueryError> {
+        Self::read_mvcc_row_layout(heap, row_id, None)
+    }
+
+    #[inline]
+    fn read_mvcc_row_layout(
+        heap: &HeapHandle,
+        row_id: RowId,
+        layout: Option<&mut Option<DmlRowLayout>>,
+    ) -> Result<Option<MvccStoredRow>, QueryError> {
         let heap_read = heap.read();
         // Try the buffer-pool-cached fast path first; fall back to the
         // full read which fetches the page through the buffer pool. Both
@@ -1964,7 +1973,7 @@ impl Database {
         // `BufferPool::pin_page_with_intent`, which has its own internal
         // synchronization, so no write lock on `HeapFile` is needed.
         heap_read.with_lob(|| -> Result<Option<MvccStoredRow>, QueryError> {
-            match heap_read.read_mvcc_cached(row_id)? {
+            match heap_read.read_mvcc_cached_layout(row_id, layout)? {
                 CachedMvccRead::Hit(row) => Ok(Some(row)),
                 CachedMvccRead::NotFound => Ok(None),
                 CachedMvccRead::MissingPage => heap_read.read_mvcc(row_id),
